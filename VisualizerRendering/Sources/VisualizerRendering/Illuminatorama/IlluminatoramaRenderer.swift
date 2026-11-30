@@ -874,11 +874,20 @@ public final class IlluminatoramaRenderer {
 
 
 
-    /// Grows on demand in `encodeGlassPass` to hold the flattened glass instances.
-    lazy var glassInstanceBuffer: MTLBuffer = {
-        device.makeBuffer(length: MemoryLayout<IlluminatoramaGlassInstance>.stride,
-                          options: .storageModeShared)!
-    }()
+    /// The flattened glass instances, one buffer per frame in flight (indexed by `frameRingIndex`, like the light rings).
+    /// A single buffer was rewritten by the CPU while the previous frame's glass pass still read it: with two frames in
+    /// flight a glass list that changed between frames (order or contents) drew one frame's offsets over the next frame's
+    /// instances, so panes swapped or jumped for a frame (a glass flicker seen live, never in a blocking render).
+    /// Each slot grows on demand in `encodeGlassPass`.
+    lazy var glassInstanceRing: [MTLBuffer] = (0..<Self.maxFramesInFlight).map { i in
+        let b = device.makeBuffer(length: MemoryLayout<IlluminatoramaGlassInstance>.stride, options: .storageModeShared)!
+        b.label = "Illuminatorama.glassInstances.\(i)"
+        return b
+    }
+    var glassInstanceBuffer: MTLBuffer {
+        get { glassInstanceRing[lts.frameRingIndex % glassInstanceRing.count] }
+        set { glassInstanceRing[lts.frameRingIndex % glassInstanceRing.count] = newValue }
+    }
     lazy var glassRTUniformBuffer: MTLBuffer = {
         device.makeBuffer(length: MemoryLayout<IlluminatoramaGlassRTUniforms>.stride,
                           options: .storageModeShared)!
