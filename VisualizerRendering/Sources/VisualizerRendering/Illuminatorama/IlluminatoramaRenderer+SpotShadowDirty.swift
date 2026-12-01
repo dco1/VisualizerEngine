@@ -65,7 +65,13 @@ extension IlluminatoramaRenderer {
         if old.count == new.count {
             // Same length: the multiset difference is contained in the differing indices (both sides).
             var diffMemo: [SwapPair: IlluminatoramaMesh.ShapeDiff] = [:]
-            for i in 0..<new.count where ShadowShapeKey(old[i]) != ShadowShapeKey(new[i]) {
+            let differing: [Int] = old.withUnsafeBufferPointer { po in
+                new.withUnsafeBufferPointer { pn in
+                    guard let bo = po.baseAddress, let bn = pn.baseAddress else { return [] }
+                    return (0..<pn.count).filter { !Self.sameShadowShape(bo + $0, bn + $0) }
+                }
+            }
+            for i in differing {
                 if old[i].meshKind != new[i].meshKind {
                     shd.lastShapeChangeTally.kind += 1
                     // DH-1668 — a mesh SWAP under an otherwise identical instance: dirty only where
@@ -81,14 +87,35 @@ extension IlluminatoramaRenderer {
             return
         }
         // Length changed (a piece added or removed — later slots shift): an exact multiset diff,
-        // so an insertion does not mark every later instance as moved.
+        // so an insertion does not mark every later instance as moved. Pairs that match at the
+        // front and (aligned from the end) at the back cancel in the multiset, so only the stretch
+        // between them is tallied: a list whose moving draws grow or shrink in the middle no longer
+        // hashes every static draw on the board each frame.
+        let (front, back) = Self.sharedShadowEnds(old, new)
         var tally: [ShadowShapeKey: (count: Int, ref: InstanceRef)] = [:]
-        tally.reserveCapacity(max(old.count, new.count))
-        for r in old { tally[ShadowShapeKey(r), default: (0, r)].count += 1 }
-        for r in new { tally[ShadowShapeKey(r), default: (0, r)].count -= 1 }
+        tally.reserveCapacity(max(old.count, new.count) - front - back)
+        for r in old[front..<(old.count - back)] { tally[ShadowShapeKey(r), default: (0, r)].count += 1 }
+        for r in new[front..<(new.count - back)] { tally[ShadowShapeKey(r), default: (0, r)].count -= 1 }
         for (_, e) in tally where e.count != 0 {
             shd.lastShapeChangeTally.other += 1
             guard addCasterChange(e.ref) else { return }
+        }
+    }
+
+    /// How many leading pairs, then (of what is left) how many trailing pairs aligned from each
+    /// list's end, draw identical shadow depth. `front + back` never exceeds the shorter count.
+    static func sharedShadowEnds(_ old: [InstanceRef], _ new: [InstanceRef]) -> (front: Int, back: Int) {
+        old.withUnsafeBufferPointer { po in
+            new.withUnsafeBufferPointer { pn in
+                guard let bo = po.baseAddress, let bn = pn.baseAddress else { return (0, 0) }
+                let shorter = min(po.count, pn.count)
+                var front = 0
+                while front < shorter, sameShadowShape(bo + front, bn + front) { front += 1 }
+                var back = 0
+                while front + back < shorter,
+                      sameShadowShape(bo + (po.count - 1 - back), bn + (pn.count - 1 - back)) { back += 1 }
+                return (front, back)
+            }
         }
     }
 

@@ -140,4 +140,32 @@ extension IlluminatoramaRenderer {
             }
         }
     }
+
+    /// Do two draws rasterise identical shadow depth? The fields the shadow depth pass reads (the
+    /// same set as `ShadowShapeKey`): mesh kind, model matrix, sway mode/lean/jostle and the field
+    /// sink's tagGlow.y/.z. Read in place (no `InstanceRef` copies, which retain the mesh kind's
+    /// string), cheap float fields first, the mesh kind last.
+    @inline(__always)
+    static func sameShadowShape(_ x: UnsafePointer<InstanceRef>, _ y: UnsafePointer<InstanceRef>) -> Bool {
+        x.pointee.data.modelMatrix == y.pointee.data.modelMatrix
+            && x.pointee.data.swayMode == y.pointee.data.swayMode
+            && x.pointee.data.swayLean == y.pointee.data.swayLean
+            && x.pointee.data.swayJostle == y.pointee.data.swayJostle
+            && x.pointee.data.tagGlow.y == y.pointee.data.tagGlow.y
+            && x.pointee.data.tagGlow.z == y.pointee.data.tagGlow.z
+            && x.pointee.meshKind == y.pointee.meshKind
+    }
+
+    /// Same length and every pair `sameShadowShape`.
+    static func sameShadowShapes(_ a: [InstanceRef], _ b: [InstanceRef]) -> Bool {
+        guard a.count == b.count else { return false }
+        return a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in
+                guard let ba = pa.baseAddress, let bb = pb.baseAddress else { return true }
+                if ba == bb { return true }
+                for i in 0..<pa.count where !sameShadowShape(ba + i, bb + i) { return false }
+                return true
+            }
+        }
+    }
 }

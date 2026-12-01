@@ -71,16 +71,9 @@ extension IlluminatoramaRenderer {
             // so SHAPE stability keeps the up-to-32-pass shadow reuse alive
             // under animated materials. Compared per-field only on full-compare
             // misses, so the static-scene fast path never pays for it.
-            let shapeHeld = instances.count == gbs.lastUploadedInstances.count
-                && zip(instances, gbs.lastUploadedInstances).allSatisfy {
-                    $0.meshKind == $1.meshKind
-                        && $0.data.modelMatrix == $1.data.modelMatrix
-                        && $0.data.swayMode == $1.data.swayMode
-                        && $0.data.swayLean == $1.data.swayLean
-                        && $0.data.swayJostle == $1.data.swayJostle
-                        && $0.data.tagGlow.y == $1.data.tagGlow.y   // DH-1668: the shadow stage's
-                        && $0.data.tagGlow.z == $1.data.tagGlow.z   // field sink reads these
-                }
+            // (`sameShadowShapes` reads the arrays in place: on a board of tens of thousands of draws
+            // the old zip-and-copy compare was a large share of the main thread every moving frame.)
+            let shapeHeld = Self.sameShadowShapes(instances, gbs.lastUploadedInstances)
             gbs.instanceShapeStableFrames = shapeHeld ? gbs.instanceShapeStableFrames + 1 : 0
             if !shapeHeld {   // DH-1590 (+ DH-1668: timed — the swap diff reads mesh contents)
                 let t0 = CACurrentMediaTime()
