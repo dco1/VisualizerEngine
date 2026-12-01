@@ -37,7 +37,7 @@ extension IlluminatoramaRenderer {
 
     /// The fields the shadow depth pass reads — the same set `updateSceneStability`'s shape check
     /// compares. Two instances with equal keys rasterise identical depth.
-    private struct ShadowShapeKey: Hashable {
+    struct ShadowShapeKey: Hashable {
         let kind: MeshKind
         let m: SIMD16<Float>
         let swayMode: UInt32
@@ -59,18 +59,16 @@ extension IlluminatoramaRenderer {
     /// Record the casters whose shadow shape differs between `old` (last frame's upload) and `new`
     /// — into the spot atlas's record (DH-1590) and the sun cascades' (DH-1668), each kept only
     /// while its consumer's per-region reuse is on.
-    func recordShadowCasterChange(old: [InstanceRef], new: [InstanceRef]) {
+    /// `from`: for lists of one length, an index before which every pair is known to match (the caller's own
+    /// first-difference scan), so the diff does not walk the matching front twice.
+    func recordShadowCasterChange(old: [InstanceRef], new: [InstanceRef], from: Int = 0) {
         shd.lastShapeChangeTally = (0, 0, 0, old.count == new.count)
         guard casterChangeRecording else { return }
         if old.count == new.count {
             // Same length: the multiset difference is contained in the differing indices (both sides).
             var diffMemo: [SwapPair: IlluminatoramaMesh.ShapeDiff] = [:]
-            let differing: [Int] = old.withUnsafeBufferPointer { po in
-                new.withUnsafeBufferPointer { pn in
-                    guard let bo = po.baseAddress, let bn = pn.baseAddress else { return [] }
-                    return (0..<pn.count).filter { !Self.sameShadowShape(bo + $0, bn + $0) }
-                }
-            }
+            // A plain loop (+HotLoops.swift): a `filter` closure here checked its actor once a draw.
+            let differing = Self.shadowShapeDifferences(old, new, from: from)
             for i in differing {
                 if old[i].meshKind != new[i].meshKind {
                     shd.lastShapeChangeTally.kind += 1
@@ -91,14 +89,12 @@ extension IlluminatoramaRenderer {
         // front and (aligned from the end) at the back cancel in the multiset, so only the stretch
         // between them is tallied: a list whose moving draws grow or shrink in the middle no longer
         // hashes every static draw on the board each frame.
+        // (Tallied in an open-addressing table on `ShadowShapeKey.fastHash`, +ShadowShapeTally.swift: the
+        // `Dictionary` it replaces hashed each draw's kind string with SipHash and copied each draw into it.)
         let (front, back) = Self.sharedShadowEnds(old, new)
-        var tally: [ShadowShapeKey: (count: Int, ref: InstanceRef)] = [:]
-        tally.reserveCapacity(max(old.count, new.count) - front - back)
-        for r in old[front..<(old.count - back)] { tally[ShadowShapeKey(r), default: (0, r)].count += 1 }
-        for r in new[front..<(new.count - back)] { tally[ShadowShapeKey(r), default: (0, r)].count -= 1 }
-        for (_, e) in tally where e.count != 0 {
+        for e in Self.shadowShapeTally(old, new, front: front, back: back) {
             shd.lastShapeChangeTally.other += 1
-            guard addCasterChange(e.ref) else { return }
+            guard addCasterChange(e.fromOld ? old[e.index] : new[e.index]) else { return }
         }
     }
 

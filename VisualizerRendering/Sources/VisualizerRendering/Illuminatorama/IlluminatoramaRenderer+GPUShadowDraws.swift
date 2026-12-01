@@ -155,17 +155,25 @@ extension IlluminatoramaRenderer {
 
     private func buildGPUShadowTable(_ key: GPUShadowTableKey) -> GPUShadowDrawTable {
         gds.tablesBuilt += 1
-        let repacked = Set(key.repacked)
+        // The kind sets are probed by each group's kind hash, kept from the grouping (`KindProbe`): this runs every
+        // frame the draws move, and hashing every group's kind string into each set was most of its cost.
+        let repacked = KindProbe(key.repacked), hiddenKinds = KindProbe(key.hidden), noSun = KindProbe(key.noSun)
+        let kindHashes = meshGroupKindHashes()
         let instStride = MemoryLayout<IlluminatoramaInstance>.stride
         var buckets: [[IlluminatoramaGPUShadowRecord]] = [[], [], []]   // .front, .back, .none
         var bucketMeshes: [[IlluminatoramaMesh]] = [[], [], []]
         var fallback: [Int] = [], hidden = 0
         var resources: [MTLResource] = []
-        var seen = Set<ObjectIdentifier>()
+        var seen = Set<ObjectIdentifier>(minimumCapacity: gbs.meshGroups.count)
+        // Each group's mesh from the per-layout cache (`refreshMeshGroupMeshes`), not the table by kind.
+        let groupMeshes = gbs.meshGroupMeshes.count == gbs.meshGroups.count ? gbs.meshGroupMeshes
+                                                                            : gbs.meshGroups.map { meshes[$0.kind] }
         for (gi, group) in gbs.meshGroups.enumerated() {
-            guard let mesh = meshes[group.kind], !mesh.tracedOnly else { continue }
-            if key.hidden.contains(group.kind) { hidden += 1; continue }
-            if mesh.indirectDrawBuffer != nil || mesh.gpuInstanceBuffer != nil || repacked.contains(group.kind)
+            guard let mesh = groupMeshes[gi], !mesh.tracedOnly else { continue }
+            let kindHash = kindHashes[gi]
+            if !hiddenKinds.isEmpty, hiddenKinds.contains(group.kind, hash: kindHash) { hidden += 1; continue }
+            if mesh.indirectDrawBuffer != nil || mesh.gpuInstanceBuffer != nil
+                || (!repacked.isEmpty && repacked.contains(group.kind, hash: kindHash))
                 || (mesh.leafCutout && key.leafCutout) || mesh.indexCount < 1 {
                 fallback.append(gi)
                 continue
@@ -178,7 +186,7 @@ extension IlluminatoramaRenderer {
             r.instanceCount = UInt32(group.count)
             r.triangles = UInt32(clamping: (mesh.indexCount / 3) * group.count)
             if mesh.indexType == .uint32 { r.flags |= IlluminatoramaGPUShadowRecord.uint32Indices }
-            if key.noSun.contains(group.kind) { r.flags |= IlluminatoramaGPUShadowRecord.noSunShadow }
+            if !noSun.isEmpty, noSun.contains(group.kind, hash: kindHash) { r.flags |= IlluminatoramaGPUShadowRecord.noSunShadow }
             let b = gi < gbs.meshGroupCullBounds.count ? gbs.meshGroupCullBounds[gi] : .unbounded
             if b.isBounded {
                 r.flags |= IlluminatoramaGPUShadowRecord.bounded
@@ -192,8 +200,11 @@ extension IlluminatoramaRenderer {
                 resources.append(mesh.vertexBuffer); resources.append(mesh.indexBuffer)
             }
         }
-        let all = buckets.flatMap { $0 }
-        let meshesFlat = bucketMeshes.flatMap { $0 }
+        let all = buckets[0] + buckets[1] + buckets[2]
+        let meshesFlat = bucketMeshes[0] + bucketMeshes[1] + bucketMeshes[2]
+        var flags: [UInt8] = []
+        flags.reserveCapacity(meshesFlat.count)
+        for m in meshesFlat { flags.append(GPUShadowDrawTable.flags(m)) }
         var ranges: [(cull: MTLCullMode, range: Range<Int>)] = []
         var at = 0
         for (b, cull) in [MTLCullMode.front, .back, .none].enumerated() {
@@ -201,15 +212,44 @@ extension IlluminatoramaRenderer {
         }
         var buf: MTLBuffer?
         if !all.isEmpty {
-            buf = all.withUnsafeBytes {
-                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+            buf = all.withUnsafeBytes { bytes in
+                guard let b = recordBuffer(length: bytes.count) else { return nil }
+                b.contents().copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                return b
             }
-            buf?.label = "Illuminatorama.shadow.gpuDrawRecords"
         }
         return GPUShadowDrawTable(key: key, records: buf, count: all.count, buckets: ranges,
                                   fallback: fallback, hiddenGroups: hidden, resources: resources,
-                                  meshes: meshesFlat, flags: meshesFlat.map(GPUShadowDrawTable.flags))
+                                  meshes: meshesFlat, flags: flags)
     }
+
+    /// A shared buffer of at least `length` bytes for a new table's records: a pooled one no frame in flight still
+    /// reads (`GPUShadowFrameSlot.keepAlive` holds the table a slot's commands point into until its frame completes),
+    /// else a new one, pooled. The contents are overwritten whole up to `length`; the kernel reads `table.count`.
+    private func recordBuffer(length: Int) -> MTLBuffer? {
+        func inFlight(_ b: MTLBuffer) -> Bool {
+            for slot in gds.slots where !slot.isFree {
+                for o in slot.keepAlive where o === b { return true }
+            }
+            return false
+        }
+        if let i = gds.recordPool.firstIndex(where: { $0.length >= length && !inFlight($0) }) {
+            return gds.recordPool[i]
+        }
+        guard let b = device.makeBuffer(length: max(length, length + length / 2), options: .storageModeShared) else {
+            return nil
+        }
+        b.label = "Illuminatorama.shadow.gpuDrawRecords"
+        if gds.recordPool.count >= Self.gpuShadowRecordPoolSize,
+           let i = gds.recordPool.firstIndex(where: { !inFlight($0) }) {
+            gds.recordPool.remove(at: i)
+        }
+        gds.recordPool.append(b)
+        return b
+    }
+
+    /// Record buffers kept for reuse (a frame in flight per slot holds at most one each).
+    static let gpuShadowRecordPoolSize = 6
 
     // MARK: - Slots and pipelines
 

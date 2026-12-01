@@ -118,7 +118,7 @@ extension IlluminatoramaRenderer {
         // never marks its foliage instances therefore gets NO wind and no error — the inert
         // feature this renderer keeps re-learning. Say so once, on the frame it happens.
         if treeWindStrength > 0, !pfx.warnedWindWithoutOptIn,
-           !instances.contains(where: { $0.data.windScale > 0 }) {
+           !Self.anyWindScaled(instances) {
             pfx.warnedWindWithoutOptIn = true
             print("[illuminatorama] treeWindStrength=\(treeWindStrength) but no instance sets "
                   + "windScale>0 — the vegetation wind is INERT. Set `windScale = 1` on the "
@@ -147,13 +147,16 @@ extension IlluminatoramaRenderer {
         let none = IlluminatoramaInstance.SuperquadricParam(invModel: matrix_identity_float4x4, shape: .zero)
         instances.withUnsafeBufferPointer { src in
             layout.order.withUnsafeBufferPointer { order in
-                for (dstIdx, srcIdx) in order.enumerated() {
-                    let ref = src[srcIdx]
-                    dst[dstIdx] = ref.data
-                    if let s = ref.superquadricShape {
+                // Each record read in place (`ref` was a whole `InstanceRef` copy a draw: its mesh kind retained and
+                // released, ~300 bytes moved twice).
+                guard let base = src.baseAddress else { return }
+                for dstIdx in 0..<order.count {
+                    let ref = base + order[dstIdx]
+                    dst[dstIdx] = ref.pointee.data
+                    if let s = ref.pointee.superquadricShape {
                         let isEllipsoid = (abs(s.x - 1) < 1e-3 && abs(s.y - 1) < 1e-3)
                         sqDst[dstIdx] = IlluminatoramaInstance.SuperquadricParam(
-                            invModel: simd_inverse(ref.data.modelMatrix),
+                            invModel: simd_inverse(ref.pointee.data.modelMatrix),
                             shape: SIMD4(s.x, s.y, isEllipsoid ? 1 : 0, 0))
                     } else {
                         sqDst[dstIdx] = none
@@ -179,25 +182,24 @@ extension IlluminatoramaRenderer {
         gbs.meshGroupCullBounds.removeAll(keepingCapacity: true)
         let total = gbs.meshGroups.last.map { $0.start + $0.count } ?? 0
         guard total > 0 else { return }
-        let repacked = fxs.gpuRepackTasks.isEmpty ? [] : Set(fxs.gpuRepackTasks.map(\.kind))
+        // The repacked kinds are a handful (the GPU-deformed meshes): probed by each group's kind hash, kept from the
+        // grouping, not by hashing every group's kind string into a set every frame.
+        let repacked = KindProbe(fxs.gpuRepackTasks.map(\.kind))
+        let kindHashes = repacked.isEmpty ? [] : meshGroupKindHashes()
+        let wind = treeWindStrength   // read once (an accessor with exclusivity checks), not once a draw
         let inst = currentInstanceBuffer.contents()
             .bindMemory(to: IlluminatoramaInstance.self, capacity: total)
+        let groupMeshes = gbs.meshGroupMeshes.count == gbs.meshGroups.count ? gbs.meshGroupMeshes
+                                                                            : gbs.meshGroups.map { meshes[$0.kind] }
         for (gi, group) in gbs.meshGroups.enumerated() {
-            guard !hostWritesInstances, repacked.isEmpty || !repacked.contains(group.kind),
-                  let mesh = groupMesh(gi, group), mesh.cpuAuthoredVertices,
+            guard !hostWritesInstances, repacked.isEmpty || !repacked.contains(group.kind, hash: kindHashes[gi]),
+                  let mesh = groupMeshes[gi], mesh.cpuAuthoredVertices,
                   let local = mesh.boundingSphere else {
                 gbs.meshGroupCullBounds.append(.unbounded)
                 continue
             }
-            var bounds = IlluminatoramaCullBounds.empty
-            var bounded = true
-            for i in group.start ..< group.start + group.count {
-                guard let sphere = IlluminatoramaCullBounds.worldSphere(
-                    local: local, instance: inst[i], treeWindStrength: treeWindStrength,
-                    windMax: { mesh.windAttributeMax }) else { bounded = false; break }
-                bounds.formUnion(center: sphere.center, radius: sphere.radius)
-            }
-            gbs.meshGroupCullBounds.append(bounded ? bounds : .unbounded)
+            gbs.meshGroupCullBounds.append(Self.groupCullBounds(inst + group.start, count: group.count, local: local,
+                                                                treeWindStrength: wind, mesh: mesh))
         }
     }
 

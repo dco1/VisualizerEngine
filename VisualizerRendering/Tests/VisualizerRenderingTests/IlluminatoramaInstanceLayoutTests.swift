@@ -92,7 +92,7 @@ final class IlluminatoramaInstanceLayoutTests: XCTestCase {
         let list = [ref("x", x: 0), ref("y", x: 1), ref("x", x: 2), ref("x", x: 3), ref("z", x: 4), ref("y", x: 5, id: 3)]
         let l = R.layout(of: list, reusing: .init())
         XCTAssertEqual(l.order, [0, 2, 3, 1, 5, 4])
-        XCTAssertEqual(l.kindHashes, list.map(\.meshKind.hashValue))
+        XCTAssertEqual(l.kindHashes, list.map(\.meshKind.fastHash))
         XCTAssertEqual(l.slotKeys, R.slotKeys(list, order: l.order))
         XCTAssertTrue(l.holds(list))
         XCTAssertFalse(l.holds(Array(list.dropLast())))

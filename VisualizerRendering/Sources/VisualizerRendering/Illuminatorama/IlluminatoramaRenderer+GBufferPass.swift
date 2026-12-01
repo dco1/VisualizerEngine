@@ -172,14 +172,20 @@ extension IlluminatoramaRenderer {
         var interiorBound = false
         var cutoutBound = false   // DH-1487
         var substrateBiased = false
+        // The kind sets this loop consults, probed by each group's kind hash (`KindProbe`): a set or dictionary
+        // probe hashed the group's kind string, several times a group, every frame.
+        let kindHashes = meshGroupKindHashes()
+        let skipKinds = KindProbe(gbs.impostorMeshKinds.union(rts.rtProxyMeshKinds).union(shadowOnlyMeshKinds))
+        let substrateKinds = KindProbe(substrateMeshKinds)
+        let interiorMapped = interiorMappedMeshKinds
+        let interiorKinds = KindProbe(interiorMapped.keys), prevPosKinds = KindProbe(prevPosByKind.keys)
         for (gi, group) in gbs.meshGroups.enumerated() {
-            if deferred.contains(gi) { continue }   // the visibility buffer draws it (culled above)
+            if !deferred.isEmpty, deferred.contains(gi) { continue }   // the visibility buffer draws it (culled above)
+            let kindHash = kindHashes[gi]
             // Superquadric impostor box kinds are drawn by the impostor pipeline
             // below; RT-proxy kinds exist only in the TLAS; shadow-only kinds are
             // lighting occluders that draw solely into the shadow maps. All skipped here.
-            if (!gbs.impostorMeshKinds.isEmpty && gbs.impostorMeshKinds.contains(group.kind)) ||
-               (!rts.rtProxyMeshKinds.isEmpty && rts.rtProxyMeshKinds.contains(group.kind)) ||
-               (!shadowOnlyMeshKinds.isEmpty && shadowOnlyMeshKinds.contains(group.kind)) { continue }
+            if !skipKinds.isEmpty, skipKinds.contains(group.kind, hash: kindHash) { continue }
             guard let mesh = groupMesh(gi, group) else { continue }
             if shouldCull(gi, group, mesh, cullClip, drawn: \.gbufferDrawn, culled: \.gbufferCulled) { continue }
             // Two-sided meshes (open / dynamic MC fluid surfaces) render cull
@@ -190,7 +196,7 @@ extension IlluminatoramaRenderer {
             // The substrate takes a depth-buffer bias so a millimetre of lift on top of it keeps
             // winning at any distance (see `substrateMeshKinds`). Tracked like `cull` — one
             // state change per run of groups, not per group.
-            let wantBias = substrateMeshKinds.contains(group.kind)
+            let wantBias = !substrateKinds.isEmpty && substrateKinds.contains(group.kind, hash: kindHash)
             if wantBias != substrateBiased {
                 substrateBiased = wantBias
                 enc.setDepthBias(wantBias ? substrateDepthBias : 0, slopeScale: 0, clamp: 0)
@@ -199,9 +205,11 @@ extension IlluminatoramaRenderer {
             // Issue #65 — deforming GPU meshes draw with the kUsePrevVerts pipeline
             // and bind their per-vertex prev positions at buffer(5); every other
             // group uses the base pipeline (which declares no buffer(5)).
-            let prevPos = prevPosByKind[group.kind]
+            let prevPos = !prevPosKinds.isEmpty && prevPosKinds.contains(group.kind, hash: kindHash)
+                ? prevPosByKind[group.kind] : nil
             // Interior-mapped kinds (opt-in): their own pipeline + params at fragment buffer(9).
-            if let imap = interiorMappedMeshKinds[group.kind], prevPos == nil,
+            if !interiorKinds.isEmpty, interiorKinds.contains(group.kind, hash: kindHash),
+               let imap = interiorMapped[group.kind], prevPos == nil,
                let ip = interiorGBufferPipeline(extended: extended) {
                 if !interiorBound { enc.setRenderPipelineState(ip) }
                 interiorBound = true

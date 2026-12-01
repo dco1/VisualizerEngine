@@ -167,6 +167,9 @@ final class GPUShadowDrawState {
     #endif
     var table: GPUShadowDrawTable?
     var slots: [GPUShadowFrameSlot] = []
+    /// Record buffers of tables built before, rewritten by the next build once no frame in flight holds them
+    /// (a table is rebuilt every frame the draws move: a fresh `makeBuffer` each time was a measurable share).
+    var recordPool: [MTLBuffer] = []
     var cullPipeline: MTLComputePipelineState?
     var drawPipeline: MTLRenderPipelineState?
     var argumentEncoder: MTLArgumentEncoder?

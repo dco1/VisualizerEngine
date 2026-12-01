@@ -73,16 +73,20 @@ extension IlluminatoramaRenderer {
             // misses, so the static-scene fast path never pays for it.
             // (`sameShadowShapes` reads the arrays in place: on a board of tens of thousands of draws
             // the old zip-and-copy compare was a large share of the main thread every moving frame.)
-            let shapeHeld = Self.sameShadowShapes(instances, gbs.lastUploadedInstances)
+            // (The first differing pair is kept, so the caster diff starts there rather than walking the
+            // matching front of the list a second time.)
+            let sameLength = instances.count == gbs.lastUploadedInstances.count
+            let firstShapeDiff = sameLength ? Self.firstShadowShapeDifference(instances, gbs.lastUploadedInstances) : 0
+            let shapeHeld = firstShapeDiff == nil
             gbs.instanceShapeStableFrames = shapeHeld ? gbs.instanceShapeStableFrames + 1 : 0
-            if !shapeHeld {   // DH-1590 (+ DH-1668: timed — the swap diff reads mesh contents)
+            if let firstShapeDiff {   // DH-1590 (+ DH-1668: timed — the swap diff reads mesh contents)
                 let t0 = CACurrentMediaTime()
-                recordShadowCasterChange(old: gbs.lastUploadedInstances, new: instances)
+                recordShadowCasterChange(old: gbs.lastUploadedInstances, new: instances, from: firstShapeDiff)
                 shd.lastCasterRecordMs = (CACurrentMediaTime() - t0) * 1000
             }
             gbs.instanceStableFrames = 0
             gbs.lastUploadedInstances = instances   // COW reference, no deep copy
-            gbs.contentHasSway = instances.contains { $0.data.swayMode >= 2 }
+            gbs.contentHasSway = Self.anySwaying(instances)
             rebuildSwayingSpheres()
         }
         if glassNow.count == gls.lastGlassFlat.count,

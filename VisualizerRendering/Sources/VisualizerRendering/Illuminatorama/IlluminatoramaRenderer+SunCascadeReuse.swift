@@ -174,10 +174,10 @@ extension IlluminatoramaRenderer {
     /// sun and jitter all held. (Counting them live re-rendered the house's region of every cascade
     /// on every still frame of 4000 Sunset, whose Signack-cut indirect draws sit inside the house.)
     private func liveShadowCasterBounds() -> [IlluminatoramaCullBounds]? {
-        let repacked = Set(fxs.gpuRepackTasks.map(\.kind))
-        if !repacked.isEmpty, gbs.meshGroups.contains(where: {
-            repacked.contains($0.kind) && !directionalShadowExcludedKinds.contains($0.kind)
-        }) { return nil }
+        // Is any repacked kind drawn this frame and casting a sun shadow? Asked of the handful of repacked kinds
+        // (`meshGroupRange` holds exactly this frame's groups), not of every group by hashing its kind.
+        for task in fxs.gpuRepackTasks where gbs.meshGroupRange[task.kind] != nil
+            && !directionalShadowExcludedKinds.contains(task.kind) { return nil }
         guard gbs.contentHasSway else { return [] }
         var out: [IlluminatoramaCullBounds] = []
         for s in shd.swayingSpheres {

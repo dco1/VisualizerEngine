@@ -203,6 +203,10 @@ final class GBufferState {
     /// `(instanceLayout.serial, meshesVersion)`.
     var meshGroupMeshes: [IlluminatoramaMesh?] = []
     var meshGroupMeshesKey = (-1, -1)
+    /// The kinds and kind hashes `meshGroupMeshes` was built for (index-parallel), so the next refresh under the
+    /// same mesh table reuses each kind's mesh without a table probe.
+    var meshGroupMeshKinds: [IlluminatoramaRenderer.MeshKind] = []
+    var meshGroupMeshHashes: [Int] = []
 }
 
 // MARK: - Pipeline / resource construction (called from `init`, in the order it lists)
