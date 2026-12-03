@@ -2008,7 +2008,9 @@ kernel void illumi_lighting(
         // fragment through that face's VP, and PCF-compare — identical machinery to
         // the spot path, just with a face select in front.
         float visibility = 1.0;
-        if (pl.castsShadow != 0u && pl.shadowCubeIndex >= 0) {
+        // A surface facing away from the light gets exactly 0 from `brdf` / `brdfDiffuse` (their `NdotL <= 0`
+        // return), so its nine shadow taps decide nothing and are not taken.
+        if (pl.castsShadow != 0u && pl.shadowCubeIndex >= 0 && dot(N, L) > 0.0) {
             float3 d = -L;                     // bulb → fragment
             float3 ad = abs(d);
             uint face;
@@ -2098,7 +2100,7 @@ kernel void illumi_lighting(
         // (slice forced to -1 by `updateSpotShadows`) and any spot beyond
         // the atlas capacity.
         float visibility = 1.0;
-        if (sl.shadowSliceIndex >= 0) {
+        if (sl.shadowSliceIndex >= 0 && dot(N, L) > 0.0) {   // facing away ⇒ `brdf` returns exactly 0: no taps (see the point loop)
             float4 lsPos = sl.shadowMatrix * float4(worldPos, 1.0);
             float2 lsNDC = lsPos.xy / lsPos.w;
             float  lsZ   = lsPos.z  / lsPos.w;

@@ -38,7 +38,7 @@ kernel void illumi_light_tiles(
     const device AreaLight*       areaLights  [[buffer(4)]],
     device uint*                  tileMasks   [[buffer(12)]],
     constant uint&                enabled     [[buffer(13)]],
-    depth2d<float, access::read>  gDepth      [[texture(3)]],
+    depth2d<float, access::sample> gDepth     [[texture(3)]],
     uint2                         tile        [[thread_position_in_grid]])
 {
     uint w = gDepth.get_width(), h = gDepth.get_height();
@@ -51,14 +51,30 @@ kernel void illumi_light_tiles(
         return;
     }
 
+    // No local lights: nothing to mask, so the depth scan below (the pass's whole cost) is skipped. The
+    // lighting kernel's loops run zero times either way.
+    if (frame.pointLightCount + frame.spotLightCount + frame.areaLightCount == 0u) {
+        for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = 0u;
+        return;
+    }
+
     // The tile's depth range over its geometry (sky = the cleared 1.0, which the lighting kernel never lights).
+    // Read four texels a call (`gather` at the shared corner of a 2 × 2 block returns exactly those texels,
+    // unfiltered): the scan is this pass's cost — 256 serial reads a thread measured ~0.9 ms a frame whatever
+    // the light count. A tile clipped by the frame edge to an odd extent gathers past the edge, where
+    // clamp-to-edge repeats the tile's own last texel, so the range is the same one the per-texel scan found.
+    constexpr sampler tileDepthSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     uint2 p0 = tile * kLightTileSize, p1 = min(p0 + kLightTileSize, uint2(w, h));
+    float2 invSize = 1.0 / float2(w, h);
     float zMin = 1.0, zMax = 0.0;
-    for (uint y = p0.y; y < p1.y; ++y) {
-        for (uint x = p0.x; x < p1.x; ++x) {
-            float z = gDepth.read(uint2(x, y));
-            if (z >= 0.99999) continue;
-            zMin = min(zMin, z); zMax = max(zMax, z);
+    for (uint y = p0.y; y < p1.y; y += 2u) {
+        for (uint x = p0.x; x < p1.x; x += 2u) {
+            float4 z = gDepth.gather(tileDepthSampler, (float2(x, y) + 1.0) * invSize);
+            bool4 geo = z < 0.99999;
+            zMin = min(zMin, min(min(select(1.0, z.x, geo.x), select(1.0, z.y, geo.y)),
+                                 min(select(1.0, z.z, geo.z), select(1.0, z.w, geo.w))));
+            zMax = max(zMax, max(max(select(0.0, z.x, geo.x), select(0.0, z.y, geo.y)),
+                                 max(select(0.0, z.z, geo.z), select(0.0, z.w, geo.w))));
         }
     }
     uint mask[kLightTileWords];
