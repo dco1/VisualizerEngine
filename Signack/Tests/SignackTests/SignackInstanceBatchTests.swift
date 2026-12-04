@@ -238,6 +238,82 @@ final class SignackInstanceBatchTests: XCTestCase {
         print(report)
         try? report.write(toFile: NSTemporaryDirectory() + "signack-s6-batch-cost.txt", atomically: true, encoding: .utf8)
     }
+
+    /// Many batches in one pass: the stage-by-stage concurrent encoding (`concurrentStages`) puts every
+    /// instance of every batch in the same bucket, list and shadow view as the batch-by-batch serial
+    /// encoding, and prints both costs at 58 batches (a neighbourhood's worth of tree types).
+    func testConcurrentStagesMatchTheSerialPass() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let pipelines = SignackGPUPipelines.shared(device: device) else { throw XCTSkip("no Metal") }
+        let rungs = Self.rungs()
+        let count = 58, stride = 16
+        let sunView = simd_float4x4(lookAt: SIMD3(-60, 80, 60), target: SIMD3(0, 0, -10))
+        let views: [SignackFrustum] = [20, 60, 160].map {
+            SignackFrustum(clip: simd_float4x4(orthoHalf: $0, depth: 400) * sunView)
+        }
+        var batches: [SignackGPUInstanceBatch] = []
+        for k in 0..<count {
+            let n = 20 + (k * 37) % 400
+            guard let b = SignackGPUInstanceBatch(device: device, rungs: rungs, impostorIndexCount: 24,
+                                                  capacity: n, instanceStride: stride) else { return XCTFail("batch") }
+            var s: UInt64 = UInt64(k + 1)
+            func r() -> Float { s = s &* 6364136223846793005 &+ 1442695040888963407; return Float(s >> 40) / Float(1 << 24) }
+            b.setInstances(count: n) { raw, bb in
+                for i in 0..<n {
+                    raw.storeBytes(of: SIMD4<UInt32>(UInt32(i), UInt32(k), 7, 7), toByteOffset: i * stride, as: SIMD4<UInt32>.self)
+                    let scale = 0.4 + r()
+                    bb[i] = SignackGPUInstanceBounds(center: SIMD3((r() - 0.5) * 300, 0.5, (r() - 0.5) * 300),
+                                                     radius: 3 * scale, scale: scale)
+                }
+            }
+            if k % 5 != 0 { b.shadowViews = views }   // some batches carry no views
+            batches.append(b)
+        }
+        let work = batches.map { ($0, Self.view()) }
+        defer { SignackGPUInstancePass.concurrentStages = true }
+
+        /// Per batch: every list's instance ids per bucket (primary, shadow, then each view), as sets.
+        func snapshot() -> [[Set<UInt32>]] {
+            batches.map { b in
+                var out: [Set<UInt32>] = []
+                let args = b.drawArgs.contents(), lists = b.lists.contents()
+                func ids(_ offset: Int) -> Set<UInt32> {
+                    let n = Int(args.load(fromByteOffset: offset + 4, as: UInt32.self))
+                    let base = Int(args.load(fromByteOffset: offset + 16, as: UInt32.self))
+                    let got = (0..<n).map { lists.load(fromByteOffset: (base + $0) * stride, as: UInt32.self) }
+                    XCTAssertEqual(got.count, Set(got).count, "each instance once")
+                    return Set(got)
+                }
+                for bucket in 0..<b.bucketCount {
+                    out.append(ids(SignackGPUInstanceBatch.primaryOffset(bucket: bucket)))
+                    out.append(ids(SignackGPUInstanceBatch.shadowOffset(bucket: bucket)))
+                    for v in 0..<b.shadowViews.count {
+                        out.append(ids(SignackGPUInstanceBatch.shadowViewOffset(view: v, bucket: bucket)))
+                    }
+                }
+                return out
+            }
+        }
+        func run(concurrent: Bool) -> (lists: [[Set<UInt32>]], ms: Double) {
+            SignackGPUInstancePass.concurrentStages = concurrent
+            var times: [Double] = []
+            for _ in 0..<40 {
+                guard let cb = queue.makeCommandBuffer() else { XCTFail("cb"); break }
+                SignackGPUInstancePass.encode(work, pipelines: pipelines, commandBuffer: cb)
+                cb.commit(); cb.waitUntilCompleted()
+                times.append((cb.gpuEndTime - cb.gpuStartTime) * 1000)
+            }
+            times.sort()
+            return (snapshot(), times[times.count / 2])
+        }
+        let serial = run(concurrent: false), concurrent = run(concurrent: true), again = run(concurrent: false)
+        XCTAssertGreaterThan(serial.lists.reduce(0) { $0 + $1.reduce(0) { $0 + $1.count } }, 1000, "the pass placed instances")
+        for k in 0..<count {
+            XCTAssertEqual(concurrent.lists[k], serial.lists[k], "batch \(k): same instances in every list")
+        }
+        print(String(format: "S6 instance pass, %d batches: serial %.4f ms · concurrent stages %.4f ms · serial %.4f ms",
+                     count, serial.ms, concurrent.ms, again.ms))
+    }
 }
 
 private extension simd_float4x4 {

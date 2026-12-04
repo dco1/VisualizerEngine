@@ -71,6 +71,15 @@ public final class SignackGPUCut: @unchecked Sendable {
 
     /// Encode this instance's select → compact → finalize for `view` into `encoder` (serial).
     public func encode(view: SignackView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
+        bind(view: view, pipelines: pipelines, encoder: enc)
+        for stage in Stage.allCases { dispatch(stage, pipelines: pipelines, encoder: enc) }
+    }
+
+    /// The four kernels of one cut, in the order they must run.
+    enum Stage: CaseIterable { case classify, viewsPrefix, write, finalize }
+
+    /// Bind this cut's uniforms and buffers for `view`.
+    func bind(view: SignackView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
         var u = SignackGPUCutUniforms(view: view, clusterCount: hierarchy.clusterCount,
                                       capacity: hierarchy.maxCutIndices)
         // Routing needs a threadgroup per cluster with a thread per triangle (≤ 128).
@@ -84,7 +93,6 @@ public final class SignackGPUCut: @unchecked Sendable {
             enc.setBuffer(hierarchy.indexBuffer, offset: 0, index: 9)   // bound, never read
         }
         enc.setBytes(&route, length: MemoryLayout<SignackGPURouteUniforms>.stride, index: 8)
-        let n = hierarchy.clusterCount
         enc.setBytes(&u, length: MemoryLayout<SignackGPUCutUniforms>.stride, index: 0)
         enc.setBuffer(hierarchy.clusterBuffer, offset: 0, index: 1)
         enc.setBuffer(flags, offset: 0, index: 2)
@@ -96,24 +104,31 @@ public final class SignackGPUCut: @unchecked Sendable {
         SignackGPUShadowViewUniforms(shadowViews, poolCapacity: shadowViewPool).bind(enc, index: 10)
         enc.setBuffer(viewMask, offset: 0, index: 11)
         SignackGPUOcclusion.bind(occlusion, enc, buffer: 12, texture: 0, fallback: pipelines.blankHiZ)
+    }
 
-        enc.setComputePipelineState(pipelines.classify)
-        let w = min(64, pipelines.classify.maxTotalThreadsPerThreadgroup)
-        enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
-        if !shadowViews.isEmpty {   // DH-1465: each view's pool range, before any cluster is copied
+    /// Dispatch one stage for the cut bound by `bind`.
+    func dispatch(_ stage: Stage, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
+        let n = hierarchy.clusterCount, one = MTLSize(width: 1, height: 1, depth: 1)
+        switch stage {
+        case .classify:
+            enc.setComputePipelineState(pipelines.classify)
+            let w = min(64, pipelines.classify.maxTotalThreadsPerThreadgroup)
+            enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
+        case .viewsPrefix:   // DH-1465: each view's pool range, before any cluster is copied
+            guard !shadowViews.isEmpty else { return }
             enc.setComputePipelineState(pipelines.viewsPrefix)
-            enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            enc.dispatchThreads(one, threadsPerThreadgroup: one)
+        case .write:
+            enc.setComputePipelineState(pipelines.write)
+            // ≤128 triangles per cluster: one thread per triangle (each copies its 3 indices' worth by stride).
+            let tg = min(128, pipelines.write.maxTotalThreadsPerThreadgroup)
+            enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+        case .finalize:
+            enc.setComputePipelineState(pipelines.finalize)
+            enc.dispatchThreads(one, threadsPerThreadgroup: one)
         }
-        enc.setComputePipelineState(pipelines.write)
-        // ≤128 triangles per cluster: one thread per triangle (each copies its 3 indices' worth by stride).
-        let tg = min(128, pipelines.write.maxTotalThreadsPerThreadgroup)
-        enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
-        enc.setComputePipelineState(pipelines.finalize)
-        enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
     }
 
     /// Indices the LAST COMPLETED frame drew in its primary (camera) pass — read from shared memory
@@ -157,13 +172,35 @@ public final class SignackGPUCut: @unchecked Sendable {
     }
 }
 
-/// Encode many instances' cuts into one compute pass (one serial encoder; three dispatches each).
+/// Encode many instances' cuts into one compute pass.
+///
+/// Cuts share no writable memory (each owns its outputs; the hierarchy is read-only), so the pass runs
+/// stage by stage across ALL of them in a concurrent encoder with a buffer barrier between stages —
+/// see `SignackGPUInstancePass`. Same kernels, same inputs, same order within a cut.
 public enum SignackGPUCutPass {
+    /// Off = the old cut-by-cut serial encoding (A/B lever).
+    public nonisolated(unsafe) static var concurrentStages = true
+
     public static func encode(_ work: [(cut: SignackGPUCut, view: SignackView)],
-                              pipelines: SignackGPUPipelines, commandBuffer: MTLCommandBuffer) {
-        guard !work.isEmpty, let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+                              pipelines: SignackGPUPipelines, commandBuffer: MTLCommandBuffer,
+                              descriptor: MTLComputePassDescriptor? = nil) {
+        guard !work.isEmpty else { return }
+        let concurrent = concurrentStages && work.count > 1
+        let d = descriptor ?? MTLComputePassDescriptor()
+        d.dispatchType = concurrent ? .concurrent : .serial
+        guard let enc = commandBuffer.makeComputeCommandEncoder(descriptor: d) else { return }
         enc.label = "Signack.cut"
-        for w in work { w.cut.encode(view: w.view, pipelines: pipelines, encoder: enc) }
+        if concurrent {
+            for stage in SignackGPUCut.Stage.allCases {
+                if stage != .classify { enc.memoryBarrier(scope: .buffers) }
+                for w in work {
+                    w.cut.bind(view: w.view, pipelines: pipelines, encoder: enc)
+                    w.cut.dispatch(stage, pipelines: pipelines, encoder: enc)
+                }
+            }
+        } else {
+            for w in work { w.cut.encode(view: w.view, pipelines: pipelines, encoder: enc) }
+        }
         enc.endEncoding()
     }
 }

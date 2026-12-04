@@ -137,6 +137,13 @@ extension IlluminatoramaRenderer {
         return cb.makeComputeCommandEncoder()
     }
 
+    /// A compute-pass descriptor that puts a host's own in-frame compute pass (one it encodes into this frame's
+    /// command buffer from a hook) into the per-pass breakdown under `label`; nil when the pass timer is off or
+    /// out of sample slots (the host then makes a plain encoder).
+    public func passTimerDescriptor(_ label: String) -> MTLComputePassDescriptor? {
+        gbs.passTimer.descriptor(label: label)
+    }
+
     /// Raster counterpart of `timedComputeEncoder` — brackets the render pass with
     /// the same GPU timestamp pair so the G-buffer / shadow / glass / tonemap
     /// passes appear in the per-pass breakdown instead of vanishing into an

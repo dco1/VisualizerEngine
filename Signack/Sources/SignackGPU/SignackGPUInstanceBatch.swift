@@ -99,8 +99,18 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
         source.length + bounds.length + lists.length + drawArgs.length + counters.length + viewBook.length + instView.length
     }
 
-    /// Encode this frame's bucket sort for `view` (two dispatches) into `enc` (serial encoder).
+    /// Encode this frame's bucket sort for `view` (up to four dispatches) into `enc` (serial encoder).
     public func encode(view: SignackInstanceView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
+        let hasViews = bind(view: view, pipelines: pipelines, encoder: enc)
+        for stage in Stage.allCases { dispatch(stage, hasViews: hasViews, pipelines: pipelines, encoder: enc) }
+    }
+
+    /// The four kernels of one batch's sort, in the order they must run.
+    enum Stage: CaseIterable { case classify, viewsPrefix, viewsWrite, finalize }
+
+    /// Bind this batch's uniforms and buffers; returns whether it has shadow views this frame.
+    @discardableResult
+    func bind(view: SignackInstanceView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) -> Bool {
         var u = SignackGPUInstanceUniforms(view: view, batch: self)
         let views = Array(shadowViews.prefix(SignackShadowViews.maxViews))
         u.viewCount = UInt32(views.count)
@@ -114,23 +124,31 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
         enc.setBuffer(counters, offset: 0, index: 4)
         enc.setBuffer(drawArgs, offset: 0, index: 5)
         SignackGPUOcclusion.bind(occlusion, enc, buffer: 6, texture: 0, fallback: pipelines.blankHiZ)
-        if instanceCount > 0 {
-            enc.setComputePipelineState(pipelines.instancesClassify)
-            let w = min(64, pipelines.instancesClassify.maxTotalThreadsPerThreadgroup)
+        return !views.isEmpty
+    }
+
+    /// Dispatch one stage for the batch bound by `bind` (the stage's pipeline is set here).
+    func dispatch(_ stage: Stage, hasViews: Bool, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
+        func perInstance(_ p: MTLComputePipelineState) {
+            enc.setComputePipelineState(p)
+            let w = min(64, p.maxTotalThreadsPerThreadgroup)
             enc.dispatchThreads(MTLSize(width: instanceCount, height: 1, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
-            if !views.isEmpty {   // DH-1493 — the per-view copies
-                enc.setComputePipelineState(pipelines.instancesViewsPrefix)
-                enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-                enc.setComputePipelineState(pipelines.instancesViewsWrite)
-                let ww = min(64, pipelines.instancesViewsWrite.maxTotalThreadsPerThreadgroup)
-                enc.dispatchThreads(MTLSize(width: instanceCount, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: ww, height: 1, depth: 1))
-            }
         }
-        enc.setComputePipelineState(pipelines.instancesFinalize)
-        enc.dispatchThreads(MTLSize(width: bucketCount, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: bucketCount, height: 1, depth: 1))
+        switch stage {
+        case .classify:
+            if instanceCount > 0 { perInstance(pipelines.instancesClassify) }
+        case .viewsPrefix:   // DH-1493 — the per-view copies
+            guard instanceCount > 0, hasViews else { return }
+            enc.setComputePipelineState(pipelines.instancesViewsPrefix)
+            enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        case .viewsWrite:
+            if instanceCount > 0, hasViews { perInstance(pipelines.instancesViewsWrite) }
+        case .finalize:
+            enc.setComputePipelineState(pipelines.instancesFinalize)
+            enc.dispatchThreads(MTLSize(width: bucketCount, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: bucketCount, height: 1, depth: 1))
+        }
     }
 
     /// DH-1493 — instances per bucket that shadow view `view`'s records drew in the last completed frame.
@@ -159,12 +177,35 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
 }
 
 /// Encode many batches' bucket sorts into one compute pass.
+///
+/// Batches share no writable memory, so the pass runs stage by stage across ALL of them in a concurrent
+/// encoder — every batch's classify may run at once, then a buffer barrier, then every prefix, and so on.
+/// A serial encoder made each of the ~4 small dispatches per batch wait for the one before (58 batches:
+/// 232 dispatches in a row). Same kernels, same inputs, same order within a batch.
 public enum SignackGPUInstancePass {
+    /// Off = the old batch-by-batch serial encoding (A/B lever).
+    public nonisolated(unsafe) static var concurrentStages = true
+
     public static func encode(_ work: [(batch: SignackGPUInstanceBatch, view: SignackInstanceView)],
-                              pipelines: SignackGPUPipelines, commandBuffer: MTLCommandBuffer) {
-        guard !work.isEmpty, let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+                              pipelines: SignackGPUPipelines, commandBuffer: MTLCommandBuffer,
+                              descriptor: MTLComputePassDescriptor? = nil) {
+        guard !work.isEmpty else { return }
+        let concurrent = concurrentStages && work.count > 1
+        let d = descriptor ?? MTLComputePassDescriptor()
+        d.dispatchType = concurrent ? .concurrent : .serial
+        guard let enc = commandBuffer.makeComputeCommandEncoder(descriptor: d) else { return }
         enc.label = "Signack.instances"
-        for w in work { w.batch.encode(view: w.view, pipelines: pipelines, encoder: enc) }
+        if concurrent {
+            for stage in SignackGPUInstanceBatch.Stage.allCases {
+                if stage != .classify { enc.memoryBarrier(scope: .buffers) }
+                for w in work {
+                    let hasViews = w.batch.bind(view: w.view, pipelines: pipelines, encoder: enc)
+                    w.batch.dispatch(stage, hasViews: hasViews, pipelines: pipelines, encoder: enc)
+                }
+            }
+        } else {
+            for w in work { w.batch.encode(view: w.view, pipelines: pipelines, encoder: enc) }
+        }
         enc.endEncoding()
     }
 }

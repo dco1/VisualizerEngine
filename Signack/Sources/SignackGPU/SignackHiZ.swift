@@ -22,9 +22,11 @@ public final class SignackHiZ: @unchecked Sendable {
     /// Encode the pyramid build from `depth` (a depth texture, shader-readable). False when the
     /// pyramid could not be allocated (the caller then must not test against it).
     @discardableResult
-    public func encodeBuild(depth: MTLTexture, pipelines: SignackGPUPipelines, commandBuffer cb: MTLCommandBuffer) -> Bool {
+    public func encodeBuild(depth: MTLTexture, pipelines: SignackGPUPipelines, commandBuffer cb: MTLCommandBuffer,
+                            descriptor: MTLComputePassDescriptor? = nil) -> Bool {
         guard depth.width > 1, depth.height > 1, ensure(width: depth.width, height: depth.height),
-              let enc = cb.makeComputeCommandEncoder() else { return false }
+              let enc = descriptor.map({ cb.makeComputeCommandEncoder(descriptor: $0) }) ?? cb.makeComputeCommandEncoder()
+        else { return false }
         enc.label = "Signack.hiz"
         for (l, dst) in levels.enumerated() {
             enc.setComputePipelineState(l == 0 ? pipelines.hizSeed : pipelines.hizReduce)
