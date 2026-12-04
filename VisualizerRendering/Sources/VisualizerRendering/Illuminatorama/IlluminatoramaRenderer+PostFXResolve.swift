@@ -227,6 +227,7 @@ extension IlluminatoramaRenderer {
         // vertex shader from `[[vertex_id]]`; no vertex buffer needed.
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
+        if pipeline == nil, target == nil { tonemapTwinEncode(cb) }
     }
 
     /// Halton low-discrepancy sequence, one dimension. Index 0 is excluded

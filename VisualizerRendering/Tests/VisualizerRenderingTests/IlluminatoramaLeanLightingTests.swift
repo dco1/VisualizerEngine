@@ -83,6 +83,26 @@ final class IlluminatoramaLeanLightingTests: XCTestCase {
         XCTAssertNotNil(r.lightingTwinCompare())
     }
 
+    func testTonemapTwinProbeFindsTheLeanTonemapDrawsTheShippedPicture() throws {
+        let cam = IlluminatoramaCamera(position: SIMD3(0, 1, 4), target: .zero, up: SIMD3(0, 1, 0),
+                                       fovYRadians: .pi / 3, aspect: 4.0 / 3.0, zNear: 0.05, zFar: 100)
+        let r = try IlluminatoramaRenderer(engine: SimEngine.shared, width: 128, height: 96, camera: cam)
+        let rig = IlluminatoramaStudio.productShot
+        rig.apply(to: r)
+        r.setMesh(.box, IlluminatoramaMesh.unitBox(device: r.device))
+        r.instances = rig.instances()
+        r.blockingLightingCompile = true
+        r.leanLightingEnabled = true
+        r.tonemapTwinProbeEnabled = true
+        _ = try XCTUnwrap(r.renderHeadless(frames: 3))
+        let twin = try XCTUnwrap(r.tonemapTwinCompare(), "a lean tonemap with the probe on draws both pictures")
+        XCTAssertGreaterThan(twin.values, 0)
+        XCTAssertEqual(twin.differing, 0, "\(twin.differing) of \(twin.values) codes differ, by up to \(twin.maxCodes); mask \(String(twin.leanMask, radix: 16))")
+        r.leanTonemapEnabled = false
+        _ = try XCTUnwrap(r.renderHeadless(frames: 1))
+        XCTAssertNil(r.tonemapTwinCompare(), "the shipped tonemap alone: nothing to compare")
+    }
+
     func testMasksKeepEveryReachableFeature() {
         var u = IlluminatoramaFrameUniforms.leanTestDefault
         XCTAssertEqual(IlluminatoramaRenderer.leanFeatureMask(u, materials: .none), 0)

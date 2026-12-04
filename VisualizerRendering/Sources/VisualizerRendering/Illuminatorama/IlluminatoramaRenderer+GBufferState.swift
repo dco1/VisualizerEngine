@@ -185,6 +185,8 @@ final class GBufferState {
     var lastLightingLean: SIMD2<UInt32>?
     /// The lighting twin probe's copies (IlluminatoramaRenderer+LightingTwinProbe.swift); nil unless a test turned it on.
     var lightingTwin: IlluminatoramaLightingTwin?
+    /// Non-nil = the tonemap twin probe is on (`tonemapTwinProbeEnabled`).
+    var tonemapTwin: IlluminatoramaTonemapTwin?
     /// Plain-surface G-buffer pipelines (base, prev-verts), built on first use (`plainSurfacesOnly`).
     var gbufferPipelinesPlain: (base: MTLRenderPipelineState, prev: MTLRenderPipelineState)?
     /// Lean tonemap variants by feature mask (IlluminatoramaRenderer+LeanLighting.swift).
