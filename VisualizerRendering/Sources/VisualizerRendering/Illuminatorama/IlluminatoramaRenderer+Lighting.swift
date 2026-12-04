@@ -158,6 +158,7 @@ extension IlluminatoramaRenderer {
         // Defocus shading rate (opt-in): the tile map first, then the coarse + skip variants below.
         let rate = lightingShadingRateRequested ? encodeLightingRateTiles(cb) : nil
         encodeLightScreenBounds(cb)   // DH-1625 — tiled light masks, built on the GPU, read below at buffer(12)
+        let twin = lightingTwinBegin(cb, shadingRate: rate != nil)   // test instrument; nil in every shipped frame
         guard let enc = timedComputeEncoder(cb, "lighting") else { return }
         enc.label = "Illuminatorama.lighting"
         let pipe = currentLightingPipeline()
@@ -248,7 +249,11 @@ extension IlluminatoramaRenderer {
             enc.setComputePipelineState(variants.skip)
             dispatch(enc, pipeline: variants.skip, width: width, height: height)
         } else {
+            let twinned = twin.map { lightingTwinDispatchUber(enc, $0, lean: pipe, rtSun: rtSunShadowLightingActive) } ?? false
             dispatch(enc, pipeline: pipe, width: width, height: height)
+            enc.endEncoding()
+            if twinned, let twin { lightingTwinEnd(cb, twin) }
+            return
         }
         enc.endEncoding()
     }

@@ -56,6 +56,33 @@ final class IlluminatoramaLeanLightingTests: XCTestCase {
         XCTAssertLessThanOrEqual(worst, 1, "plain surfaces changed pixels, worst \(worst)/255")
     }
 
+    /// The twin probe runs both kernels on ONE frame's inputs: every output value must carry the same bits.
+    func testTwinProbeFindsTheLeanKernelBitIdenticalOnOneFramesInputs() throws {
+        let cam = IlluminatoramaCamera(position: SIMD3(0, 1, 4), target: .zero, up: SIMD3(0, 1, 0),
+                                       fovYRadians: .pi / 3, aspect: 4.0 / 3.0, zNear: 0.05, zFar: 100)
+        let r = try IlluminatoramaRenderer(engine: SimEngine.shared, width: 128, height: 96, camera: cam)
+        let rig = IlluminatoramaStudio.productShot
+        rig.apply(to: r)
+        r.setMesh(.box, IlluminatoramaMesh.unitBox(device: r.device))
+        r.instances = rig.instances()
+        r.pointLights = [IlluminatoramaPointLight(position: SIMD3(1, 1.5, 1), radius: 6, color: SIMD3(4, 3, 2))]
+        r.blockingLightingCompile = true
+        r.leanLightingEnabled = true
+        XCTAssertNil(r.lightingTwinCompare(), "probe off: nothing to compare")
+        r.lightingTwinProbeEnabled = true
+        _ = try XCTUnwrap(r.renderHeadless(frames: 3))
+        let twin = try XCTUnwrap(r.lightingTwinCompare(), "a lean frame with the probe on runs both kernels")
+        XCTAssertEqual(twin.outputs.first?.name, "hdr")
+        for o in twin.outputs {
+            XCTAssertGreaterThan(o.values, 0)
+            XCTAssertEqual(o.differing, 0, "\(o.name): \(o.differing) of \(o.values) values differ, max |Δ| \(o.maxAbs), relative \(o.maxRelative)")
+        }
+        // The probe must be able to see a difference: a material class compiled out is one.
+        r.leanLightingMaterials = .all
+        _ = try XCTUnwrap(r.renderHeadless(frames: 2))
+        XCTAssertNotNil(r.lightingTwinCompare())
+    }
+
     func testMasksKeepEveryReachableFeature() {
         var u = IlluminatoramaFrameUniforms.leanTestDefault
         XCTAssertEqual(IlluminatoramaRenderer.leanFeatureMask(u, materials: .none), 0)

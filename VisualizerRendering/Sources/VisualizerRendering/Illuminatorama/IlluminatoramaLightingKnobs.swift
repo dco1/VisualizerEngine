@@ -192,6 +192,10 @@ final class LightingKnobs {
     /// Lean lighting (Munimyni iPhone, 2026-11): specialise `illumi_lighting` on the frame's own flags and
     /// features so dead uber-kernel code is compiled out (IlluminatoramaRenderer+LeanLighting.swift).
     var leanLightingEnabled: Bool = false
+    /// Lean lighting specialises the tonemap too; off keeps the shipped tonemap under a lean lighting kernel.
+    var leanTonemapEnabled: Bool = true
+    /// Test instrument: run the uber kernel beside a lean one on the same inputs (`lightingTwinCompare`).
+    var lightingTwinProbeEnabled: Bool = false
     /// The G-buffer material classes the host draws (lean lighting only).
     var leanLightingMaterials: IlluminatoramaLeanMaterials = .all
     /// The host's promise that every ordinary G-buffer draw is a plain vertex-colour material (IlluminatoramaRenderer+LeanLighting.swift).

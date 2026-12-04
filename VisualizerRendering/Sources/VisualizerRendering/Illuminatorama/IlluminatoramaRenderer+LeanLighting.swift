@@ -36,6 +36,12 @@ extension IlluminatoramaRenderer {
         get { kLighting.leanLightingEnabled }
         set { kLighting.leanLightingEnabled = newValue }
     }
+    /// Whether lean lighting also specialises the tonemap (default true). A host that has proven only the
+    /// lighting kernel's parity turns this off and keeps the shipped tonemap.
+    public var leanTonemapEnabled: Bool {
+        get { kLighting.leanTonemapEnabled }
+        set { kLighting.leanTonemapEnabled = newValue }
+    }
     public var leanLightingMaterials: IlluminatoramaLeanMaterials {
         get { kLighting.leanLightingMaterials }
         set { kLighting.leanLightingMaterials = newValue }
@@ -104,7 +110,7 @@ extension IlluminatoramaRenderer {
     /// Built once per mask, on first use (a scene's effects rarely change; the first board frames run under
     /// the start screen's warm-up).
     func leanTonemapPipeline() -> MTLRenderPipelineState? {
-        guard leanLightingEnabled, let library = engine.library else { return nil }
+        guard leanLightingEnabled, leanTonemapEnabled, let library = engine.library else { return nil }
         let mask = Self.leanTonemapMask(frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self))
         if let p = gbs.leanTonemapPipelines[mask] { return p }
         let cv = MTLFunctionConstantValues()
