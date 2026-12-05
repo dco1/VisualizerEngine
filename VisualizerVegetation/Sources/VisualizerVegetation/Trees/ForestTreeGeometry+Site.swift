@@ -212,6 +212,11 @@ extension ForestTreeGeometry {
             emitPalm(&s, world: world, look: look, palm: p, site: site)
             return
         }
+        // An Italian cypress is a column of upright flames, neither crown nor whorls.
+        if site.species == .cypress {
+            emitCypress(&s, world: world, look: look, site: site)
+            return
+        }
         // A conifer grows by whorls of branches carrying sprigs, not by crown arms + leaf fill.
         if let c = look.conifer {
             emitConifer(&s, world: world, look: look, conifer: c, site: site)

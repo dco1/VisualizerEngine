@@ -38,6 +38,15 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
     /// passes timed, ~80 % of a frame's GPU time landed in the untimed remainder
     /// and the breakdown couldn't answer "which pass owns the frame".
     private static let capacity = 96
+    /// With the timeline on (`VIZ_ILLUMI_PASS_TIMELINE`), render passes also sample their vertex stage.
+    private static let timelineCapacity = 512
+    private let capacity: Int
+    /// Timeline sidecar: every pass's start and length on one clock, the gaps between them, and what the
+    /// union of all intervals leaves of the frame (`writeTimeline`). Diagnostic; off by default.
+    private let timelinePath: String?
+    /// Per timed pass this frame: its label, first sample slot, and the vertex-stage slot when sampled.
+    private var entries: [(label: String, slot: Int, vertexSlot: Int?)] = []
+    private var dropped = 0
 
     let enabled: Bool
     private let sidecarPath: String?
@@ -73,7 +82,10 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
         stallPath = stall
         stallDeadlineMs = Double(env["VIZ_ILLUMI_STALL_DEADLINE_MS"] ?? "") ?? 16.6
         // Either profiling path (or both) wants the per-pass timestamps.
-        let wantTiming = (path?.isEmpty == false) || (stall?.isEmpty == false)
+        let timeline = env["VIZ_ILLUMI_PASS_TIMELINE"]
+        timelinePath = (timeline?.isEmpty == false) ? timeline : nil
+        capacity = timelinePath != nil ? Self.timelineCapacity : Self.capacity
+        let wantTiming = (path?.isEmpty == false) || (stall?.isEmpty == false) || timelinePath != nil
         // Capability + counter set.
         let supported = device.supportsCounterSampling(.atStageBoundary)
         let tsSet = device.counterSets?.first { $0.name == MTLCommonCounterSet.timestamp.rawValue }
@@ -81,7 +93,7 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
             let desc = MTLCounterSampleBufferDescriptor()
             desc.counterSet = tsSet
             desc.storageMode = .shared
-            desc.sampleCount = Self.capacity
+            desc.sampleCount = capacity
             sampleBuffer = try? device.makeCounterSampleBuffer(descriptor: desc)
         } else {
             sampleBuffer = nil
@@ -114,6 +126,8 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
     func beginFrame() {
         guard enabled else { return }
         labels.removeAll(keepingCapacity: true)
+        entries.removeAll(keepingCapacity: true)
+        dropped = 0
         nextIndex = 0
     }
 
@@ -121,12 +135,14 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
     /// start + end boundaries, or nil when timing is off / out of sample slots
     /// (caller then makes a plain, untimed encoder).
     func descriptor(label: String) -> MTLComputePassDescriptor? {
-        guard enabled, let sampleBuffer, nextIndex + 2 <= Self.capacity else { return nil }
+        guard enabled, let sampleBuffer else { return nil }
+        guard nextIndex + 2 <= capacity else { dropped += 1; return nil }
         let pd = MTLComputePassDescriptor()
         guard let att = pd.sampleBufferAttachments[0] else { return nil }
         att.sampleBuffer = sampleBuffer
         att.startOfEncoderSampleIndex = nextIndex
         att.endOfEncoderSampleIndex = nextIndex + 1
+        entries.append((label, nextIndex, nil))
         labels.append(label)
         nextIndex += 2
         return pd
@@ -156,7 +172,9 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
     @discardableResult
     func attach(to pass: MTLRenderPassDescriptor, label: String) -> MTLRenderPassDescriptor {
         guard enabled, let att = pass.sampleBufferAttachments[0] else { return pass }
-        guard let sampleBuffer, nextIndex + 2 <= Self.capacity else {
+        let need = timelinePath != nil ? 4 : 2
+        guard let sampleBuffer, nextIndex + need <= capacity else {
+            dropped += 1
             // Out of budget this frame. A cached descriptor would otherwise keep
             // LAST frame's indices and double-write those slots — clear it.
             att.sampleBuffer = nil
@@ -167,8 +185,13 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
         att.endOfVertexSampleIndex = MTLCounterDontSample
         att.startOfFragmentSampleIndex = nextIndex
         att.endOfFragmentSampleIndex = nextIndex + 1
+        if timelinePath != nil {
+            att.startOfVertexSampleIndex = nextIndex + 2
+            att.endOfVertexSampleIndex = nextIndex + 3
+        }
+        entries.append((label, nextIndex, timelinePath != nil ? nextIndex + 2 : nil))
         labels.append(label)
-        nextIndex += 2
+        nextIndex += need
         return pass
     }
 
@@ -176,18 +199,18 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
     /// completion handler). `frameGpuMs` is the buffer's own gpu time, used as the
     /// ground-truth cross-check.
     func resolve(frameGpuMs: Double) {
-        guard enabled, let sampleBuffer, sidecarPath != nil || stallPath != nil else { return }
-        let usedLabels = labels                 // snapshot from the encode pass
-        let used = usedLabels.count * 2
-        guard used > 0 else { return }
+        guard enabled, let sampleBuffer, sidecarPath != nil || stallPath != nil || timelinePath != nil else { return }
+        let usedEntries = entries               // snapshot from the encode pass
+        let used = nextIndex, droppedNow = dropped
+        guard used > 0, !usedEntries.isEmpty else { return }
         guard let data = try? sampleBuffer.resolveCounterRange(0..<used) else { return }
         var times: [String: Double] = [:]
         var sum = 0.0
         data.withUnsafeBytes { raw in
             let ts = raw.bindMemory(to: MTLCounterResultTimestamp.self)
-            for (k, label) in usedLabels.enumerated() {
-                let start = ts[2 * k].timestamp
-                let end = ts[2 * k + 1].timestamp
+            for (label, slot, _) in usedEntries {
+                let start = ts[slot].timestamp
+                let end = ts[slot + 1].timestamp
                 guard end > start else { continue }
                 let ms = Double(end - start) * nsPerTick / 1_000_000.0
                 times[label, default: 0] += ms
@@ -197,6 +220,14 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
         // Cross-check the tick→ms conversion against the command buffer's own
         // gpu seconds. They won't match exactly (gaps between passes, encoder
         // overhead) but should be the same order; a wild mismatch ⇒ bad scale.
+        if let timelinePath {
+            data.withUnsafeBytes { raw in
+                let ts = raw.bindMemory(to: MTLCounterResultTimestamp.self)
+                Self.writeTimeline(timelinePath, entries: usedEntries, dropped: droppedNow, frameGpuMs: frameGpuMs) {
+                    Double(ts[$0].timestamp) * self.nsPerTick / 1_000_000.0
+                }
+            }
+        }
         let ratio = frameGpuMs > 0 ? sum / frameGpuMs : 0
         let verified = ratio >= 0.4 && ratio <= 1.2
 
@@ -241,5 +272,43 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
                 } else { try? d.write(to: URL(fileURLWithPath: stallPath)) }
             }
         }
+    }
+
+    /// The frame on one clock. Per pass: when its timed stage started (ms after the first sample) and how long
+    /// it ran, and the same for a render pass's vertex stage. Then what the intervals leave uncovered:
+    /// `union` is the time at least one timed stage was running; `gaps` are the stretches none was, each
+    /// named by the pass that ended before it and the pass that started after it.
+    private static func writeTimeline(_ path: String, entries: [(label: String, slot: Int, vertexSlot: Int?)],
+                                      dropped: Int, frameGpuMs: Double, ms: (Int) -> Double) {
+        struct Span { let label: String; let a: Double; let b: Double }
+        var main: [Span] = [], vertex: [Span] = []
+        for e in entries {
+            let a = ms(e.slot), b = ms(e.slot + 1)
+            if b > a { main.append(Span(label: e.label, a: a, b: b)) }
+            if let v = e.vertexSlot {
+                let va = ms(v), vb = ms(v + 1)
+                if vb > va { vertex.append(Span(label: e.label + ".vertex", a: va, b: vb)) }
+            }
+        }
+        let all = (main + vertex).sorted { $0.a < $1.a }
+        guard let t0 = all.map(\.a).min(), let t1 = all.map(\.b).max() else { return }
+        func union(_ spans: [Span]) -> (Double, [(Double, Double, String, String)]) {
+            var covered = 0.0, end = -Double.infinity, last = "", gaps: [(Double, Double, String, String)] = []
+            for s in spans.sorted(by: { $0.a < $1.a }) {
+                if s.a > end {
+                    if end > -Double.infinity { gaps.append((end - t0, s.a - end, last, s.label)) }
+                    covered += s.b - s.a; end = s.b; last = s.label
+                } else if s.b > end { covered += s.b - end; end = s.b; last = s.label }
+            }
+            return (covered, gaps)
+        }
+        let (uMain, _) = union(main), (uAll, gaps) = union(all)
+        var out = String(format: "timeline frameGpuMs=%.3f span=%.3f unionTimedStages=%.3f unionWithVertex=%.3f sumVertex=%.3f passes=%d dropped=%d\n",
+                         frameGpuMs, t1 - t0, uMain, uAll, vertex.reduce(0) { $0 + $1.b - $1.a }, entries.count, dropped)
+        for s in all { out += String(format: "  at %7.3f  %7.3f ms  %@\n", s.a - t0, s.b - s.a, s.label) }
+        for g in gaps.sorted(by: { $0.1 > $1.1 }).prefix(12) {
+            out += String(format: "  gap at %7.3f  %7.3f ms  after %@ before %@\n", g.0, g.1, g.2, g.3)
+        }
+        try? out.write(toFile: path, atomically: true, encoding: .utf8)
     }
 }

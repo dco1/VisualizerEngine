@@ -360,7 +360,11 @@ extension IlluminatoramaRenderer {
         // a blown out-of-focus highlight halates as softly as it blooms. No-op — not
         // even encoded — unless halationIntensity > 0.
         encodeHalationPasses(cb)
+        let crossfadeCamera = camera.projectionMatrix * camera.viewMatrix
+        pfx.outputCrossfade.capture(cb, shown: outputTexture, camera: crossfadeCamera)
         encodeTonemapPass(cb)
+        pfx.outputCrossfade.composite(cb, target: pfx.tonemapWriteTarget, camera: crossfadeCamera,
+                                      fixedDelta: fixedFrameDelta, library: engine.library)
 
         // Signal — on GPU completion (background thread) — that this pool
         // buffer is fully rendered and safe to present. `promoteCompletedBuffer`

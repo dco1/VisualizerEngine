@@ -180,6 +180,9 @@ final class PostFXState {
     /// shader (shouldn't happen; logged once at init).
     var coverBlitPipeline: MTLRenderPipelineState?
 
+    /// The host-triggered cross fade over a scene change (`beginOutputCrossfade`).
+    let outputCrossfade = IlluminatoramaOutputCrossfade()
+
     /// True for the remainder of a frame once `encodePostResolveFX` has drawn
     /// the additive overlay (dust + sparks) into the display buffer. When set,
     /// downstream post-FX read `hdrTexture` (resolved opaque + overlay) instead

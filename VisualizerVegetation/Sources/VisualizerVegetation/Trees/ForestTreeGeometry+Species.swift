@@ -252,16 +252,12 @@ extension ForestTreeGeometry {
             return l
         case .cypress:
             // Italian cypress: a dark column a dozen metres tall and barely two wide, clothed to
-            // near the ground. A conifer whose envelope holds its width almost to the tip.
+            // the ground. Grown by `emitCypress`, which reads only the colours and species here.
             var l = look(for: .fir)
             l.species = .cypress
-            l.leaf = srgbToLinear(SIMD3(0.060, 0.17, 0.085))
+            l.conifer = nil
+            l.leaf = srgbToLinear(SIMD3(0.19, 0.26, 0.175))
             l.bark = srgbToLinear(SIMD3(0.30, 0.25, 0.20))
-            l.conifer = ConiferLook(whorlSpacing: 0.030, sprigSpacing: 0.011, sprigLength: 0.034,
-                                    sprigAspect: 0.50, branchRadius: 0.0022, baseRadius: 0.085,
-                                    convexity: 0.38, reach: 0.985,
-                                    needleShade: srgbToLinear(SIMD3(0.022, 0.075, 0.040)),
-                                    needleLit: srgbToLinear(SIMD3(0.085, 0.215, 0.105)))
             return l
         case .fanPalm:
             // Mexican fan palm — the skyline palm: a very tall, very slender stem under a small

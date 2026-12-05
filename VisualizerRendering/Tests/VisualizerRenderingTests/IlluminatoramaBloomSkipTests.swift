@@ -40,9 +40,10 @@ final class IlluminatoramaBloomSkipTests: XCTestCase {
         XCTAssertFalse(faint.bloomSkipped)
         XCTAssertLessThanOrEqual(worst(offFrame, faintFrame), 1, "skipping bloom changed the frame")
 
-        off.bloomIntensity = 0.6                       // back on, same renderer: the pyramid runs again and shows
+        off.bloomIntensity = 3.0                       // back on, same renderer: the pyramid runs again and shows
         let onFrame = try XCTUnwrap(off.renderHeadless(frames: 3))
         XCTAssertFalse(off.bloomSkipped)
+        // Intensity 3: at 0.6 the difference measured 4 or 5 codes run to run, on the threshold itself.
         XCTAssertGreaterThan(worst(onFrame, offFrame), 4, "bloom back on must glow")
     }
 }
