@@ -40,7 +40,12 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
     /// DH-1466 — this frame's Hi-Z occlusion source (world → the pyramid's clip), or nil = no test.
     public var occlusion: SignackGPUOcclusion?
     /// DH-1493 — this frame's shadow views (world-space frustums, the first `SignackShadowViews.maxViews`).
-    public var shadowViews: [SignackFrustum] = []
+    public var shadowViews: [SignackFrustum] = [] {
+        didSet { if !(oldValue.isEmpty && shadowViews.isEmpty) { viewUniforms = SignackGPUInstanceShadowViews(shadowViews) } }
+    }
+    /// `shadowViews` packed for the kernel — built once when the views are set, not once per stage
+    /// bound (four binds per batch per frame: 58 batches made that 2 ms of main-thread time, DH-1625).
+    private var viewUniforms = SignackGPUInstanceShadowViews([])
     /// Per (view, bucket): count | range base | write cursor (3 × 64 uints).
     let viewBook: MTLBuffer
     /// Per instance: bucket | view mask << 8.
@@ -112,10 +117,10 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
     @discardableResult
     func bind(view: SignackInstanceView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) -> Bool {
         var u = SignackGPUInstanceUniforms(view: view, batch: self)
-        let views = Array(shadowViews.prefix(SignackShadowViews.maxViews))
-        u.viewCount = UInt32(views.count)
+        let viewCount = min(shadowViews.count, SignackShadowViews.maxViews)
+        u.viewCount = UInt32(viewCount)
         enc.setBytes(&u, length: MemoryLayout<SignackGPUInstanceUniforms>.stride, index: 0)
-        SignackGPUInstanceShadowViews(views).bind(enc, index: 7)
+        viewUniforms.bind(enc, index: 7)
         enc.setBuffer(viewBook, offset: 0, index: 8)
         enc.setBuffer(instView, offset: 0, index: 9)
         enc.setBuffer(bounds, offset: 0, index: 1)
@@ -124,7 +129,7 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
         enc.setBuffer(counters, offset: 0, index: 4)
         enc.setBuffer(drawArgs, offset: 0, index: 5)
         SignackGPUOcclusion.bind(occlusion, enc, buffer: 6, texture: 0, fallback: pipelines.blankHiZ)
-        return !views.isEmpty
+        return viewCount > 0
     }
 
     /// Dispatch one stage for the batch bound by `bind` (the stage's pipeline is set here).

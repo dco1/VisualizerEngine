@@ -90,9 +90,15 @@ struct SignackGPUInstanceShadowViews {
     var words: [SIMD4<Float>]
 
     init(_ views: [SignackFrustum]) {
-        words = Array(repeating: SIMD4<Float>(0, 0, 0, 1e30), count: 6 * SignackShadowViews.maxViews)
-        for (v, f) in views.prefix(SignackShadowViews.maxViews).enumerated() {
-            for (p, plane) in f.planes.prefix(6).enumerated() { words[6 * v + p] = plane }
+        // Plain index loops: this runs per batch per frame on the main thread (DH-1625).
+        let n = 6 * SignackShadowViews.maxViews
+        words = [SIMD4<Float>](unsafeUninitializedCapacity: n) { buf, count in
+            for i in 0..<n { buf[i] = SIMD4<Float>(0, 0, 0, 1e30) }
+            for v in 0..<min(views.count, SignackShadowViews.maxViews) {
+                let planes = views[v].planes
+                for p in 0..<min(planes.count, 6) { buf[6 * v + p] = planes[p] }
+            }
+            count = n
         }
     }
 
