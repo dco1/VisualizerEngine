@@ -50,6 +50,15 @@ final class ShadowKnobs {
     /// Snap each sun cascade's centre to whole shadow texels in light space, so the map's texel
     /// grid stays put in the world while the camera pans or turns (no shadow-edge swimming).
     /// Default on; `VIZ_ILLUMI_NO_CASCADE_SNAP=1` starts it off for A/B.
+    /// DH-1625 — the far sun cascades take turns. With N > 1, cascades 1… re-fit to the camera only on
+    /// their own frame out of N and keep the matrix (and so the map) they have on the others, as long
+    /// as that map still covers this frame's slice of the view; a slice that has left it re-fits at
+    /// once. To leave room to hold, those cascades are fitted `sunCascadeTurnMargin` wider. The near
+    /// cascade re-fits every frame. Never applies while the shadow jitter runs (`taaEnabled`).
+    /// 1 = every cascade re-fits every frame (the engine default).
+    var sunCascadeTurnFrames: Int = 1
+    /// How much wider (fraction of the radius) a turn-taking cascade is fitted.
+    var sunCascadeTurnMargin: Float = 1.0 / 32.0
     var sunCascadeTexelSnapEnabled: Bool = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_CASCADE_SNAP"] != "1"
     /// Daydream DH-1674 — A/B lever for REGION spot/area-slice re-renders (default on;
     /// `VIZ_ILLUMI_NO_SPOT_REGION=1` starts it off): a slice a bounded change reaches re-rasterises

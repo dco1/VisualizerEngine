@@ -174,6 +174,8 @@ extension IlluminatoramaRenderer {
         // light-position shift across all cascades, not scaled per cascade — captured from
         // cascade 0 (the finest) on its iteration, reused by the coarser cascades after it.
         var jitterTexelWorld0: Float = 0
+        let turns = max(1, sunCascadeTurnFrames)
+        shd.cascadeTurnClock &+= 1
 
         for c in 0..<count {
             let n = splitsPos[c]
@@ -213,6 +215,21 @@ extension IlluminatoramaRenderer {
             // Round the radius up slightly so PCF taps near the sphere edge
             // still find geometry.
             radius = ceil(radius * 16) / 16
+            // DH-1625 — a turn-taking cascade keeps the fit it has while that still holds this frame's
+            // whole slice (a sphere inside a sphere, so the sides AND the far plane are covered), and
+            // re-fits on its own frame or the moment the slice leaves. Its fit is a margin wider so
+            // one frame of camera motion stays inside.
+            let takesTurns = turns > 1 && c >= 1 && !taaEnabled
+            if takesTurns {
+                if let held = shd.heldCascadeFits[c], (shd.cascadeTurnClock + c) % turns != 0,
+                   held.toLight == toLight, held.mapWidth == shd.shadowMap.width,
+                   simd_length(center - held.center) + radius <= held.radius {
+                    shd.cascadeVPs[c] = held.vp
+                    shd.cascadeFitsHeld += 1
+                    continue
+                }
+                radius = ceil(radius * (1 + sunCascadeTurnMargin) * 16) / 16
+            }
 
             // Build a stable light-space frame. The "up" pick avoids the
             // Y-aligned degeneracy where cross(up, forward) would collapse.
@@ -287,6 +304,9 @@ extension IlluminatoramaRenderer {
                 cascadeVP = shadowJitter * cascadeVP
             }
             shd.cascadeVPs[c] = cascadeVP
+            shd.heldCascadeFits[c] = takesTurns
+                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width)
+                : nil
         }
     }
 
@@ -903,6 +923,11 @@ final class ShadowState {
     // VP matrices are recomputed per frame and stuffed into FrameUniforms.
     var shadowMap: MTLTexture!
     var cascadeVPs: [simd_float4x4] = Array(repeating: matrix_identity_float4x4, count: 3)
+    /// DH-1625 — the fit each turn-taking cascade currently holds (`sunCascadeTurnFrames`).
+    struct HeldCascadeFit { var vp: simd_float4x4; var center: SIMD3<Float>; var radius: Float; var toLight: SIMD3<Float>; var mapWidth: Int }
+    var heldCascadeFits: [HeldCascadeFit?] = Array(repeating: nil, count: 3)
+    var cascadeTurnClock = 0
+    var cascadeFitsHeld = 0
 
     // Phase 4.10 — depth atlas for spot light shadow maps. One slice per
     // shadowed spot. 8 slices × 512² × 4-byte depth = 8 MB at rest. NOT fixed any more

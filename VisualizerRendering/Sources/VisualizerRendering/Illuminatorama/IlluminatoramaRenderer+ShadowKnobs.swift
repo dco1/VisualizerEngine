@@ -16,6 +16,10 @@ extension IlluminatoramaRenderer {
     public var sunCascadeRegionEnabled: Bool { get { kShadow.sunCascadeRegionEnabled } set { kShadow.sunCascadeRegionEnabled = newValue } _modify { yield &kShadow.sunCascadeRegionEnabled } }
     public var spotShadowRegionEnabled: Bool { get { kShadow.spotShadowRegionEnabled } set { kShadow.spotShadowRegionEnabled = newValue } _modify { yield &kShadow.spotShadowRegionEnabled } }
     public var sunCascadeTexelSnapEnabled: Bool { get { kShadow.sunCascadeTexelSnapEnabled } set { kShadow.sunCascadeTexelSnapEnabled = newValue } _modify { yield &kShadow.sunCascadeTexelSnapEnabled } }
+    public var sunCascadeTurnFrames: Int { get { kShadow.sunCascadeTurnFrames } set { kShadow.sunCascadeTurnFrames = newValue } }
+    public var sunCascadeTurnMargin: Float { get { kShadow.sunCascadeTurnMargin } set { kShadow.sunCascadeTurnMargin = newValue } }
+    /// Cascade fits kept from an earlier frame since this renderer was made (DH-1625, `sunCascadeTurnFrames`).
+    public var sunCascadeFitsHeld: Int { shd.cascadeFitsHeld }
     public var sunCascadeReuseEnabled: Bool { get { kShadow.sunCascadeReuseEnabled } set { kShadow.sunCascadeReuseEnabled = newValue } _modify { yield &kShadow.sunCascadeReuseEnabled } }
     public var shadowPositionStreamEnabled: Bool { get { kShadow.shadowPositionStreamEnabled } set { kShadow.shadowPositionStreamEnabled = newValue } }
     public var shadowsEnabled: Bool { get { kShadow.shadowsEnabled } set { kShadow.shadowsEnabled = newValue } _modify { yield &kShadow.shadowsEnabled } }
