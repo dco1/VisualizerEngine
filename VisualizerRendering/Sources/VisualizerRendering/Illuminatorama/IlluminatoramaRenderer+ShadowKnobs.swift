@@ -17,6 +17,7 @@ extension IlluminatoramaRenderer {
     public var spotShadowRegionEnabled: Bool { get { kShadow.spotShadowRegionEnabled } set { kShadow.spotShadowRegionEnabled = newValue } _modify { yield &kShadow.spotShadowRegionEnabled } }
     public var sunCascadeTexelSnapEnabled: Bool { get { kShadow.sunCascadeTexelSnapEnabled } set { kShadow.sunCascadeTexelSnapEnabled = newValue } _modify { yield &kShadow.sunCascadeTexelSnapEnabled } }
     public var sunCascadeReuseEnabled: Bool { get { kShadow.sunCascadeReuseEnabled } set { kShadow.sunCascadeReuseEnabled = newValue } _modify { yield &kShadow.sunCascadeReuseEnabled } }
+    public var shadowPositionStreamEnabled: Bool { get { kShadow.shadowPositionStreamEnabled } set { kShadow.shadowPositionStreamEnabled = newValue } }
     public var shadowsEnabled: Bool { get { kShadow.shadowsEnabled } set { kShadow.shadowsEnabled = newValue } _modify { yield &kShadow.shadowsEnabled } }
     public var directionalShadowExcludedKinds: Set<MeshKind> { get { kShadow.directionalShadowExcludedKinds } set { kShadow.directionalShadowExcludedKinds = newValue } _modify { yield &kShadow.directionalShadowExcludedKinds } }
     public var shadowOnlyMeshKinds: Set<MeshKind> { get { kShadow.shadowOnlyMeshKinds } set { kShadow.shadowOnlyMeshKinds = newValue } _modify { yield &kShadow.shadowOnlyMeshKinds } }

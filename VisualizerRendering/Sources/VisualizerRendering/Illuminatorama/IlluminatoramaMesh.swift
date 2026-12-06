@@ -271,6 +271,26 @@ public final class IlluminatoramaMesh {
     /// that API, and a registration-based rule left every one of them unculled.
     public private(set) var cpuAuthoredVertices: Bool = true
 
+    /// The positions of `vertexBuffer` alone, packed 12 bytes a vertex, for the depth-only shadow
+    /// passes (Daydream DH-1625) — they read nothing else of the 80-byte vertex. Made on first ask
+    /// and shared by every mesh over the same vertices (`init(sharingVerticesOf:)`). Nil for a
+    /// mesh whose vertices a kernel may rewrite (`cpuAuthoredVertices == false`): a copy of those
+    /// would go stale, so they keep casting from the full vertex.
+    public func shadowPositionBuffer() -> MTLBuffer? {
+        if shadowPositions.made { return shadowPositions.buffer }
+        shadowPositions.made = true
+        guard cpuAuthoredVertices, vertexBuffer.storageMode == .shared, vertexCount > 0,
+              let buf = vertexBuffer.device.makeBuffer(length: vertexCount * 12, options: .storageModeShared) else { return nil }
+        let stride = MemoryLayout<IlluminatoramaVertex>.stride
+        let src = UnsafeRawPointer(vertexBuffer.contents()), dst = buf.contents()
+        for i in 0..<vertexCount { dst.advanced(by: i * 12).copyMemory(from: src.advanced(by: i * stride), byteCount: 12) }
+        buf.label = "Illuminatorama.shadowPositions"
+        shadowPositions.buffer = buf
+        return buf
+    }
+    final class ShadowPositions { var made = false; var buffer: MTLBuffer? }
+    private var shadowPositions = ShadowPositions()
+
     /// `bounds` / `wind`: the vertices' bounding sphere and wind bound if the caller already worked them out
     /// (`cullBounds(of:)`, off the main thread); left nil each is scanned on first ask.
     public init(device: MTLDevice, vertices: [IlluminatoramaVertex], indices: [UInt16],
@@ -399,6 +419,7 @@ public final class IlluminatoramaMesh {
         self.indexType = indexType
         self.vertexCount = source.vertexCount
         self.cpuAuthoredVertices = source.cpuAuthoredVertices
+        self.shadowPositions = source.shadowPositions
     }
 
     // ── Procedural primitives ────────────────────────────────────────────────

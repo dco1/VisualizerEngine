@@ -55,6 +55,10 @@ final class ShadowKnobs {
     /// `VIZ_ILLUMI_NO_SPOT_REGION=1` starts it off): a slice a bounded change reaches re-rasterises
     /// only the rectangle the change projects to. Off = it re-renders whole. Needs per-slice dirtying.
     var spotShadowRegionEnabled: Bool = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_SPOT_REGION"] != "1"
+    /// The shadow passes fetch a mesh's packed positions instead of its full vertices where the mesh
+    /// keeps them (`IlluminatoramaMesh.shadowPositionBuffer`, Daydream DH-1625). Same depth; off (or
+    /// `VIZ_ILLUMI_NO_SHADOW_POSITIONS=1`) = every caster reads the full vertex.
+    var shadowPositionStreamEnabled: Bool = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_SHADOW_POSITIONS"] != "1"
     // ── Phase 2.5 shadow knobs ───────────────────────────────────────
     /// Toggle the cascaded-shadow pass + sampling. Off = direct sun lights
     /// every pixel, regardless of occlusion (Phase 2 behaviour).

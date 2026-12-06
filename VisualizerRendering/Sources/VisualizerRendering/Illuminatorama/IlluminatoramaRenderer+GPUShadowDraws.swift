@@ -102,8 +102,10 @@ extension IlluminatoramaRenderer {
     func executeGPUShadowView(_ enc: MTLRenderCommandEncoder, _ batch: GPUShadowBatch, view i: Int,
                               cull: inout MTLCullMode) {
         guard let icb = batch.slot.icb, let views = batch.slot.views,
-              let pipe = gds.drawPipeline else { return }
+              let full = gds.drawPipeline else { return }
         let table = batch.table
+        let pipe = table.key.positions ? shd.shadowPipelinePositions ?? full : full   // DH-1625
+        if table.key.positions { shd.positionStreamDraws += table.count }
         enc.useResources(table.resources, usage: .read, stages: .vertex)
         enc.useResource(views, usage: .read, stages: .vertex)
         if let ring = batch.slot.ring { enc.useResource(ring, usage: .read, stages: .vertex) }
@@ -147,7 +149,8 @@ extension IlluminatoramaRenderer {
             leafCutout: leafCutoutEnabled && shd.shadowPipelineCutout != nil,
             storesFrontFaces: shadowStoresFrontFaces, followsDoubleSided: shadowCullFollowsDoubleSidedForTest,
             hidden: cameraHiddenKinds, noSun: directionalShadowExcludedKinds,
-            repacked: fxs.gpuRepackTasks.map(\.kind))
+            repacked: fxs.gpuRepackTasks.map(\.kind),
+            positions: shadowPositionStreamEnabled && shd.shadowPipelinePositions != nil)
         if let t = gds.table, t.key == key, t.flagsHeld { return t }
         gds.table = buildGPUShadowTable(key)
         return gds.table
@@ -178,8 +181,13 @@ extension IlluminatoramaRenderer {
                 fallback.append(gi)
                 continue
             }
+            var verts = mesh.vertexBuffer
+            if key.positions {
+                guard let p = mesh.shadowPositionBuffer() else { fallback.append(gi); continue }
+                verts = p
+            }
             var r = IlluminatoramaGPUShadowRecord()
-            r.vertices = mesh.vertexBuffer.gpuAddress
+            r.vertices = verts.gpuAddress
             r.indices = mesh.indexBuffer.gpuAddress
             r.instanceOffset = UInt32(instStride * group.start)
             r.indexCount = UInt32(mesh.indexCount)
@@ -197,7 +205,7 @@ extension IlluminatoramaRenderer {
             buckets[bucket].append(r)
             bucketMeshes[bucket].append(mesh)
             if seen.insert(ObjectIdentifier(mesh)).inserted {
-                resources.append(mesh.vertexBuffer); resources.append(mesh.indexBuffer)
+                resources.append(verts); resources.append(mesh.indexBuffer)
             }
         }
         let all = buckets[0] + buckets[1] + buckets[2]

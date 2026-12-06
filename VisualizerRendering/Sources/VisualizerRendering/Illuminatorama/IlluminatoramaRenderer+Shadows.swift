@@ -85,7 +85,7 @@ extension IlluminatoramaRenderer {
             noteCascadeRendered(cascade, shd.cascadeVPs[cascade])
             if let region { encodeCascadeRegionClear(enc, region) } else { staticSkipStats.sunCascadePassesRendered += 1 }
             enc.setRenderPipelineState(shd.shadowPipeline)
-            var cutoutBound = false   // DH-1487 — the fragment-less pipeline is bound
+            var stage = ShadowStage.full   // DH-1487 — the fragment-less pipeline is bound
             enc.setDepthStencilState(gbs.depthState)
             // Front-face cull keeps the shadow projection biased on the
             // back faces of geometry, which combats acne on lit surfaces
@@ -122,11 +122,10 @@ extension IlluminatoramaRenderer {
                 let want = shadowCullMode(mesh)
                 if want != cull { cull = want; enc.setCullMode(cull) }
                 let off = instStride * group.start
-                enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
                 let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: off)
                 enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
-                bindShadowPipeline(for: mesh, enc, cutout: &cutoutBound,   // DH-1487 — near cascades only
-                                   allowed: cascade < leafCutoutShadowCascades)
+                bindShadowCaster(mesh, enc, stage: &stage,   // DH-1487 — near cascades only
+                                 cutoutAllowed: cascade < leafCutoutShadowCascades)
                 enc.drawMesh(mesh, instanceCount: group.count, pass: .shadow, view: .cascade(cascade))
             }
             if let gpuBatch, let vi = gpuView[cascade] {
@@ -602,7 +601,7 @@ extension IlluminatoramaRenderer {
             else { staticSkipStats.spotShadowPassesRendered += 1 }
             enc.label = shd.spotShadowPassLabels[slice]
             enc.setRenderPipelineState(shd.shadowPipeline)
-            var cutoutBound = false   // DH-1487 — the fragment-less pipeline is bound
+            var stage = ShadowStage.full   // DH-1487 — the fragment-less pipeline is bound
             enc.setDepthStencilState(gbs.depthState)
             // Same back-face-cast trick as the cascaded path, and the same per-group
             // opt-out for open shells (`shadowCullMode`).
@@ -633,10 +632,9 @@ extension IlluminatoramaRenderer {
                 let want = shadowCullMode(mesh)
                 if want != cull { cull = want; enc.setCullMode(cull) }
                 let off = instStride * group.start
-                enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
                 let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: off)
                 enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
-                bindShadowPipeline(for: mesh, enc, cutout: &cutoutBound, allowed: true)   // DH-1487
+                bindShadowCaster(mesh, enc, stage: &stage, cutoutAllowed: true)   // DH-1487
                 enc.drawMesh(mesh, instanceCount: group.count, pass: .shadow, view: .spot(slice))
             }
             if let gpuBatch {   // DH-1684 — CPU-only groups first, then the GPU-written commands
@@ -771,7 +769,7 @@ extension IlluminatoramaRenderer {
                 guard let enc = timedRenderEncoder(cb, shd.pointShadowPassDescs[slice], "shadow.point") else { continue }
                 enc.label = shd.pointShadowPassLabels[slice]
                 enc.setRenderPipelineState(shd.shadowPipeline)
-                var cutoutBound = false   // DH-1487 — the fragment-less pipeline is bound
+                var stage = ShadowStage.full   // DH-1487 — the fragment-less pipeline is bound
                 enc.setDepthStencilState(gbs.depthState)
                 // Back-face cast, same acne mitigation as the sun / spot maps, and the
                 // same per-group opt-out for open shells (`shadowCullMode`).
@@ -792,10 +790,9 @@ extension IlluminatoramaRenderer {
                     let want = shadowCullMode(mesh)
                     if want != cull { cull = want; enc.setCullMode(cull) }
                     let off = instStride * group.start
-                    enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
                     let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: off)
                     enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
-                    bindShadowPipeline(for: mesh, enc, cutout: &cutoutBound, allowed: false)   // DH-1487 — whole cards
+                    bindShadowCaster(mesh, enc, stage: &stage, cutoutAllowed: false)   // DH-1487 — whole cards
                     enc.drawMesh(mesh, instanceCount: group.count, pass: .shadow, view: .point(slice))
                 }
                 enc.endEncoding()
@@ -945,6 +942,8 @@ final class ShadowState {
     var shadowPipeline: MTLRenderPipelineState!
     /// DH-1487 — the leaf-cutout depth stage (a fragment that discards outside the card's leaf).
     var shadowPipelineCutout: MTLRenderPipelineState?
+    var shadowPipelinePositions: MTLRenderPipelineState?   // DH-1625
+    var positionStreamDraws = 0
     /// DH-1668 — scissored far-plane clear for partial cascade re-renders (nil = unavailable).
     var shadowRegionClearPipeline: MTLRenderPipelineState?
     var shadowRegionClearDepth: MTLDepthStencilState?
@@ -1245,6 +1244,13 @@ extension IlluminatoramaRenderer {
         // commands (+GPUShadowDraws.swift), so the two paths cannot differ by a compile.
         sdesc.supportIndirectCommandBuffers = true
         s.shadowPipeline = try device.makeRenderPipelineState(descriptor: sdesc)
+        // DH-1625 — the same stage fed a mesh's packed positions. Optional: without it every caster
+        // reads the full vertex.
+        if let pvs = library.makeFunction(name: "illumi_shadow_pos_vs") {
+            sdesc.label = "Illuminatorama.shadow.positions"
+            sdesc.vertexFunction = pvs
+            s.shadowPipelinePositions = try? device.makeRenderPipelineState(descriptor: sdesc)
+        }
         // DH-1487 — the same depth for leaf-cutout meshes, with the discarding fragment. Optional: a
         // failed compile leaves those meshes casting whole cards.
         let cdesc = MTLRenderPipelineDescriptor()
@@ -1278,12 +1284,40 @@ extension IlluminatoramaRenderer {
     /// passes where a leaf's outline can resolve pay it: the near sun cascades
     /// (`leafCutoutShadowCascades`) and spot slices. The far cascades and point-light faces draw whole
     /// cards — there a leaf is a texel or two, its outline invisible.
-    func bindShadowPipeline(for mesh: IlluminatoramaMesh, _ enc: MTLRenderCommandEncoder, cutout: inout Bool,
-                            allowed: Bool) {
-        let want = allowed && mesh.leafCutout && leafCutoutEnabled && shd.shadowPipelineCutout != nil
-        guard want != cutout else { return }
-        cutout = want
-        enc.setRenderPipelineState(want ? shd.shadowPipelineCutout! : shd.shadowPipeline)
+    ///
+    /// DH-1625 — it binds the vertices too: every other caster that keeps a packed copy of its
+    /// positions draws from that with the positions stage (the cutout stage needs `cardUV`).
+    func bindShadowCaster(_ mesh: IlluminatoramaMesh, _ enc: MTLRenderCommandEncoder, stage: inout ShadowStage,
+                          cutoutAllowed: Bool) {
+        var want = ShadowStage.full
+        var verts = mesh.vertexBuffer
+        if cutoutAllowed && mesh.leafCutout && leafCutoutEnabled && shd.shadowPipelineCutout != nil {
+            want = .cutout
+        } else if let p = shadowPositions(of: mesh) {
+            want = .positions; verts = p
+        }
+        enc.setVertexBuffer(verts, offset: 0, index: 0)
+        if want == .positions { shd.positionStreamDraws += 1 }
+        guard want != stage else { return }
+        stage = want
+        switch want {
+        case .full: enc.setRenderPipelineState(shd.shadowPipeline)
+        case .cutout: enc.setRenderPipelineState(shd.shadowPipelineCutout!)
+        case .positions: enc.setRenderPipelineState(shd.shadowPipelinePositions!)
+        }
+    }
+
+    /// Caster groups the shadow passes have drawn from packed positions since launch (a test's proof
+    /// the stream is really in use).
+    public var shadowPositionStreamDraws: Int { shd.positionStreamDraws }
+
+    /// Which shadow vertex stage an encoder has bound.
+    enum ShadowStage { case full, cutout, positions }
+
+    /// `mesh`'s packed positions when the shadow passes may draw from them (DH-1625).
+    func shadowPositions(of mesh: IlluminatoramaMesh) -> MTLBuffer? {
+        guard shadowPositionStreamEnabled, shd.shadowPipelinePositions != nil else { return nil }
+        return mesh.shadowPositionBuffer()
     }
 
     /// Sun cascade shadow map array + spot shadow atlas.

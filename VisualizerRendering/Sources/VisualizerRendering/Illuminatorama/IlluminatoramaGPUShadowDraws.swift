@@ -81,6 +81,9 @@ struct GPUShadowTableKey: Equatable {
     var hidden: Set<IlluminatoramaRenderer.MeshKind>
     var noSun: Set<IlluminatoramaRenderer.MeshKind>
     var repacked: [IlluminatoramaRenderer.MeshKind]
+    /// DH-1625 — the records point at packed positions and run on the positions stage; a mesh
+    /// without them is left to the CPU loop (one indirect buffer runs on one pipeline).
+    var positions: Bool
 }
 
 /// The drawable groups of one grouping, as GPU records bucketed by shadow cull mode.

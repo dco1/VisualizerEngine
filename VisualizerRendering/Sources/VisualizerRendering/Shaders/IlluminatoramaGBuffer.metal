@@ -85,8 +85,8 @@ vertex VSOut illumi_vs(
 // uniforms because the matrix changes per draw call. No fragment shader: the
 // rasterizer writes depth into the assigned slice of the cascade array
 // automatically.
-static inline float4 illumiShadowClip(Vertex v, Instance inst, constant float4x4& lightVP, constant float4& shadowClock) {
-    float4 worldP = inst.modelMatrix * float4(v.position, 1.0);
+static inline float4 illumiShadowClipAt(float3 position, Instance inst, constant float4x4& lightVP, constant float4& shadowClock) {
+    float4 worldP = inst.modelMatrix * float4(position, 1.0);
     // Match the visible pose: a swaying object casts its leaned shadow (no-op unless
     // swayMode != 0). Position-only — the depth pass needs no normal/tangent.
     // `shadowClock` mirrors frame.time + the frame's wind so a self-oscillating pendulum
@@ -96,6 +96,24 @@ static inline float4 illumiShadowClip(Vertex v, Instance inst, constant float4x4
                            inst.swayLean, inst.swayJostle, shadowClock.x, shadowClock.y, shadowClock.z, nDummy, tDummy);
     worldP.y -= fieldSinkOffset(inst.tagGlow.y, shadowClock.w, inst.tagGlow.z, inst.modelMatrix);
     return lightVP * worldP;
+}
+static inline float4 illumiShadowClip(Vertex v, Instance inst, constant float4x4& lightVP, constant float4& shadowClock) {
+    return illumiShadowClipAt(v.position, inst, lightVP, shadowClock);
+}
+
+// The same depth from a POSITION-ONLY stream (Daydream DH-1625): a depth pass reads 12 bytes of
+// each 80-byte vertex, so a mesh whose positions never change after it is built keeps a packed
+// copy of them (`IlluminatoramaMesh.shadowPositionBuffer`) and the shadow passes fetch that —
+// the same numbers through the same arithmetic, from a sixth of the memory.
+vertex float4 illumi_shadow_pos_vs(
+    uint                        vid       [[vertex_id]],
+    uint                        iid       [[instance_id]],
+    const device packed_float3* positions [[buffer(0)]],
+    const device Instance*      instances [[buffer(2)]],
+    constant float4x4&          lightVP   [[buffer(3)]],
+    constant float4&            shadowClock [[buffer(4)]]
+) {
+    return illumiShadowClipAt(float3(positions[vid]), instances[iid], lightVP, shadowClock);
 }
 
 vertex float4 illumi_shadow_vs(
