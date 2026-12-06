@@ -1973,8 +1973,8 @@ kernel void illumi_lighting(
     // Point lights — inverse-square with smooth radius cutoff. (Includes the
     // synthesised emissive-as-light points from the extractor, Phase 4.27.)
     const bool sphereOn = (frameFlags & kFrameFlagSphereLights) != 0u;
-    for (uint i = 0; lf(kLFPoint) && i < frame.pointLightCount; ++i) {
-        if (!lightTileHas(lightTile, i)) continue;   // DH-1625
+    for (uint i = lightTileNext(lightTile, 0u, frame.pointLightCount);   // DH-1625 — only this tile's lights
+         lf(kLFPoint) && i < frame.pointLightCount; i = lightTileNext(lightTile, i + 1u, frame.pointLightCount)) {
         PointLight pl = pointLights[i];
         // Light-layer mask: skip lights that don't share a bit with this fragment's
         // layer. Default 0xFFFFFFFF on both sides ⇒ always passes (no change).
@@ -2064,8 +2064,10 @@ kernel void illumi_lighting(
     constexpr sampler spotShadowSampler(filter::linear,
                                         compare_func::less_equal,
                                         address::clamp_to_edge);
-    for (uint i = 0; lf(kLFSpot) && i < frame.spotLightCount; ++i) {
-        if (!lightTileHas(lightTile, frame.pointLightCount + i)) continue;   // DH-1625
+    const uint spotBit0 = frame.pointLightCount, spotBitEnd = spotBit0 + frame.spotLightCount;
+    for (uint sn = lightTileNext(lightTile, spotBit0, spotBitEnd);   // DH-1625 — only this tile's lights
+         lf(kLFSpot) && sn < spotBitEnd; sn = lightTileNext(lightTile, sn + 1u, spotBitEnd)) {
+        const uint i = sn - spotBit0;
         SpotLight sl = spotLights[i];
         // Light-layer mask (same rule as point lights). Default all-bits ⇒ passes.
         if ((sl.layerMask & fragLayer) == 0u) continue;
@@ -2168,8 +2170,10 @@ kernel void illumi_lighting(
     // refine (17 portals) this kernel went 141 → 48 ms, held frame unchanged. Clear ⇒ the loop as before.
     bool skipHandedApertures = (frameFlags & kFrameFlagSkipHandedApertures) != 0u
         && (frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsApertures)) != 0u;
-    for (uint i = 0; lf(kLFArea) && i < frame.areaLightCount; ++i) {
-        if (!lightTileHas(lightTile, frame.pointLightCount + frame.spotLightCount + i)) continue;   // DH-1625
+    const uint areaBit0 = frame.pointLightCount + frame.spotLightCount, areaBitEnd = areaBit0 + frame.areaLightCount;
+    for (uint an = lightTileNext(lightTile, areaBit0, areaBitEnd);   // DH-1625 — only this tile's lights
+         lf(kLFArea) && an < areaBitEnd; an = lightTileNext(lightTile, an + 1u, areaBitEnd)) {
+        const uint i = an - areaBit0;
         AreaLight al = areaLights[i];
         if (skipHandedApertures && al.isAperture > 0.5) continue;
         // Light-layer mask — same rule as point/spot. For an UNSHADOWED area light (a

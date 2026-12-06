@@ -18,4 +18,16 @@ static inline bool lightTileHas(LightTileMask m, uint n) {
     return n >= kLightTileBits || ((m.w[n >> 5u] >> (n & 31u)) & 1u) != 0u;
 }
 
+/// The first light in `from ..< end` that may reach this tile, or `end`. Walks the mask a WORD at a time
+/// (count-trailing-zeros), so a pixel visits only its own lights, in the same ascending order a
+/// `lightTileHas` test of every index would — a tile no light reaches costs four compares, not one per light.
+static inline uint lightTileNext(LightTileMask m, uint from, uint end) {
+    uint n = from;
+    while (n < end && n < kLightTileBits) {
+        uint rest = m.w[n >> 5u] >> (n & 31u);
+        if (rest != 0u) return min(n + ctz(rest), end);
+        n = (n | 31u) + 1u;
+    }
+    return min(n, end);
+}
 #endif
