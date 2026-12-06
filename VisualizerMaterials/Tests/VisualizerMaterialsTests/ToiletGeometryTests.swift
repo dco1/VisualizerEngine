@@ -25,7 +25,15 @@ final class ToiletGeometryTests: XCTestCase {
     func testWaterIsInsideThePanAndFacesUp() {
         let w = parts.water.bounds!, p = parts.pan.bounds!
         XCTAssertLessThan(w.max.x - w.min.x, 0.6 * (p.max.x - p.min.x), "water wider than the pan's cavity")
-        XCTAssertTrue(parts.water.normals.allSatisfy { $0.y > 0.99 }, "water must face up")
+        // A closed lens: its surface faces up, and there is an underside (Daydream DH-1747).
+        let top = zip(parts.water.positions, parts.water.normals).filter { $0.0.y > w.max.y - 1e-6 }
+        XCTAssertFalse(top.isEmpty)
+        // (The lens's 3 mm edge shares these vertices' height and faces sideways.)
+        XCTAssertTrue(top.contains { $0.1.y > 0.99 }, "the water's surface must face up")
+        XCTAssertTrue(top.allSatisfy { $0.1.y > -0.01 }, "nothing at the water line faces down")
+        XCTAssertGreaterThan(parts.water.signedVolume, 0, "the lens is wound outward")
+        XCTAssertTrue(parts.water.normals.contains { $0.y < -0.99 }, "the water has an underside")
+        XCTAssertEqual(w.max.y - w.min.y, 0.003, accuracy: 1e-6)
     }
 
     /// The pan is HOLLOW: nothing of the fixture's porcelain other than the pan's own inner wall

@@ -105,6 +105,9 @@ public enum ToiletGeometry {
             .init(r: seatR * 0.92, y: lipY), .init(r: seatR * 0.80, y: lipY),
             .init(r: seatR * 0.76, y: seatY - 0.012), .init(r: seatR * 0.64, y: seatY - 0.055),
             .init(r: seatR * 0.46, y: waterY),
+            // …and on under the water to a closed sump, so the pan is a closed solid and not a
+            // sheet that stops at the water line (Daydream DH-1747).
+            .init(r: seatR * 0.30, y: waterY - 0.045), .init(r: 0, y: waterY - 0.058),
         ], maxChordError: 0.0005, capTop: false)
         pan = ovoid(pan).translated(by: Vec3(0, 0, bowlCenterZ)).smoothed(creaseDegrees: smoothCrease)
 
@@ -113,14 +116,13 @@ public enum ToiletGeometry {
         // of the pan (0.47 R, a hair past the wall's 0.46 R) — warped at 1 it came out as wide as
         // the rim and stuck through the walls as a flange.
         let poolR = 0.47
+        // A closed lens of water 3 mm thick, not a one-sided sheet: it has an underside, so it
+        // is there from every direction and casts a shadow either way (Daydream DH-1747).
         var water = Mesh3()
-        water.revolve(profile: [.init(r: seatR * poolR, y: waterY), .init(r: 0, y: waterY)],
+        water.revolve(profile: [.init(r: 0, y: waterY - 0.003), .init(r: seatR * poolR, y: waterY - 0.003),
+                                .init(r: seatR * poolR, y: waterY), .init(r: 0, y: waterY)],
                       capBottom: false, capTop: false)
         water = ovoid(water, overhang: poolR).translated(by: Vec3(0, 0, bowlCenterZ))
-        if water.normals.reduce(0.0, { $0 + $1.y }) < 0 {
-            water.normals = water.normals.map { Vec3(-$0.x, -$0.y, -$0.z) }
-            for t in stride(from: 0, to: water.indices.count, by: 3) { water.indices.swapAt(t + 1, t + 2) }
-        }
 
         // ── Seat ring + domed lid, closed on the rim, warped to the same ovoid one overhang up.
         let seatThk = 0.028
