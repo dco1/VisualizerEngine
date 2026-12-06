@@ -508,6 +508,10 @@ extension MaterialGenerator {
         // tangent gives the anisotropic-highlight lobe its axis and satisfies the wood-grain
         // audit (a `.wood` material must carry a grain direction).
         ch.grainTangent = Array(repeating: Vec2(0, 1), count: size * size)
+        // Fibre tooth on the ridges: fine relief stretched along the furrows (+V), written with
+        // its occlusion companion so the band reads at range on a dielectric — what makes a
+        // split log's bark read as bark, not a printed photo (DH-1752).
+        addMicroDetail(&ch, seed: seed ^ 0xBA, baseCells: 110, octaves: 2, strength: 0.6, grainAspect: 3)
         return ch
     }
 
