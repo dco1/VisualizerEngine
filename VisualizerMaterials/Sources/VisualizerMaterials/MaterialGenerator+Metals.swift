@@ -323,7 +323,13 @@ extension MaterialGenerator {
     }
 
     /// Chrome / polished aluminum — mirror-bright metal, very low roughness,
-    /// high reflectance. No grain (isotropic). Warm silver with micro pitting.
+    /// high reflectance. No grain (isotropic). Warm silver.
+    ///
+    /// **No pitting (Daydream DH-1755).** The old "micro pitting" was a 22-cell noise on a 1 m
+    /// tile: pits a centimetre across, where a pit on real plating is tens of microns. Pressed
+    /// into the relief they tilted the mirror ~4°, and on a polished plate under open sky each
+    /// one drew a dark or pale fleck in the reflection. Same units error as the brushed family's
+    /// corduroy (`brushStreakHeightAmp`), same answer: at ~2 mm a texel, chrome bakes no relief.
     public static func chrome(size: Int = MaterialGenerator.bakeSize, seed: UInt64 = 121) -> MaterialChannels {
         var ch = MaterialChannels(size: size, category: .metal)
         let sh = seed
@@ -334,14 +340,12 @@ extension MaterialGenerator {
                 let u = (Double(x) + 0.5) / Double(size)
                 let v = (Double(y) + 0.5) / Double(size)
                 let micro = Noise.fbmTiled(u, v, baseCells: 4, octaves: 4, seed: sh)
-                let pit = Noise.fbmTiled(u, v, baseCells: 22, octaves: 3, seed: sh ^ 0xB1)
-                let pitting = pow(max(0, 1 - pit * 1.4), 6) * 0.04
                 let tone = 0.94 + 0.12 * micro
                 ch.albedo[ch.idx(x, y)] = clampBand(base * tone)
                 // Enough roughness variation to pass TextureAudit while keeping chrome
                 // appearance near-mirror: base 0.06, micro variation ±0.06.
-                ch.roughness[ch.idx(x, y)] = clamp01(0.06 + micro * 0.12 + pitting)
-                ch.height[ch.idx(x, y)] = clamp01(0.55 - pitting * 3)
+                ch.roughness[ch.idx(x, y)] = clamp01(0.06 + micro * 0.12)
+                ch.height[ch.idx(x, y)] = 0.55
             }
         }
         ch.clearcoat = 0.0
@@ -353,7 +357,7 @@ extension MaterialGenerator {
     /// near-perfect specular reflector, which is the whole point — the engine's screen-space
     /// reflections (`ssrIntensity`, on by default) are what turn this panel into a mirror, and SSR
     /// only reads as a mirror at very low roughness. Chrome is close but not the same material: a
-    /// chrome tap is a warm-tinted metal with visible micro-pitting, a mirror is neutral and
+    /// chrome tap is a warm-tinted metal with a slow drift in its polish, a mirror is neutral and
     /// flawless, so a mirror wearing `chrome` reads as brushed steel.
     ///
     /// Category `.mirror` — the case `MaterialApplicability` already declared (wall-only) and

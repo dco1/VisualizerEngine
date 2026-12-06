@@ -30,6 +30,20 @@ final class MetalFinishStandaloneTests: XCTestCase {
     /// The brushed family: streaked along a declared grain.
     static let brushed: Set<String> = ["brushed-steel", "aluminum", "brushed-nickel"]
 
+    /// **Chrome is a mirror: it bakes no dimples** (Daydream DH-1755). Its "micro pitting" was a
+    /// 22-cell noise on a 1 m tile — pits a centimetre across, pressed into the relief and matted
+    /// in the roughness — and on a polished plate under open sky every one drew a dark or pale
+    /// fleck in the reflection. A pit on real plating is tens of microns.
+    func testChromeBakesNoDimples() {
+        let ch = MaterialGenerator.chrome(size: 256)
+        let tilt = ch.normal.map { 1 - $0.z }.max() ?? 0
+        let sorted = ch.roughness.sorted()
+        let median = sorted[sorted.count / 2], top = sorted[sorted.count - 1]
+        print("CHROME  max normal tilt (1-z) \(tilt)  roughness median \(fmt(median)) max \(fmt(top))")
+        XCTAssertLessThan(tilt, 1e-4, "chrome's relief tilts the mirror — a dimple the reflection shows")
+        XCTAssertLessThan(top - median, 0.08, "chrome carries matte specks in its roughness")
+    }
+
     /// No metal repeats inside its own tile — the corrugation tell.
     func testNoMetalRepeatsInsideItsTile() {
         var report: [String] = []
