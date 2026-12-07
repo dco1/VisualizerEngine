@@ -55,6 +55,9 @@ final class FroxelFogState {
     var grid: MTLTexture?
     var counts: MTLBuffer?
     var marchPipeline: MTLComputePipelineState?
+    var lampPipeline: MTLComputePipelineState?
+    /// Half-resolution lamp beams (rgb) + the distance each was integrated to (a).
+    var lampTexture: MTLTexture?
     var applyPipeline: MTLComputePipelineState?
     var pipelinesBuilt = false
 }
@@ -162,6 +165,9 @@ extension IlluminatoramaRenderer {
             if let f = engine.library?.makeFunction(name: "illumi_froxel_fog_march") {
                 fog.marchPipeline = try? device.makeComputePipelineState(function: f) // gpu-ok: lazy one-time build, opt-in pass
             }
+            if let f = engine.library?.makeFunction(name: "illumi_froxel_fog_lamps") {
+                fog.lampPipeline = try? device.makeComputePipelineState(function: f) // gpu-ok: lazy one-time build, opt-in pass
+            }
             if let f = engine.library?.makeFunction(name: "illumi_froxel_fog_apply") {
                 fog.applyPipeline = try? device.makeComputePipelineState(function: f) // gpu-ok: lazy one-time build, opt-in pass
             }
@@ -186,7 +192,16 @@ extension IlluminatoramaRenderer {
             fog.grid = device.makeTexture(descriptor: d)
             fog.grid?.label = "Illuminatorama.froxelFog.grid"
         }
-        return fog.marchPipeline != nil && fog.applyPipeline != nil && fog.grid != nil
+        let lw = max(1, (width + 1) / 2), lh = max(1, (height + 1) / 2)
+        if fog.lampTexture?.width != lw || fog.lampTexture?.height != lh {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: lw, height: lh, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            fog.lampTexture = device.makeTexture(descriptor: d)
+            fog.lampTexture?.label = "Illuminatorama.froxelFog.lamps"
+        }
+        return fog.marchPipeline != nil && fog.lampPipeline != nil && fog.applyPipeline != nil && fog.grid != nil
+            && fog.lampTexture != nil
             && fog.counts != nil && fog.dummyMask != nil
     }
 
@@ -209,7 +224,7 @@ extension IlluminatoramaRenderer {
         let gridW = (width + tile - 1) / tile, gridH = (height + tile - 1) / tile
         guard ensureFroxelFogResources(gridW: gridW, gridH: gridH, slices: slices),
               let march = fog.marchPipeline, let apply = fog.applyPipeline,
-              let grid = fog.grid, let counts = fog.counts else { return }
+              let grid = fog.grid, let counts = fog.counts, let lampTex = fog.lampTexture else { return }
 
         // The sun term is only as deep as the cascades that prove it.
         let near = max(0.02, fog.nearDistance)
@@ -218,10 +233,16 @@ extension IlluminatoramaRenderer {
             let reach = simd_reduce_max(SIMD3(shd.cascadeSplitsView.x, shd.cascadeSplitsView.y, shd.cascadeSplitsView.z))
             if reach > near * 2 { far = min(far, reach) }
         }
+        // The lamps that can draw a beam: the spots holding a shadow slice this frame.
+        var lampIndices: [UInt32] = lampOn
+            ? Array(spotLights.indices.filter { spotLights[$0].shadowSliceIndex >= 0 }
+                .prefix(max(0, fog.lampSpotLimit)).map(UInt32.init)) : []
+        let lampCount = lampIndices.count
+        if lampIndices.isEmpty { lampIndices = [0] }
         var u = FroxelFogUniforms(
             dust: SIMD4(max(0, fog.dustDensity), fog.dustAnisotropy, max(1e-4, fog.dustAdmittanceRef), sunOn ? 1 : 0),
             lamp: SIMD4(lampOn ? max(0, fog.lampDensity) : 0, fog.lampAnisotropy,
-                        Float(min(spotLights.count, max(0, fog.lampSpotLimit))), 0),
+                        Float(lampCount), 0),
             range: SIMD4(near, far, Foundation.log(far / near), 0),
             maskRect: .zero,
             gridW: UInt32(gridW), gridH: UInt32(gridH), slices: UInt32(slices), bandCount: 0,
@@ -247,7 +268,8 @@ extension IlluminatoramaRenderer {
             blit.endEncoding()
         }
         let uStride = MemoryLayout<FroxelFogUniforms>.stride
-        if let enc = timedComputeEncoder(cb, "froxelFog.march") {
+        // The grid carries the sun alone (lamp beams are per pixel in the apply kernel).
+        if sunOn, let enc = timedComputeEncoder(cb, "froxelFog.march") {
             enc.label = "Illuminatorama.froxelFog.march"
             enc.setComputePipelineState(march)
             enc.setTexture(gbs.depthTexture, index: 0)
@@ -264,6 +286,21 @@ extension IlluminatoramaRenderer {
             dispatch(enc, pipeline: march, width: gridW, height: gridH)
             enc.endEncoding()
         }
+        if lampCount > 0, let lamps = fog.lampPipeline, let enc = timedComputeEncoder(cb, "froxelFog.lamps") {
+            enc.label = "Illuminatorama.froxelFog.lamps"
+            enc.setComputePipelineState(lamps)
+            enc.setTexture(gbs.depthTexture, index: 0)
+            enc.setTexture(lampTex, index: 1)
+            enc.setTexture(shd.spotShadowAtlas, index: 2)
+            enc.setTexture(maskTexture, index: 3)
+            enc.setBuffer(frameUniformBuffer, offset: 0, index: 0)
+            enc.setBytes(&u, length: uStride, index: 1)
+            enc.setBuffer(spotLightBuffer, offset: 0, index: 2)
+            enc.setBuffer(shd.spotProfileBuffer, offset: 0, index: 3)
+            enc.setBytes(&lampIndices, length: lampIndices.count * MemoryLayout<UInt32>.stride, index: 4)
+            dispatch(enc, pipeline: lamps, width: lampTex.width, height: lampTex.height)
+            enc.endEncoding()
+        }
         if let enc = timedComputeEncoder(cb, "froxelFog.apply") {
             enc.label = "Illuminatorama.froxelFog.apply"
             enc.setComputePipelineState(apply)
@@ -271,6 +308,7 @@ extension IlluminatoramaRenderer {
             enc.setTexture(pfx.hdrCompositeTexture, index: 1)
             enc.setTexture(grid, index: 2)
             enc.setTexture(shd.shadowMap, index: 3)
+            enc.setTexture(lampTex, index: 4)
             enc.setBuffer(frameUniformBuffer, offset: 0, index: 0)
             enc.setBytes(&u, length: uStride, index: 1)
             enc.setBuffer(counts, offset: 0, index: 2)

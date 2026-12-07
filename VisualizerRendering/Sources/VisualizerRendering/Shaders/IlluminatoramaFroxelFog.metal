@@ -32,7 +32,7 @@ using namespace metal;
 
 struct FroxelFogUniforms {
     float4 dust;        // x σ dust (1/m, full strength), y dust g, z admittance ref, w sun term on (1/0)
-    float4 lamp;        // x σ lamp (1/m), y lamp g, z spot count (as float), w unused
+    float4 lamp;        // x σ lamp (1/m), y lamp g, z entries in the apply kernel's lamp index list (as float), w unused
     float4 range;       // x near, y far, z ln(far/near), w mask on (1/0)
     float4 maskRect;    // x origin X, y origin Z, z 1/size X, w 1/size Z
     float4 bands[8];    // x yMin, y yMax (world, metres)
@@ -116,12 +116,8 @@ kernel void illumi_froxel_fog_march(
 
     bool sunOn = u.dust.w > 0.5;
     float3 toSun = normalize(frame.directionalLightDir);
-    uint spotCount = min(uint(u.lamp.z), frame.spotLightCount);
-    float sigmaLamp = u.lamp.x;
-    float gLamp = clamp(u.lamp.y, -0.95, 0.95);
 
     float  sunLen = 0.0;            // running: metres of sunlit medium
-    float3 lampL = float3(0.0);     // running: lamp in-scatter radiance
     float  mediumSeen = 0.0, sunSeen = 0.0;   // the admittance sums, in front of the depth buffer only
     float  t0 = 0.0;
     const uint kSub = 2u;
@@ -141,42 +137,161 @@ kernel void illumi_froxel_fog_march(
                 sunLen += m * vis * dts;
                 if (seen) sunSeen += m * vis * dts;
             }
-            if (sigmaLamp <= 0.0) continue;
-            for (uint i = 0u; i < spotCount; ++i) {
-                SpotLight sl = spots[i];
-                if (sl.shadowSliceIndex < 0) continue;      // unshadowed: would glow through walls
-                float3 L = P - sl.position;                 // the light's propagation at P
-                float dist = length(L);
-                if (dist > sl.radius || dist < 1e-3) continue;
-                float3 Ln = L / dist;
-                float coneCos = dot(normalize(sl.direction), Ln);
-                float cone = smoothstep(sl.outerCone, sl.innerCone, coneCos);
-                if (cone <= 0.0) continue;
-                cone *= illumiSpotProfile(spotProfiles, sl.profileIndex, coneCos);
-                float4 ls = sl.shadowMatrix * float4(P, 1.0);
-                float3 ln = ls.xyz / ls.w;
-                float2 suv = float2(ln.x * 0.5 + 0.5, -ln.y * 0.5 + 0.5);
-                if (ln.z > 0.0 && ln.z < 1.0 && all(suv >= 0.0) && all(suv <= 1.0)) {
-                    cone *= spotAtlas.sample_compare(spotSampler, suv, uint(sl.shadowSliceIndex),
-                                                     ln.z - frame.spotShadowBias);
-                    if (cone <= 0.0) continue;
-                }
-                // The surface pass's law (`1/(d² + r²)` × range window), floored at 10 cm so a cell
-                // beside the bulb cannot blow up the column.
-                float atten = 1.0 / max(dist * dist + sl.softRadius * sl.softRadius, 1e-2);
-                float window = saturate(1.0 - pow(dist / sl.radius, 4.0));
-                // Light travels along Ln and scatters toward the eye (−rd): forward when looking INTO the beam.
-                float phase = froxelPhaseHG(-dot(Ln, rd), gLamp);
-                lampL += sl.color * (cone * atten * window * window * phase * sigmaLamp * m * dts);
-            }
         }
-        outFog.write(half4(half3(min(lampL, float3(60000.0))), half(min(sunLen, 60000.0))), uint3(gid, k));
+        outFog.write(half4(0.0h, 0.0h, 0.0h, half(min(sunLen, 60000.0))), uint3(gid, k));
         t0 = t1;
     }
     // Centimetres of medium / of sunlit medium in view (a 40 m column is 4 000; 32 k columns fit a uint).
     uint mc = uint(mediumSeen * 100.0), sc = uint(sunSeen * 100.0);
     if (mc > 0u) atomic_fetch_add_explicit(&counts[0], mc, memory_order_relaxed);
     if (sc > 0u) atomic_fetch_add_explicit(&counts[1], sc, memory_order_relaxed);
+}
+
+/// **Lamp beams, per pixel.** A cone's apex is narrower than any fog cell, so the lamps are not in the
+/// grid: each shadowed spot's cone is cut against this pixel's view ray analytically (range sphere ∩
+/// cone ∩ the depth buffer), and the in-scatter is integrated over that span alone with samples
+/// spaced evenly in ANGLE as seen from the lamp — the spacing under which the `1/(d² + r²)` falloff
+/// integrates exactly, leaving the samples only the smooth terms (cone profile, phase, shadow,
+/// medium). The edge of a beam is therefore the cone's own edge at this pixel, at any distance.
+static inline float3 froxelLampBeams(constant FrameUniforms& frame, constant FroxelFogUniforms& u,
+                                     const device SpotLight* spots, const device float* spotProfiles,
+                                     const device uint* lampIndices,
+                                     depth2d_array<float, access::sample> spotAtlas,
+                                     texture2d_array<float, access::sample> mask,
+                                     float3 ro, float3 rd, float tMax) {
+    float sigma = u.lamp.x;
+    if (sigma <= 0.0) return float3(0.0);
+    constexpr sampler spotSampler(filter::linear, compare_func::less_equal, address::clamp_to_edge);
+    float g = clamp(u.lamp.y, -0.95, 0.95);
+    // The host lists the SHADOWED spots (an unshadowed one would glow through walls), so a pixel
+    // reads only the lamps that can draw a beam, not the whole light table.
+    uint lampCount = uint(u.lamp.z);
+    const uint kSteps = 8u;
+    float3 sum = float3(0.0);
+    for (uint n = 0u; n < lampCount; ++n) {
+        SpotLight sl = spots[lampIndices[n]];
+        float3 D = normalize(sl.direction);
+        float co = sl.outerCone;
+        // **Where the beam leaves the fixture.** A light's apex is a modelling point (a can's sits
+        // 10 cm below the ceiling to clear its housing); its light leaves through the OPENING, a disc
+        // of `openingRadius` at `openingOffset` along the axis. The beam the eye sees is the cone that
+        // passes through that disc's rim: same axis and angle, apex moved back so the cone is exactly
+        // the opening wide at the opening, and nothing drawn behind the opening's plane.
+        float3 open = sl.position + D * sl.openingOffset;
+        bool hasOpening = sl.openingRadius > 0.0 && co > 1e-3 && co < 0.9999;
+        float3 apex = hasOpening ? open - D * (sl.openingRadius * co / sqrt(1.0 - co * co)) : sl.position;
+        float3 oc = ro - apex;
+        float b = dot(oc, rd);
+        float cc = dot(oc, oc);
+        float disc = b * b - (cc - sl.radius * sl.radius);
+        if (disc <= 0.0) continue;
+        float sq = sqrt(disc);
+        float ta = max(-b - sq, 0.0), tb = min(-b + sq, tMax);
+        if (tb <= ta) continue;
+        if (co > 1e-3) {
+            // The forward nappe of the outer cone is convex: the ray is inside it over one span.
+            // dot(P − A, D)² = co² |P − A|², P = ro + rd t.
+            float dv = dot(rd, D), ov = dot(oc, D);
+            float qa = dv * dv - co * co;
+            float qb = dv * ov - co * co * b;           // half the linear coefficient
+            float qc = ov * ov - co * co * cc;
+            float r0 = ta, r1 = tb;
+            if (abs(qa) > 1e-6) {
+                float qd = qb * qb - qa * qc;
+                if (qd > 0.0) {
+                    float qs = sqrt(qd);
+                    r0 = (-qb - qs) / qa; r1 = (-qb + qs) / qa;
+                    if (r0 > r1) { float tmp = r0; r0 = r1; r1 = tmp; }
+                }
+            } else if (abs(qb) > 1e-6) {
+                r0 = r1 = -qc / (2.0 * qb);
+            }
+            // Candidate cuts ta ≤ c0 ≤ c1 ≤ tb: keep the spans whose midpoint is inside the cone.
+            float c0 = clamp(r0, ta, tb), c1 = clamp(r1, ta, tb);
+            float lo = tb, hi = ta;
+            float e0[3] = { ta, c0, c1 }, e1[3] = { c0, c1, tb };
+            for (uint k = 0u; k < 3u; ++k) {
+                if (e1[k] - e0[k] < 1e-4) continue;
+                float3 M = oc + rd * (0.5 * (e0[k] + e1[k]));
+                if (dot(M, D) >= co * length(M)) { lo = min(lo, e0[k]); hi = max(hi, e1[k]); }
+            }
+            if (hi <= lo) continue;
+            ta = lo; tb = hi;
+        }
+        if (hasOpening) {
+            float s0 = dot(ro - open, D), dv = dot(rd, D);
+            if (abs(dv) < 1e-5) { if (s0 < 0.0) continue; }
+            else if (dv > 0.0) ta = max(ta, -s0 / dv);
+            else tb = min(tb, -s0 / dv);
+            if (tb <= ta) continue;
+        }
+        // The medium once per span, at its middle: a lamp's own shadow map already ends its beam
+        // at the walls, so the room map only has to say whether this span is indoor air at all.
+        float m = froxelMedium(u, mask, ro + rd * (0.5 * (ta + tb)));
+        if (m <= 0.0) continue;
+        // Equi-angular samples about the ray's closest approach to the lamp.
+        float tc = -b;
+        float h = sqrt(max(cc - b * b + sl.softRadius * sl.softRadius, 1e-2));   // floored at 10 cm, as the surface pass
+        float th0 = atan((ta - tc) / h), th1 = atan((tb - tc) / h);
+        float w = (th1 - th0) / (h * float(kSteps));
+        float3 acc = float3(0.0);
+        for (uint k = 0u; k < kSteps; ++k) {
+            float th = mix(th0, th1, (float(k) + 0.5) / float(kSteps));
+            float tk = tc + h * tan(th);
+            float3 P = ro + rd * tk;
+            float3 L = P - apex;
+            float dist = length(L);
+            if (dist < 1e-3) continue;
+            float3 Ln = L / dist;
+            float coneCos = dot(D, Ln);
+            float cone = smoothstep(sl.outerCone, sl.innerCone, coneCos);
+            if (cone <= 0.0) continue;
+            cone *= illumiSpotProfile(spotProfiles, sl.profileIndex, coneCos);
+            float4 ls = sl.shadowMatrix * float4(P, 1.0);
+            float3 ln = ls.xyz / ls.w;
+            float2 suv = float2(ln.x * 0.5 + 0.5, -ln.y * 0.5 + 0.5);
+            if (ln.z > 0.0 && ln.z < 1.0 && all(suv >= 0.0) && all(suv <= 1.0)) {
+                cone *= spotAtlas.sample_compare(spotSampler, suv, uint(sl.shadowSliceIndex),
+                                                 ln.z - frame.spotShadowBias);
+            }
+            float window = saturate(1.0 - pow(dist / sl.radius, 4.0));
+            // Light travels along Ln and scatters toward the eye (−rd): forward when looking INTO the beam.
+            acc += cone * window * window * froxelPhaseHG(-dot(Ln, rd), g);
+        }
+        sum += sl.color * (acc * (w * sigma * m));
+    }
+    return min(sum, float3(60000.0));
+}
+
+/// Lamp beams at half resolution: one view ray per 2×2 block (its top-left pixel's depth), stored
+/// with the distance it was integrated to so the apply kernel can refuse a mismatched neighbour.
+kernel void illumi_froxel_fog_lamps(
+    texture2d<float, access::read>       gDepth [[texture(0)]],
+    texture2d<half,  access::write>      outLamp [[texture(1)]],
+    depth2d_array<float, access::sample> spotAtlas [[texture(2)]],
+    texture2d_array<float, access::sample> mask  [[texture(3)]],
+    constant FrameUniforms&              frame  [[buffer(0)]],
+    constant FroxelFogUniforms&          u      [[buffer(1)]],
+    const device SpotLight*              spots  [[buffer(2)]],
+    const device float*                  spotProfiles [[buffer(3)]],
+    const device uint*                   lampIndices [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= outLamp.get_width() || gid.y >= outLamp.get_height()) return;
+    uint2 px = min(gid * 2u, uint2(u.width - 1u, u.height - 1u));
+    float2 ndc = (float2(px) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float3 ro = frame.cameraWorldPos;
+    float4 fw = frame.invViewProjection * float4(ndc, 1.0, 1.0);
+    float3 rd = normalize(fw.xyz / fw.w - ro);
+    float depth = gDepth.read(px).r;
+    float t = u.range.y;
+    if (depth < 0.99999) {
+        float4 w = frame.invViewProjection * float4(ndc, depth, 1.0);
+        t = min(t, length(w.xyz / w.w - ro));
+    }
+    float3 beams = froxelLampBeams(frame, u, spots, spotProfiles, lampIndices, spotAtlas, mask, ro, rd, t);
+    outLamp.write(half4(half3(beams), half(min(t, 60000.0))), gid);
 }
 
 kernel void illumi_froxel_fog_apply(
@@ -187,6 +302,7 @@ kernel void illumi_froxel_fog_apply(
     constant FrameUniforms&              frame  [[buffer(0)]],
     constant FroxelFogUniforms&          u      [[buffer(1)]],
     const device uint*                   counts [[buffer(2)]],
+    texture2d<half, access::read>        lampTex [[texture(4)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
@@ -223,7 +339,28 @@ kernel void illumi_froxel_fog_apply(
     float2 uv = (float2(gid) + 0.5) / (float2(u.gridW, u.gridH) * float(u.tile));
     float4 f = float4(fog.sample(fs, float3(uv, (s - 0.5) / D))) * nearScale;
 
-    float3 add = f.rgb;
+    // Lamp beams, integrated at half resolution (`illumi_froxel_fog_lamps`; rgb = the beam, a = the
+    // distance it was integrated to) and brought up with a bilinear weight that drops any texel
+    // integrated to a different depth — a beam behind a chair's edge does not smear onto the chair.
+    float3 add = float3(0.0);
+    if (u.lamp.x > 0.0 && u.lamp.z > 0.5) {
+        int2 hs = int2(lampTex.get_width(), lampTex.get_height());
+        float2 hp = (float2(gid) + 0.5) * 0.5 - 0.5;
+        int2 h0 = int2(floor(hp));
+        float2 fr = hp - float2(h0);
+        float3 acc = float3(0.0); float wsum = 0.0;
+        float3 nearest = float3(0.0); float nearestD = 1e30;
+        for (int j = 0; j < 4; ++j) {
+            int2 o = int2(j & 1, j >> 1);
+            half4 v = lampTex.read(uint2(clamp(h0 + o, int2(0), hs - 1)));
+            float dz = abs(float(v.a) - t) / max(t, 1e-3);
+            float wb = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
+            float w = wb / (1e-3 + dz * dz * 400.0);
+            acc += float3(v.rgb) * w; wsum += w;
+            if (dz < nearestD) { nearestD = dz; nearest = float3(v.rgb); }
+        }
+        add = wsum > 1e-4 ? acc / wsum : nearest;
+    }
     if (u.dust.w > 0.5 && counts[0] > 0u && f.a > 0.0) {
         float A = float(counts[1]) / float(counts[0]);
         float sigmaDust = u.dust.x * saturate(A / max(u.dust.z, 1e-4));
