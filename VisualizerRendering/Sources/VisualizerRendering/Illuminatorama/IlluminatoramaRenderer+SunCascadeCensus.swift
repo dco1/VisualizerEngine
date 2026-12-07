@@ -14,6 +14,8 @@ extension IlluminatoramaRenderer {
         public let batched: Bool, leafCutout: Bool, label: String?
         /// Diagonal (m) of the group's cull bounds; nil = unbounded (never culled).
         public let boundsDiagonal: Float?
+        /// World-space cull bounds of the group (camera census only; nil = unbounded or not recorded).
+        public var boundsMin: SIMD3<Float>? = nil, boundsMax: SIMD3<Float>? = nil
     }
 
     /// Diagnostic (DH-1625): the draw groups each sun cascade rasterises this frame, largest first —
@@ -42,6 +44,34 @@ extension IlluminatoramaRenderer {
             out.append((total, casters.count, Array(casters.prefix(top))))
         }
         return out
+    }
+
+    /// Diagnostic (DH-1625): the draw groups the CAMERA pass rasterises this frame — the G-buffer's own
+    /// frustum cull, GPU-cut meshes at the GPU's own count. Answers "whose triangles is the G-buffer's
+    /// vertex stage processing".
+    public func cameraDrawCensus() -> (triangles: Int, culledTriangles: Int, casters: [SunCascadeCaster]) {
+        let clip = cullVolume(gbs.gbufferCullVP)
+        var casters: [SunCascadeCaster] = []
+        var total = 0, culled = 0
+        for (gi, group) in gbs.meshGroups.enumerated() {
+            if cameraHiddenKinds.contains(group.kind) { continue }
+            guard let mesh = groupMesh(gi, group), !mesh.tracedOnly else { continue }
+            let indirect = mesh.indirectDrawBuffer != nil
+            let tris = group.count * mesh.drawnTriangleEstimate
+            if let clip, gi < gbs.meshGroupCullBounds.count, clip.excludes(gbs.meshGroupCullBounds[gi]) { culled += tris; continue }
+            total += tris
+            casters.append(SunCascadeCaster(kind: { if case .custom(let n) = group.kind { return n }; return String(describing: group.kind) }(), triangles: tris, instances: group.count, indirect: indirect,
+                                            batched: mesh.gpuInstanceBuffer != nil, leafCutout: mesh.leafCutout,
+                                            label: mesh.vertexBuffer.label,
+                                            boundsDiagonal: { let b = gi < gbs.meshGroupCullBounds.count ? gbs.meshGroupCullBounds[gi] : .unbounded
+                                                              return b.isBounded ? simd_length(b.hi - b.lo) : nil }()))
+            if gi < gbs.meshGroupCullBounds.count, gbs.meshGroupCullBounds[gi].isBounded {
+                casters[casters.count - 1].boundsMin = gbs.meshGroupCullBounds[gi].lo
+                casters[casters.count - 1].boundsMax = gbs.meshGroupCullBounds[gi].hi
+            }
+        }
+        casters.sort { $0.triangles > $1.triangles }
+        return (total, culled, casters)
     }
 }
 
