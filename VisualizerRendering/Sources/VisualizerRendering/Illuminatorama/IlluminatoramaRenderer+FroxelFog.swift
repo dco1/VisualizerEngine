@@ -127,6 +127,7 @@ extension IlluminatoramaRenderer {
         let c = fog.counts.map { b -> (UInt32, UInt32) in
             let p = b.contents().bindMemory(to: UInt32.self, capacity: 2); return (p[0], p[1]) } ?? (0, 0)
         return "enabled \(fog.enabled) sun \(fog.sunEnabled) dust \(fog.dustDensity) lamp \(fog.lampDensity) "
+            + "spots \(spotLights.count) (shadowed \(spotLights.filter { $0.shadowSliceIndex >= 0 }.count), frame \(fu.spotLightCount)) spotShadows \(spotShadowsEnabled) atlas \(shd.spotShadowAtlas != nil) "
             + "shadows \(shadowsEnabled) map \(shd.shadowMap != nil) sunColour \(fu.directionalLightColor) sunDir \(fu.directionalLightDir) "
             + "splits \(shd.cascadeSplitsView) medium \(fog.mediumTexture.map { "\($0.width)x\($0.height)x\($0.arrayLength)" } ?? "none") "
             + "pipelines \(fog.marchPipeline != nil)/\(fog.applyPipeline != nil) grid \(fog.grid.map { "\($0.width)x\($0.height)x\($0.depth)" } ?? "none") "
