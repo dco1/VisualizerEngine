@@ -1,0 +1,237 @@
+#include <metal_stdlib>
+#include "IlluminatoramaCommon.h"
+#include "IlluminatoramaSpotProfile.h"
+#include "IlluminatoramaCloudShadow.h"
+using namespace metal;
+
+// ── ILLUMINATORAMA FROXEL FOG (Daydream DH-1568) ─────────────────────────────────────────────
+//
+// Light shafts in the air WITHOUT a ray trace and WITHOUT history: the raster sibling of
+// `illumi_volumetric_rt` (IlluminatoramaRTInstanced.metal), for a lane that has no TLAS and may not
+// accumulate frames. A view-aligned grid — one column per `tile`×`tile` pixels, `slices` cells deep,
+// exponentially spaced from `near` to `far` — is marched ONCE per frame:
+//
+//   • the SUN: each cell's visibility is the cascaded shadow map's (the map the surfaces are already
+//     shadowed with), × the cloud deck's transmittance. The grid stores the running length of sunlit
+//     medium along each column (metres), NOT radiance: the phase function is applied per PIXEL in the
+//     apply kernel, at full resolution, with the measured dust amount.
+//   • LAMPS: every shadowed spot cone, tested against its own slice of the spot shadow atlas, with the
+//     surface pass's falloff law (so a beam and its pool on the floor agree). Unshadowed spots are
+//     skipped: without a shadow test a cone would glow through the wall behind it.
+//   • the MEDIUM exists where the host says it does (`mask`, a top-down coverage map per height band —
+//     a house's rooms). No mask ⇒ open air: every cell is in the medium.
+//
+// The same SUNLIT-DUST model as the traced pass (DH-0999): a sun-only forward scatterer whose amount
+// follows the direct-sun ADMITTANCE of the medium in view, A = sunlit length / medium length, both
+// summed here over the part of each column in front of the depth buffer. A room no sun enters gets
+// exactly none. The dust's extinction cancels its diffuse in-scatter, so nothing here dims the frame.
+//
+// Deterministic: fixed sub-samples, no jitter, no temporal term. Smooth because the grid is sampled
+// trilinearly and each pixel reads the running integral at its OWN depth (so a depth edge never mixes
+// the air in front of two surfaces).
+
+struct FroxelFogUniforms {
+    float4 dust;        // x σ dust (1/m, full strength), y dust g, z admittance ref, w sun term on (1/0)
+    float4 lamp;        // x σ lamp (1/m), y lamp g, z spot count (as float), w unused
+    float4 range;       // x near, y far, z ln(far/near), w mask on (1/0)
+    float4 maskRect;    // x origin X, y origin Z, z 1/size X, w 1/size Z
+    float4 bands[8];    // x yMin, y yMax (world, metres)
+    uint gridW; uint gridH; uint slices; uint bandCount;
+    uint width; uint height; uint tile; uint debug;   // debug 1 ⇒ the apply kernel PAINTS the surface's cascade sun visibility
+};
+
+static inline float froxelPhaseHG(float cosT, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * M_PI_F * pow(max(1.0 + g2 - 2.0 * g * cosT, 1e-4), 1.5));
+}
+
+/// Far edge of slice `k` along the view ray (metres). Slice 0 starts at the eye.
+static inline float froxelSliceEnd(constant FroxelFogUniforms& u, uint k) {
+    return u.range.x * exp(u.range.z * float(k + 1u) / float(u.slices));
+}
+
+/// How much of the medium is at `P` (0…1).
+static inline float froxelMedium(constant FroxelFogUniforms& u, texture2d_array<float, access::sample> mask,
+                                 float3 P) {
+    if (u.range.w < 0.5) return 1.0;
+    constexpr sampler ms(filter::linear, address::clamp_to_zero);
+    float2 uv = (P.xz - u.maskRect.xy) * u.maskRect.zw;
+    if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
+    float m = 0.0;
+    for (uint b = 0u; b < u.bandCount; ++b) {
+        if (P.y >= u.bands[b].x && P.y <= u.bands[b].y) m = max(m, mask.sample(ms, uv, b).r);
+    }
+    return m;
+}
+
+/// The sun's visibility at an air sample, from the cascade the surfaces at that depth use (falling
+/// outward to the wider ones). A sample no cascade covers is DARK: unknown air never glows.
+static inline float froxelSunVisibility(constant FrameUniforms& frame,
+                                        depth2d_array<float, access::sample> shadowMap, float3 P) {
+    constexpr sampler ss(filter::linear, compare_func::less_equal, address::clamp_to_edge);
+    float viewDist = -(frame.view * float4(P, 1.0)).z;
+    float3 splits = frame.cascadeSplitsView.xyz;
+    uint first = viewDist < splits.x ? 0u : (viewDist < splits.y ? 1u : 2u);
+    for (uint c = first; c < 3u; ++c) {
+        float4x4 vp = c == 0u ? frame.shadowVP0 : (c == 1u ? frame.shadowVP1 : frame.shadowVP2);
+        float4 lp = vp * float4(P, 1.0);
+        float3 n = lp.xyz / lp.w;
+        if (any(abs(n.xy) > 1.0) || n.z < 0.0 || n.z > 1.0) continue;
+        float2 uv = float2(n.x * 0.5 + 0.5, -n.y * 0.5 + 0.5);
+        float bias = frame.shadowBias * (1.0 + float(c) * 0.5);
+        return shadowMap.sample_compare(ss, uv, c, n.z - bias);
+    }
+    return 0.0;
+}
+
+kernel void illumi_froxel_fog_march(
+    texture2d<float, access::read>         gDepth       [[texture(0)]],
+    texture3d<half, access::write>         outFog       [[texture(1)]],
+    depth2d_array<float, access::sample>   shadowMap    [[texture(2)]],
+    depth2d_array<float, access::sample>   spotAtlas    [[texture(3)]],
+    texture2d_array<float, access::sample> mask         [[texture(4)]],
+    constant FrameUniforms&                frame        [[buffer(0)]],
+    constant FroxelFogUniforms&            u            [[buffer(1)]],
+    const device SpotLight*                spots        [[buffer(2)]],
+    const device float*                    spotProfiles [[buffer(3)]],
+    const device float*                    cloudShadow  [[buffer(4)]],
+    device atomic_uint*                    counts       [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.gridW || gid.y >= u.gridH) return;
+    constexpr sampler spotSampler(filter::linear, compare_func::less_equal, address::clamp_to_edge);
+
+    uint2 px = min(gid * u.tile + u.tile / 2u, uint2(u.width - 1u, u.height - 1u));
+    float2 ndc = (float2(px) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float3 ro = frame.cameraWorldPos;
+    float4 fw = frame.invViewProjection * float4(ndc, 1.0, 1.0);
+    float3 rd = normalize(fw.xyz / fw.w - ro);
+    float depth = gDepth.read(px).r;
+    float tDepth = u.range.y;
+    if (depth < 0.99999) {
+        float4 w = frame.invViewProjection * float4(ndc, depth, 1.0);
+        tDepth = min(tDepth, length(w.xyz / w.w - ro));
+    }
+
+    bool sunOn = u.dust.w > 0.5;
+    float3 toSun = normalize(frame.directionalLightDir);
+    uint spotCount = min(uint(u.lamp.z), frame.spotLightCount);
+    float sigmaLamp = u.lamp.x;
+    float gLamp = clamp(u.lamp.y, -0.95, 0.95);
+
+    float  sunLen = 0.0;            // running: metres of sunlit medium
+    float3 lampL = float3(0.0);     // running: lamp in-scatter radiance
+    float  mediumSeen = 0.0, sunSeen = 0.0;   // the admittance sums, in front of the depth buffer only
+    float  t0 = 0.0;
+    const uint kSub = 2u;
+    for (uint k = 0u; k < u.slices; ++k) {
+        float t1 = froxelSliceEnd(u, k);
+        float dts = (t1 - t0) / float(kSub);
+        for (uint s = 0u; s < kSub; ++s) {
+            float t = t0 + (float(s) + 0.5) * dts;
+            float3 P = ro + rd * t;
+            float m = froxelMedium(u, mask, P);
+            if (m <= 0.0) continue;
+            bool seen = t < tDepth;
+            if (seen) mediumSeen += m * dts;
+            if (sunOn) {
+                float vis = froxelSunVisibility(frame, shadowMap, P);
+                if (vis > 0.0) vis *= illumiCloudSunTransmittance(cloudShadow, P, toSun);
+                sunLen += m * vis * dts;
+                if (seen) sunSeen += m * vis * dts;
+            }
+            if (sigmaLamp <= 0.0) continue;
+            for (uint i = 0u; i < spotCount; ++i) {
+                SpotLight sl = spots[i];
+                if (sl.shadowSliceIndex < 0) continue;      // unshadowed: would glow through walls
+                float3 L = P - sl.position;                 // the light's propagation at P
+                float dist = length(L);
+                if (dist > sl.radius || dist < 1e-3) continue;
+                float3 Ln = L / dist;
+                float coneCos = dot(normalize(sl.direction), Ln);
+                float cone = smoothstep(sl.outerCone, sl.innerCone, coneCos);
+                if (cone <= 0.0) continue;
+                cone *= illumiSpotProfile(spotProfiles, sl.profileIndex, coneCos);
+                float4 ls = sl.shadowMatrix * float4(P, 1.0);
+                float3 ln = ls.xyz / ls.w;
+                float2 suv = float2(ln.x * 0.5 + 0.5, -ln.y * 0.5 + 0.5);
+                if (ln.z > 0.0 && ln.z < 1.0 && all(suv >= 0.0) && all(suv <= 1.0)) {
+                    cone *= spotAtlas.sample_compare(spotSampler, suv, uint(sl.shadowSliceIndex),
+                                                     ln.z - frame.spotShadowBias);
+                    if (cone <= 0.0) continue;
+                }
+                // The surface pass's law (`1/(d² + r²)` × range window), floored at 10 cm so a cell
+                // beside the bulb cannot blow up the column.
+                float atten = 1.0 / max(dist * dist + sl.softRadius * sl.softRadius, 1e-2);
+                float window = saturate(1.0 - pow(dist / sl.radius, 4.0));
+                // Light travels along Ln and scatters toward the eye (−rd): forward when looking INTO the beam.
+                float phase = froxelPhaseHG(-dot(Ln, rd), gLamp);
+                lampL += sl.color * (cone * atten * window * window * phase * sigmaLamp * m * dts);
+            }
+        }
+        outFog.write(half4(half3(min(lampL, float3(60000.0))), half(min(sunLen, 60000.0))), uint3(gid, k));
+        t0 = t1;
+    }
+    // Centimetres of medium / of sunlit medium in view (a 40 m column is 4 000; 32 k columns fit a uint).
+    uint mc = uint(mediumSeen * 100.0), sc = uint(sunSeen * 100.0);
+    if (mc > 0u) atomic_fetch_add_explicit(&counts[0], mc, memory_order_relaxed);
+    if (sc > 0u) atomic_fetch_add_explicit(&counts[1], sc, memory_order_relaxed);
+}
+
+kernel void illumi_froxel_fog_apply(
+    texture2d<float, access::read>       gDepth [[texture(0)]],
+    texture2d<half,  access::read_write> outHDR [[texture(1)]],
+    texture3d<half,  access::sample>     fog    [[texture(2)]],
+    depth2d_array<float, access::sample> shadowMap [[texture(3)]],
+    constant FrameUniforms&              frame  [[buffer(0)]],
+    constant FroxelFogUniforms&          u      [[buffer(1)]],
+    const device uint*                   counts [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    constexpr sampler fs(filter::linear, address::clamp_to_edge);
+    float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float3 ro = frame.cameraWorldPos;
+    float4 fw = frame.invViewProjection * float4(ndc, 1.0, 1.0);
+    float3 rd = normalize(fw.xyz / fw.w - ro);
+    float depth = gDepth.read(gid).r;
+    float t = u.range.y;
+    if (depth < 0.99999) {
+        float4 w = frame.invViewProjection * float4(ndc, depth, 1.0);
+        t = min(t, length(w.xyz / w.w - ro));
+    }
+    if (t <= 1e-3) return;
+    if (u.debug == 1u) {
+        // Instrument: what the cascades say about the SURFACE in this pixel, pulled 5 cm toward the
+        // eye (green = the sun reaches it, red = it does not, blue = no cascade covers it).
+        float3 P = ro + rd * max(t - 0.05, 0.0);
+        float v = froxelSunVisibility(frame, shadowMap, P);
+        float4 lp = frame.shadowVP2 * float4(P, 1.0);
+        bool covered = all(abs(lp.xy / lp.w) <= 1.0);
+        outHDR.write(half4(covered ? half3(half(1.0 - v), half(v), 0.0h) * 0.5h : half3(0.0h, 0.0h, 0.5h), 1.0h), gid);
+        return;
+    }
+
+    // The grid holds the running integral at each slice's FAR edge: slice coordinate s (1 at the end
+    // of slice 0) lands on texel centre s − ½. Inside slice 0 the integral grows linearly from the eye.
+    float D = float(u.slices);
+    float tEnd0 = froxelSliceEnd(u, 0u);
+    float s = t <= tEnd0 ? 1.0 : 1.0 + (log(t / tEnd0) / u.range.z) * D;
+    float nearScale = t < tEnd0 ? t / tEnd0 : 1.0;
+    float2 uv = (float2(gid) + 0.5) / (float2(u.gridW, u.gridH) * float(u.tile));
+    float4 f = float4(fog.sample(fs, float3(uv, (s - 0.5) / D))) * nearScale;
+
+    float3 add = f.rgb;
+    if (u.dust.w > 0.5 && counts[0] > 0u && f.a > 0.0) {
+        float A = float(counts[1]) / float(counts[0]);
+        float sigmaDust = u.dust.x * saturate(A / max(u.dust.z, 1e-4));
+        float3 toSun = normalize(frame.directionalLightDir);
+        add += frame.directionalLightColor
+             * (sigmaDust * froxelPhaseHG(dot(rd, toSun), clamp(u.dust.y, -0.95, 0.95)) * f.a);
+    }
+    if (add.x + add.y + add.z <= 0.0) return;
+    half4 prev = outHDR.read(gid);
+    outHDR.write(half4(prev.rgb + half3(add), prev.a), gid);
+}

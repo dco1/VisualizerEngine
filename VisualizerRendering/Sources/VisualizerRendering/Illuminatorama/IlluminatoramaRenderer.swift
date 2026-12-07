@@ -78,6 +78,8 @@ public final class IlluminatoramaRenderer {
     let dofs = DOFState()
     /// Volumetric shafts, spot-beam scattering and in-view clouds.
     let vols = VolumetricState()
+    /// Froxel fog: sun shafts and lamp beams in the air on a view grid (Daydream DH-1568).
+    let fog = FroxelFogState()
     /// Glass (forward RT / fallback) and caustics.
     let gls = GlassState()
     /// Per-frame light and frame-uniform ring buffers.

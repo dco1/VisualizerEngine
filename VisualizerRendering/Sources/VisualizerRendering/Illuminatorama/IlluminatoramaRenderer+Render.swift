@@ -312,6 +312,7 @@ extension IlluminatoramaRenderer {
         // Volumetric god-ray shaft in the air. No-op unless enabled.
         encodeVolumetricPass(cb)
         encodeVolumetricRTPass(cb)
+        encodeFroxelFogPass(cb)   // Daydream DH-1568 — raster shafts + lamp beams; no-op unless enabled
         encodeSpotBeamPass(cb)
         // In-view perspective cloud composite (issue #61). No-op unless a scene
         // opted in. Lands before TAA (so clouds anti-alias) and before the
