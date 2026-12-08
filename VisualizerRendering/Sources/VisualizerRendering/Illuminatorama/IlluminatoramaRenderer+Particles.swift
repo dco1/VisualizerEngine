@@ -226,6 +226,19 @@ extension IlluminatoramaRenderer {
         /// DIRECT mesh: a kernel writes `vertexBuffer` itself, so there is nothing to repack and no
         /// previous-position copy. The task still exists so every "GPU geometry is live" check holds.
         var direct: Bool = false
+        /// The host's word that nothing has rewritten this mesh's vertices since the last frame drawn
+        /// (`setGPUMeshStill`). A still mesh is no more "live" than a CPU-authored one, so a held
+        /// sun cascade may be reused over it. Default false: rewritten every frame, as before.
+        var still: Bool = false
+    }
+
+    /// A host that writes a GPU mesh's vertices itself says here when it did NOT write them this frame
+    /// (true) and when it did (false). Say false in the same frame as the write, before `render`: the
+    /// maps drawn that frame then hold the new shape, and may be reused from the next still frame on.
+    public func setGPUMeshStill(_ kind: MeshKind, _ still: Bool) {
+        guard let i = fxs.gpuRepackTasks.firstIndex(where: { $0.kind == kind }),
+              fxs.gpuRepackTasks[i].still != still else { return }
+        fxs.gpuRepackTasks[i].still = still
     }
 
     /// Register a compute-fed geometry described by an

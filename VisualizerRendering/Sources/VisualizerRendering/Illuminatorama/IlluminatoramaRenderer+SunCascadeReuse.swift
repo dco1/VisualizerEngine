@@ -18,7 +18,8 @@ import simd
 //   3. no recorded caster change reaches its volume (the same `IlluminatoramaClipVolume.excludes`
 //      argument DH-1590 makes for spot slices: a convex set outside one clip half-space writes —
 //      or un-writes — no texel; the depth clip mode is `.clip`, so near/far clip like the sides);
-//   4. nothing the CPU cannot see moves inside it: no GPU repack task's vertices, no host instance
+//   4. nothing the CPU cannot see moves inside it: no GPU repack task's vertices (unless its host
+//      says they were not rewritten — `setGPUMeshStill`, the parked lawn), no host instance
 //      kernel at all; a swaying instance's swing-sphere counts as a change EVERY frame.
 //
 // A cascade a bounded change DOES reach re-rasterises only the texel rectangle the change projects
@@ -176,7 +177,8 @@ extension IlluminatoramaRenderer {
     private func liveShadowCasterBounds() -> [IlluminatoramaCullBounds]? {
         // Is any repacked kind drawn this frame and casting a sun shadow? Asked of the handful of repacked kinds
         // (`meshGroupRange` holds exactly this frame's groups), not of every group by hashing its kind.
-        for task in fxs.gpuRepackTasks where gbs.meshGroupRange[task.kind] != nil
+        // A mesh its host declares still (`setGPUMeshStill`) was not rewritten: it holds, like any other caster.
+        for task in fxs.gpuRepackTasks where !task.still && gbs.meshGroupRange[task.kind] != nil
             && !directionalShadowExcludedKinds.contains(task.kind) { return nil }
         guard gbs.contentHasSway else { return [] }
         var out: [IlluminatoramaCullBounds] = []

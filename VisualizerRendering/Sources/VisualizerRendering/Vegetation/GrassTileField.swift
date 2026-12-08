@@ -231,7 +231,11 @@ public final class GrassTileField {
         let wind = params.windAmp * windScale
         var asked = [camera.x, camera.y, camera.z, wind, wind == 0 ? 0 : time, blockCull ? 1 : 0]
         for p in viewPlanes(camera: camera) { asked += [p.x, p.y, p.z, p.w] }
-        if skipsUnchangedSteps, asked == lastStep { return }
+        if skipsUnchangedSteps, asked == lastStep {
+            // Nothing rewrote the blades, so the sun's shadow maps of them still hold.
+            if let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, true) }
+            return
+        }
         encodeGenerate(camera: camera, time: time, windScale: windScale)
         lastStep = asked
     }
@@ -242,6 +246,7 @@ public final class GrassTileField {
         cb.label = "GrassTiles.generate"
         enc.label = "GrassTiles.generate"
         lastStep = nil          // whoever generates outside `step` leaves other blades in the buffers
+        if let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, false) }
         generateCount += 1
         let p = params
         let planes = viewCull ? viewPlanes(camera: camera) : Array(repeating: SIMD4<Float>(0, 0, 0, 1e9), count: 4)
