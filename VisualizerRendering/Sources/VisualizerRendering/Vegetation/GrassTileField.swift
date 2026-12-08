@@ -91,7 +91,21 @@ public final class GrassTileField {
 
     private let engine: SimEngine
     private let pipeline: MTLComputePipelineState
-    private let uniformBuffer: MTLBuffer
+    /// Uniforms + block list per generate, rotated: a generate still queued on the GPU must not read the
+    /// next one's camera or — worse — a block list shorter than the thread count it was dispatched with.
+    private let frames: [(uniforms: MTLBuffer, blocks: MTLBuffer)]
+    private var frameCursor = 0
+    private let groundYRange: ClosedRange<Float>
+    /// What the last `step` generated for; a step that asks for the same thing again is skipped.
+    private var lastStep: [Float]?
+    /// Visit only the blocks the view can draw from (`GrassTileBlocks`). false visits every block of every
+    /// ring — the same blades, at the whole field's cost. An A/B lever.
+    public var blockCull = true
+    /// Skip a `step` whose camera, view and wind are those of the step before it: the buffers already
+    /// hold exactly those blades. false regenerates every step. An A/B lever.
+    public var skipsUnchangedSteps = true
+    /// Generates actually encoded (a skipped step does not count).
+    public private(set) var generateCount = 0
     private let resetPipeline: MTLComputePipelineState
     private let finalizePipeline: MTLComputePipelineState
     /// Finished `IlluminatoramaVertex` records, written by the kernel (no engine repack).
@@ -109,20 +123,35 @@ public final class GrassTileField {
     private var maskRect: SIMD4<Float>
     private weak var renderer: IlluminatoramaRenderer?
     private var isTornDown = false
+    private let timingLock = NSLock()
+    private var _lastGenerateGPUMs: Double = 0
+    /// GPU time (ms) of the most recent completed generate. It runs in its own command buffer, so a
+    /// renderer's frame time does not include it.
+    public var lastGenerateGPUMs: Double { timingLock.lock(); defer { timingLock.unlock() }; return _lastGenerateGPUMs }
 
     /// - Parameters:
     ///   - maskTexture: `.r8Unorm` coverage (0 = no grass) over `maskMin … maskMin + maskSize` in XZ.
     ///   - groundTexture: `.r32Float` surface height over the same rect (blade roots bed onto it).
+    ///   - groundYRange: lowest and highest value in `groundTexture`. With it, blocks of ground above or
+    ///     below the view are never visited; without it only the view's sides cull.
     public init?(renderer: IlluminatoramaRenderer, engine: SimEngine = .shared, params: Params,
                  maskTexture: MTLTexture, groundTexture: MTLTexture,
-                 maskMin: SIMD2<Float>, maskSize: SIMD2<Float>) {
+                 maskMin: SIMD2<Float>, maskSize: SIMD2<Float>,
+                 groundYRange: ClosedRange<Float>? = nil) {
         let device = engine.device
         guard !params.rings.isEmpty, params.rings.count <= 8,
               params.rings.allSatisfy({ $0.window >= 25 && $0.bladesPerCell >= 1 }), params.segments >= 1,
-              let pso = engine.pipelineCache.pipelineState(name: "grassTileGenerate", device: device),
-              let uBuf = device.makeBuffer(length: MemoryLayout<GrassTileUniforms>.stride,
-                                           options: .storageModeShared)
+              let pso = engine.pipelineCache.pipelineState(name: "grassTileGenerate", device: device)
         else { return nil }
+        let maxBlocks = params.rings.reduce(0) { $0 + GrassTileBlocks.maxBlocks(window: $1.window) }
+        var frames: [(uniforms: MTLBuffer, blocks: MTLBuffer)] = []
+        for i in 0..<4 {
+            guard let u = device.makeBuffer(length: MemoryLayout<GrassTileUniforms>.stride, options: .storageModeShared),
+                  let b = device.makeBuffer(length: maxBlocks * MemoryLayout<SIMD2<Int32>>.stride,
+                                            options: .storageModeShared) else { return nil }
+            u.label = "GrassTiles.uniforms.\(i)"; b.label = "GrassTiles.blocks.\(i)"
+            frames.append((u, b))
+        }
 
         let blades = params.rings.reduce(0) { $0 + $1.window * $1.window * $1.bladesPerCell }
         let capacity = max(1, min(blades, Int(Float(blades) * min(max(params.visibleFraction, 0.05), 1))))
@@ -152,12 +181,15 @@ public final class GrassTileField {
                               options: .storageModeShared)
         }) else { return nil }
 
-        uBuf.label = "GrassTiles.uniforms"; vBuf.label = "GrassTiles.vertices"
+        vBuf.label = "GrassTiles.vertices"
         cntBuf.label = "GrassTiles.counter"; argBuf.label = "GrassTiles.drawArgs"; iBuf.label = "GrassTiles.indices"
 
         self.engine = engine
         self.pipeline = pso
-        self.uniformBuffer = uBuf
+        self.frames = frames
+        // Outside the mask rect the kernel roots blades on `params.groundY`.
+        self.groundYRange = groundYRange.map { min($0.lowerBound, params.groundY)...max($0.upperBound, params.groundY) }
+            ?? -1e6...1e6
         self.resetPipeline = resetPSO
         self.finalizePipeline = finPSO
         self.vertexBuffer = vBuf
@@ -195,7 +227,13 @@ public final class GrassTileField {
     ///     field obeys the same sway switch as the trees (0 freezes it).
     public func step(camera: SIMD3<Float>, time: Float, windScale: Float = 1) {
         guard !isTornDown else { return }
+        // With no wind the blades do not depend on the time, so a parked camera asks for the same field.
+        let wind = params.windAmp * windScale
+        var asked = [camera.x, camera.y, camera.z, wind, wind == 0 ? 0 : time, blockCull ? 1 : 0]
+        for p in viewPlanes(camera: camera) { asked += [p.x, p.y, p.z, p.w] }
+        if skipsUnchangedSteps, asked == lastStep { return }
         encodeGenerate(camera: camera, time: time, windScale: windScale)
+        lastStep = asked
     }
 
     private func encodeGenerate(camera: SIMD3<Float>, time: Float, windScale: Float = 1, viewCull: Bool = true) {
@@ -203,9 +241,13 @@ public final class GrassTileField {
               let enc = cb.makeComputeCommandEncoder() else { return }
         cb.label = "GrassTiles.generate"
         enc.label = "GrassTiles.generate"
+        lastStep = nil          // whoever generates outside `step` leaves other blades in the buffers
+        generateCount += 1
         let p = params
         let planes = viewCull ? viewPlanes(camera: camera) : Array(repeating: SIMD4<Float>(0, 0, 0, 1e9), count: 4)
-        uniformBuffer.contents().bindMemory(to: GrassTileUniforms.self, capacity: 1).pointee =
+        let frame = frames[frameCursor]
+        frameCursor = (frameCursor + 1) % frames.count
+        frame.uniforms.contents().bindMemory(to: GrassTileUniforms.self, capacity: 1).pointee =
             GrassTileUniforms(
                 camera: SIMD4(camera, time),
                 shape: SIMD4(p.groundY, p.windAmp * windScale, p.windHeading, p.widenPerRing),
@@ -221,6 +263,15 @@ public final class GrassTileField {
                 tune2: SIMD4(p.rootOcclusion, p.farNormalUp, p.normalUpRange.x, p.normalUpRange.y),
                 tune3: SIMD4(p.steepCos.x, p.steepCos.y, p.steepRange.x, p.steepRange.y),
                 tune4: SIMD4(p.alwaysKeepRadius, p.grazeCover, 0, 0))
+        let list = GrassTileBlocks(
+            params: p,
+            view: .init(camera: camera, planes: planes, alwaysKeepRadius: p.alwaysKeepRadius,
+                        groundY: groundYRange, windAmp: p.windAmp * windScale),
+            cull: blockCull)
+        list.blocks.withUnsafeBytes { src in
+            guard let base = src.baseAddress, src.count <= frame.blocks.length else { return }
+            frame.blocks.contents().copyMemory(from: base, byteCount: src.count)
+        }
         enc.setComputePipelineState(resetPipeline)
         enc.setBuffer(counterBuffer, offset: 0, index: 0)
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
@@ -228,12 +279,19 @@ public final class GrassTileField {
         enc.setComputePipelineState(pipeline)
         enc.setBuffer(vertexBuffer, offset: 0, index: 0)
         enc.setBuffer(counterBuffer, offset: 0, index: 1)
-        enc.setBuffer(uniformBuffer, offset: 0, index: 3)
+        enc.setBuffer(frame.uniforms, offset: 0, index: 3)
+        enc.setBuffer(frame.blocks, offset: 0, index: 5)
         enc.setTexture(maskTexture, index: 0)
         enc.setTexture(groundTexture, index: 1)
-        let w = min(bladeCount, pipeline.maxTotalThreadsPerThreadgroup)
-        enc.dispatchThreads(MTLSize(width: bladeCount, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
+        let cells = GrassTileBlocks.cellsPerSide * GrassTileBlocks.cellsPerSide
+        for (r, range) in list.ranges.enumerated() where range.count > 0 {
+            var dispatch = SIMD4<UInt32>(UInt32(r), UInt32(range.offset), UInt32(range.count), 0)
+            enc.setBytes(&dispatch, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 4)
+            let threads = range.count * cells * p.rings[r].bladesPerCell
+            enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: min(threads, pipeline.maxTotalThreadsPerThreadgroup),
+                                                               height: 1, depth: 1))
+        }
         enc.setComputePipelineState(finalizePipeline)
         var info = SIMD2<UInt32>(UInt32(indicesPerBlade), UInt32(capacity))
         enc.setBuffer(counterBuffer, offset: 0, index: 0)
@@ -242,6 +300,12 @@ public final class GrassTileField {
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
         enc.endEncoding()
+        cb.addCompletedHandler { [weak self] buf in
+            guard let self else { return }
+            self.timingLock.lock()
+            self._lastGenerateGPUMs = (buf.gpuEndTime - buf.gpuStartTime) * 1000
+            self.timingLock.unlock()
+        }
         cb.commit()
     }
 
@@ -302,8 +366,8 @@ public final class GrassTileField {
     /// TEST-OBSERVABLE: the roots this field would grow with the camera at `camera` (regenerates with NO
     /// view cull, then reads). The field is view-dependent by design — it only exists around the viewer —
     /// so a test asks "what grows HERE" rather than "what grows in the yard".
-    public func bladeRoots(cameraAt camera: SIMD3<Float>) -> [SIMD3<Float>] {
-        encodeGenerate(camera: camera, time: 0, viewCull: false)
+    public func bladeRoots(cameraAt camera: SIMD3<Float>, viewCull: Bool = false) -> [SIMD3<Float>] {
+        encodeGenerate(camera: camera, time: 0, viewCull: viewCull)
         return readBladeRoots()
     }
 

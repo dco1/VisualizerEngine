@@ -6,17 +6,20 @@ using namespace metal;
 //
 // GPU-GENERATED, VIEW-DEPENDENT GRASS (the "Ghost of Tsushima" scheme, GDC 2021).
 //
-// Every frame, one thread per blade SLOT writes a camera-facing ribbon along a quadratic
-// Bézier. Slots are laid out in RINGS around the camera. Ring r is a toroidal window of
-// W×W world cells of size c0·2^r, each holding K slots, so
+// One thread per blade SLOT writes a camera-facing ribbon along a quadratic Bézier. Slots are
+// laid out in RINGS around the camera. Ring r is a window of W×W world cells of size c0·2^r,
+// each holding K slots, so
 //
 //   · the blade COUNT per cell is constant while the cell AREA quadruples per ring
 //     → density falls 4× per ring, and the surviving blades WIDEN (`widenPerRing`) so the
 //       far field keeps its mass instead of dissolving into sub-pixel hairs;
-//   · a world cell always lands on the same slot (toroidal wrap), and every blade's
-//     parameters hash from its ABSOLUTE cell coordinates → the lawn is stable in world space,
-//     nothing swims when the camera moves, and a ring boundary is a statistical cross-fade
-//     (each ring's keep-probability fades in/out over the overlap, the two summing to 1).
+//   · every blade's parameters hash from its ABSOLUTE cell coordinates → the lawn is stable in
+//     world space, nothing swims when the camera moves, and a ring boundary is a statistical
+//     cross-fade (each ring's keep-probability fades in/out over the overlap, the two summing to 1).
+//
+// The host dispatches one ring at a time over a list of 8×8-cell BLOCKS (world block coordinates),
+// so a block the view cannot see costs no threads at all. A block list that covers more than the
+// view needs changes nothing: every slot still decides for itself below.
 //
 // Blade colour is the host's palette (root dark → tip light, divided by the instance albedo
 // the same way the PBD ribbons are), varied by a low-frequency CLUMP factor so variation is
@@ -66,37 +69,40 @@ static inline float gt_vnoise(float2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+/// One dispatch: a ring and its slice of the block list.
+struct GrassTileDispatch {
+    uint ring;
+    uint blockOffset;   // first entry of this ring's blocks in the list
+    uint blockCount;
+    uint pad;
+};
+
 kernel void grassTileGenerate(
     device Vertex*               out     [[ buffer(0) ]],
     device atomic_uint*          counter [[ buffer(1) ]],
     constant GrassTileUniforms&  u       [[ buffer(3) ]],
+    constant GrassTileDispatch&  d       [[ buffer(4) ]],
+    const device int2*           blocks  [[ buffer(5) ]],    // world block coordinates (8×8 cells each)
     texture2d<float>             mask    [[ texture(0) ]],
     texture2d<float>             ground  [[ texture(1) ]],   // r32Float surface Y over the same rect as the mask
     uint id [[ thread_position_in_grid ]]
 ) {
     const uint S = u.segments;
-    // Which ring owns this slot: rings own consecutive slot ranges of W²·K.
-    uint r = 0u, base = 0u;
-    for (uint i = 0u; i < u.ringCount; ++i) {
-        const uint n = u.ringInfo[i].x * u.ringInfo[i].x * u.ringInfo[i].y;
-        if (id < base + n) { r = i; break; }
-        base += n;
-        if (i + 1u == u.ringCount) return;   // beyond the last ring: unused slot
-    }
+    const uint r = d.ring;
     const uint W = u.ringInfo[r].x, K = u.ringInfo[r].y;
-    const uint rem = id - base;
+    // Threads run block by block: 64 cells of K slots each.
+    const uint perBlock = 64u * K;
+    const uint bi = id / perBlock;
+    if (bi >= d.blockCount) return;
+    const uint rem = id - bi * perBlock;
     const uint k = rem % K;
     const uint cell = rem / K;
-    const uint ix = cell % W, iz = cell / W;
+    const int2 block = blocks[d.blockOffset + bi];
 
     const float c = u.sizes.x * exp2(float(r));
     const float2 cam = u.camera.xz;
-    const int camCx = int(floor(cam.x / c)), camCz = int(floor(cam.y / c));
-    const int half_ = int(W / 2u);
-    const int loX = camCx - half_, loZ = camCz - half_;
-    const int iW = int(W);
-    const int cx = loX + (((int(ix) - loX) % iW) + iW) % iW;
-    const int cz = loZ + (((int(iz) - loZ) % iW) + iW) % iW;
+    const int cx = block.x * 8 + int(cell & 7u);
+    const int cz = block.y * 8 + int(cell >> 3u);
 
     const uint key = gt_mix(gt_mix(uint(cx), uint(cz)), r * 977u + k * 131u + 7u);
     const float2 xz = (float2(float(cx), float(cz)) + float2(gt_h01(key), gt_h01(key ^ 0xA511E9B3u))) * c;
