@@ -302,7 +302,8 @@ final class MeshBooleanTests: XCTestCase {
 
     // MARK: scale
 
-    func testFiftyThousandTriangleTiming() {
+    func testFiftyThousandTriangleTiming() throws {
+        try MeshKit.requireBenchmark()
         let a = sphere(1, rings: 130, sectors: 200), b = sphere(0.9, rings: 130, sectors: 200, at: Vec3(0.6, 0.15, 0.1))
         XCTAssertGreaterThan(a.triangleCount, 50_000)
         for (name, opt) in [("GPU", BooleanOptions()), ("CPU", { var o = BooleanOptions(); o.useGPU = false; return o }())] {

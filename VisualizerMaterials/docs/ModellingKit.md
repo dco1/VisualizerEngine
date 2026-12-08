@@ -20,7 +20,7 @@ third-party code.
 | Procedural graph | `Graph/*.swift` | `ModelGraph`, `GraphBuilder`, `NodeKind` |
 | Import / export | `MeshIO*.swift` | `MeshIO` (OBJ, PLY, STL read/write) |
 | Pre-existing (unchanged) | `Mesh3+Build/Sweep/Revolve/Subdivide/Bevel/Pattern/CSG.swift` | `sweep`, `loft`, `tube`, `revolve`, `subdivided`, `beveled`, `mirrored`, `arrayed`, BSP CSG |
-| Demos | `Demo/GuitarCarve*.swift`, `Tests/…/ModellingDemoTests.swift` | `GuitarCarve.steps()` |
+| Demo | `Tests/…/ModellingDemoTests.swift` | — |
 
 ## API cheat sheet
 
@@ -136,8 +136,8 @@ test `XCTSkip`s and the CPU path runs.
 - **Booleans**: inputs must be closed, manifold and outward-wound; operands touching only along an edge/vertex give a
   non-manifold result; intersection points and retriangulation are CPU; thin (< ~1e-9 relative) slivers fail. Near
   coplanar overlaps of a few tenths of a millimetre (a plate 0.2 mm proud of a face) can leave open edges: make
-  attachments overlap by ≥ 1 mm or flush-coplanar (see `GuitarCarve+Parts`). A `ModelGraph` `boolean` chain over
-  float-identical inputs gave different closure than the same chain on `Mesh3` once in the demo (3 open edges): audit
+  attachments overlap by ≥ 1 mm or flush-coplanar. A `ModelGraph` `boolean` chain over
+  float-identical inputs gave different closure than the same chain on `Mesh3` once (3 open edges): audit
   graph output with `openEdges` too.
 - **SDF**: no dual contouring; sharp edges round by about one cell; features thinner than ~2 cells vanish; closure
   based fields (`custom`) are CPU-only.
@@ -158,10 +158,6 @@ test `XCTSkip`s and the CPU path runs.
 - `ModellingDemoTests.testModelADrawerPullWithTheWholeKit`: a drawer pull through half-edge extrude/inset/push-pull,
   a robust-boolean bore, an SDF carve (groove), a taper + grain modifier stack, LSCM UV unwrap and an OBJ export to
   `/private/tmp/dhf-debug/modelling-kit/demo.obj`; every stage is checked closed.
-- `GuitarCarve.steps()`: eight steps from a 1.06 × 0.36 × 0.05 m block to a double-cutaway electric guitar with neck,
-  headstock, pickups, pickguard, bridge, knobs, frets, strings and tuners; `GuitarCarve.write(to:)` writes every step's OBJ and
-  `steps.json` (default folder `/private/tmp/dhf-debug/guitar-carve`). The test asserts non-empty, closed, and that
-  the four carving steps strictly lose volume.
 
 ## Running the tests
 
@@ -169,7 +165,7 @@ test `XCTSkip`s and the CPU path runs.
 cd VisualizerMaterials
 swift test                                              # everything (~125 s, 289 tests, 1 skip: TileRealismPreview needs TILE_OUT)
 swift test --filter ModellingDemoTests                  # one object, the whole kit
-swift test --filter GuitarCarveTests                    # the guitar (~6 s)
 swift test --filter "MeshBoolean|SDF|HalfEdge|Modifier|UV|MeshIO|Sculpt|ModelGraph"   # per area
+VIZ_BENCH=1 swift test --filter "Timing|Benchmark"     # the CPU-vs-GPU timing tables (opt-in; skipped otherwise)
 ```
 Outputs that can be audited are written under `/private/tmp/dhf-debug/…` (the app's Stop hook posts them).

@@ -31,7 +31,7 @@ final class ModelGraphBooleanChainTests: XCTestCase {
 
     private func box(_ lo: Vec3, _ hi: Vec3) -> Mesh3 { GraphPrimitives.box(size: hi - lo).placed(GraphTransform(translate: (lo + hi) * 0.5)) }
 
-    /// Guitar step 6 in small: a body (cylinder-ish slab), a pocket, pickup slots, then plates unioned.
+    /// A carved-part chain in small: a body (cylinder-ish slab), a pocket, pickup slots, then plates unioned.
     private func steps() -> [(BooleanOp, Mesh3)] {
         var s: [(BooleanOp, Mesh3)] = [(.difference, box(Vec3(0.22, -0.105, 0.0215), Vec3(0.47, 0.085, 0.1)))]
         for x in [0.30, 0.38, 0.44] { s.append((.difference, box(Vec3(x - 0.036, -0.021, 0.011), Vec3(x + 0.036, 0.021, 0.1)))) }
@@ -56,41 +56,4 @@ final class ModelGraphBooleanChainTests: XCTestCase {
         XCTAssertEqual(viaGraph.signedVolume, direct.signedVolume, accuracy: 1e-9)
     }
 
-    /// The guitar's step 6 as one graph: the body and every tool imported, the booleans as nodes.
-    func testGuitarStep6ChainThroughGraph() throws {
-        let body = GuitarCarve.contour(GuitarCarve.carveNeck(GuitarCarve.roundEdges(GuitarCarve.carveOutline())))
-        let bx = GuitarCarve.bridgeX, px = GuitarCarve.pickupX
-        let b = GuitarCarve.boxMesh
-        let g = GraphBuilder()
-        func imp(_ m: Mesh3) -> MeshRef { g.importMesh(m) }
-        var m = imp(body).subtracting(imp(b(Vec3(0.22, -0.105, 0.0215), Vec3(0.47, 0.085, 0.1))))
-        var plate = imp(b(Vec3(0.2185, -0.1065, 0.0210), Vec3(0.4715, 0.0865, 0.0275)))
-        for x in px {
-            m = m.subtracting(imp(b(Vec3(x - 0.036, -0.021, 0.011), Vec3(x + 0.036, 0.021, 0.1))))
-            plate = plate.subtracting(imp(b(Vec3(x - 0.038, -0.023, 0.0), Vec3(x + 0.038, 0.023, 0.1))))
-        }
-        m = m.union(plate)
-        for x in px { m = m.union(imp(b(Vec3(x - 0.033, -0.018, 0.0105), Vec3(x + 0.033, 0.018, 0.0335)))) }
-        m = m.union(imp(b(Vec3(bx - 0.006, -0.05, 0.0235), Vec3(bx + 0.006, 0.05, 0.0345))))
-        m = m.union(imp(b(Vec3(bx - 0.070, -0.05, 0.0235), Vec3(bx - 0.052, 0.05, 0.0325))))
-        let viaGraph = try g.build(output: m).evaluateMesh()
-
-        var d = body.booleanDifference(b(Vec3(0.22, -0.105, 0.0215), Vec3(0.47, 0.085, 0.1)))
-        var pl = b(Vec3(0.2185, -0.1065, 0.0210), Vec3(0.4715, 0.0865, 0.0275))
-        for x in px {
-            d = d.booleanDifference(b(Vec3(x - 0.036, -0.021, 0.011), Vec3(x + 0.036, 0.021, 0.1)))
-            pl = pl.booleanDifference(b(Vec3(x - 0.038, -0.023, 0.0), Vec3(x + 0.038, 0.023, 0.1)))
-        }
-        d = d.booleanUnion(pl)
-        for x in px { d = d.booleanUnion(b(Vec3(x - 0.033, -0.018, 0.0105), Vec3(x + 0.033, 0.018, 0.0335))) }
-        d = d.booleanUnion(b(Vec3(bx - 0.006, -0.05, 0.0235), Vec3(bx + 0.006, 0.05, 0.0345)))
-        d = d.booleanUnion(b(Vec3(bx - 0.070, -0.05, 0.0235), Vec3(bx - 0.052, 0.05, 0.0325)))
-
-        XCTAssertEqual(try g.build(output: m).evaluateMesh(), viaGraph, "same graph, same mesh")
-        let dd = defects(d), dg = defects(viaGraph)
-        XCTAssertEqual(dd.byPosition, 0)
-        XCTAssertEqual(dg.byIndex, 0, "graph result open by index")
-        XCTAssertEqual(dg.byPosition, 0, "graph result open by position")
-        XCTAssertEqual(viaGraph.signedVolume, d.signedVolume, accuracy: 1e-9)
-    }
 }

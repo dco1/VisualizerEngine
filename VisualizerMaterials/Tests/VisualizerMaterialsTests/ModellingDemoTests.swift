@@ -6,7 +6,7 @@ import XCTest
 /// tapers and grains it, the UVs are unwrapped (LSCM islands, packed), and MeshIO writes the OBJ.
 final class ModellingDemoTests: XCTestCase {
     func testModelADrawerPullWithTheWholeKit() throws {
-        let closed = GuitarCarve.openEdges
+        let closed = MeshKit.openEdgesByPosition
         // 1. half-edge: a 6 × 4 × 2 cm plinth; extrude its top up into a stem, inset + push/pull a cap onto the stem
         var he = HalfEdgeMesh.box(size: Vec3(0.06, 0.04, 0.02))
         let top = he.faces.first { he.faceNormal($0).z > 0.9 }!

@@ -63,7 +63,7 @@ final class MeshBooleanSliverTests: XCTestCase {
         return o
     }
 
-    private func box(_ lo: Vec3, _ hi: Vec3) -> Mesh3 { GuitarCarve.boxMesh(lo: lo, hi: hi) }
+    private func box(_ lo: Vec3, _ hi: Vec3) -> Mesh3 { HalfEdgeMesh.box(size: hi - lo, center: (lo + hi) * 0.5).toMesh3(flatNormals: true) }
 
     /// Builds a closed box-like solid from explicit vertices on a grid: used for sliver faces.
     /// A box [0,1]^3 whose top face (z=1) has an extra vertex `p` on the edge from (0,0,1) to (1,0,1), pushed
@@ -193,30 +193,6 @@ final class MeshBooleanSliverTests: XCTestCase {
         }
     }
 
-    // MARK: guitar step 6 snapped to 1 nm
-
-    func testGuitarStep6Snapped() {
-        bothPaths { path in
-            let body = GuitarCarve.contour(GuitarCarve.carveNeck(GuitarCarve.roundEdges(GuitarCarve.carveOutline())))
-            func s(_ m: Mesh3) -> Mesh3 { Self.snapped(m) }
-            let bx = GuitarCarve.bridgeX, px = GuitarCarve.pickupX
-            func b(_ lo: Vec3, _ hi: Vec3) -> Mesh3 { s(box(lo, hi)) }
-            var m = s(body)
-            m = m.booleanDifference(b(Vec3(0.22, -0.105, 0.0215), Vec3(0.47, 0.085, 0.1)))
-            var plate = b(Vec3(0.2185, -0.1065, 0.0210), Vec3(0.4715, 0.0865, 0.0275))
-            for x in px {
-                m = m.booleanDifference(b(Vec3(x - 0.036, -0.021, 0.011), Vec3(x + 0.036, 0.021, 0.1)))
-                plate = plate.booleanDifference(b(Vec3(x - 0.038, -0.023, 0.0), Vec3(x + 0.038, 0.023, 0.1)))
-            }
-            m = m.booleanUnion(plate)
-            for x in px { m = m.booleanUnion(b(Vec3(x - 0.033, -0.018, 0.0105), Vec3(x + 0.033, 0.018, 0.0335))) }
-            m = m.booleanUnion(b(Vec3(bx - 0.006, -0.05, 0.0235), Vec3(bx + 0.006, 0.05, 0.0345)))
-            m = m.booleanUnion(b(Vec3(bx - 0.070, -0.05, 0.0235), Vec3(bx - 0.052, 0.05, 0.0325)))
-            m = m.booleanUnion(s(GuitarCarve.knobs()))
-            m = m.booleanUnion(s(GuitarCarve.fretboard()))
-            assertClean(m, "\(path) guitar step 6 snapped to 1 nm")
-        }
-    }
 }
 
 extension MeshBooleanSliverTests {

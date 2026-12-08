@@ -277,7 +277,8 @@ final class SculptTests: XCTestCase {
 
     // MARK: timings
 
-    func testReportTimings() {
+    func testReportTimings() throws {
+        try MeshKit.requireBenchmark()
         let v = sphereVolume()
         let s = v.beginStroke(SculptBrush(.draw, radius: 0.03))
         var t0 = Date()

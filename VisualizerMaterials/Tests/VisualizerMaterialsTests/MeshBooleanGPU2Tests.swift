@@ -152,6 +152,7 @@ final class MeshBooleanGPU2Tests: XCTestCase {
 
     /// Prints the end-to-end union time CPU / first GPU path / GPU pipeline (best of 9, after one warm-up).
     func testBenchmarkUnion() throws {
+        try MeshKit.requireBenchmark()
         guard BooleanGPU2.shared != nil else { throw XCTSkip("no Metal device") }
         print("[shader compile (cold start)] \(String(format: "%.0f", BooleanGPU2.shared!.compileSeconds * 1000)) ms")
         let sizes: [(Int, Int)] = [(24, 32), (40, 56), (70, 100), (100, 140), (130, 200), (160, 310), (230, 440)]

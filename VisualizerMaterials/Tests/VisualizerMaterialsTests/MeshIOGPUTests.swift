@@ -227,6 +227,7 @@ final class MeshIOGPUTests: XCTestCase {
 
     /// 1M-triangle binary STL (a UV sphere as unshared facets), both ways. Prints; asserts equality, not speed.
     func testTimings1M() throws {
+        try MeshKit.requireBenchmark()
         let seg = 1000, rings = 501
         func pt(_ j: Int, _ i: Int) -> SIMD3<Float> {
             let th = Float.pi * Float(j) / Float(rings), ph = 2 * Float.pi * Float(i % seg) / Float(seg)

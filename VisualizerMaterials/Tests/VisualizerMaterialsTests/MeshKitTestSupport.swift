@@ -3,6 +3,31 @@ import XCTest
 
 /// Shared fixtures and audits for the Mesh3 remesh / decimate / weld tests.
 enum MeshKit {
+    /// Benchmarks (timing tables, CPU vs GPU, repeated runs on 50k–1M-triangle meshes) are opt-in: `VIZ_BENCH=1 swift test
+    /// --filter <name>`. They gate nothing (each one's CPU/GPU parity has its own small test) and, run by default, were
+    /// ~26 of the ~43 minutes an engine bump spent in `swift test` (DH-1762).
+    static func requireBenchmark() throws {
+        guard getenv("VIZ_BENCH") != nil else { throw XCTSkip("benchmark: set VIZ_BENCH=1 to run") }
+    }
+
+    /// Edges by position that are not in exactly two faces (0 = closed).
+    static func openEdgesByPosition(_ m: Mesh3) -> Int {
+        func key(_ p: Vec3) -> SIMD3<Int64> { SIMD3(Int64((p.x * 1e6).rounded()), Int64((p.y * 1e6).rounded()), Int64((p.z * 1e6).rounded())) }
+        struct E: Hashable { let a: SIMD3<Int64>, b: SIMD3<Int64> }
+        var count: [E: Int] = [:]
+        var t = 0
+        while t + 2 < m.indices.count {
+            let k = (0..<3).map { key(m.positions[Int(m.indices[t + $0])]) }
+            for c in 0..<3 where k[c] != k[(c + 1) % 3] {
+                let a = k[c], b = k[(c + 1) % 3]
+                let lessEq = (a.x, a.y, a.z) < (b.x, b.y, b.z)
+                count[lessEq ? E(a: a, b: b) : E(a: b, b: a), default: 0] += 1
+            }
+            t += 3
+        }
+        return count.values.filter { $0 != 2 }.count
+    }
+
     /// Indexed icosphere (radius r, smooth normals), 20·4^levels triangles.
     static func icosphere(radius r: Double = 1, levels: Int) -> Mesh3 {
         let t = (1 + 5.0.squareRoot()) / 2

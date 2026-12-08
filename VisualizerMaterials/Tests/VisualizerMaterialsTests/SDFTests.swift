@@ -310,6 +310,7 @@ final class SDFTests: XCTestCase {
     }
 
     func testTimings() throws {
+        try MeshKit.requireBenchmark()
         let model = gpuModel()
         let lo = Vec3(-0.9, -0.6, -0.8), hi = Vec3(0.9, 0.6, 0.8)
         let cell = 0.012       // ≈ 150 × 100 × 134 cells

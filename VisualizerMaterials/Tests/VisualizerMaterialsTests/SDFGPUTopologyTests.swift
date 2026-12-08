@@ -103,6 +103,7 @@ final class SDFGPUTopologyTests: XCTestCase {
     }
 
     func testSDFGPUTopologyTimings() throws {
+        try MeshKit.requireBenchmark()
         guard ModellingGPU.shared != nil else { throw XCTSkip("no Metal device") }
         let m = model()
         let lo = Vec3(-0.9, -0.6, -0.8), hi = Vec3(0.9, 0.6, 0.8), cell = 0.012

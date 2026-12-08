@@ -93,6 +93,7 @@ final class HalfEdgeGPUBulkTests: XCTestCase {
     }
 
     func testHalfEdgeGPUTimings() throws {
+        try MeshKit.requireBenchmark()
         guard ModellingGPU.shared != nil else { throw XCTSkip("no Metal device") }
         let s = SDF.sphere(radius: 0.8).union(SDF.torus(major: 0.7, minor: 0.2), smooth: 0.1)
             .meshGPU(lo: Vec3(repeating: -1.1), hi: Vec3(repeating: 1.1), cell: 0.0075)

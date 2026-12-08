@@ -254,7 +254,8 @@ final class UVGPUTests: XCTestCase {
 
     // MARK: timings (200k-triangle sphere)
 
-    func testTimings200kSphere() {
+    func testTimings200kSphere() throws {
+        try MeshKit.requireBenchmark()
         let seg = 500, rings = 200   // ≈ 2·seg·(rings-1) = 199 k triangles
         let m = sphere(seg: seg, rings: rings)
         print("--- timings: \(m.triangleCount) triangles, \(m.positions.count) vertices ---")
@@ -300,7 +301,8 @@ final class UVGPUTests: XCTestCase {
         print(String(format: "min-rectangle alignment of one 100k-point island: CPU %.1f ms, GPU %.1f ms", tac, tag))
     }
 
-    func testTimingsConvergedLSCM20kTriangles() {
+    func testTimingsConvergedLSCM20kTriangles() throws {
+        try MeshKit.requireBenchmark()
         let seg = 160, rings = 64
         let m = sphere(seg: seg, rings: rings)
         let topo = UVTopology(m)

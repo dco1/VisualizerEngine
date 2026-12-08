@@ -214,7 +214,8 @@ final class ModifierGPUTests: XCTestCase {
 
     // MARK: timings
 
-    func testTimingsOn200kVertices() {
+    func testTimingsOn200kVertices() throws {
+        try MeshKit.requireBenchmark()
         let base = sheet(183)               // 33,489 quads x 6 = 200,934 vertices, flat shaded
         let target = sphere(radius: 0.55, centre: Vec3(0.013, -0.3, 0.0071), seg: 70)
         print("  timings: \(base.positions.count) vertices, \(base.triangleCount) triangles; shrinkwrap target \(target.triangleCount) triangles")
