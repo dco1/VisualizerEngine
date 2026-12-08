@@ -156,8 +156,12 @@ extension MaterialGenerator {
         ch.diffuseRoughness = 1.0                    // DH-1301 — a tufted pile is a forest of fibres, maximally rough
         ch.sheenRoughness = 0.60                     // upright pile → a broad, soft grazing sheen
                                                      // (DH-0081; broader than a flat weave)
-        // Strong relief from the pile field — the tufts stand up; the normal should read them.
-        ch.deriveNormals(strength: 6)
+        // GENTLE relief from the pile field (DH-1761). A tuft is 2.5 mm: at any distance a room is seen from it
+        // is a pixel or less, and what a pixel of pile does to light is the cloth model's job (full diffuse
+        // roughness + the sheen lobe), not a normal map's. At strength 6 every tuft's flank tilted ~55°, so a
+        // lamp near the floor lit one flank of each and left the other black: a field of hard glints on a dark
+        // pile, "wet" where a rug is the mattest thing in the room. 1.5 (~20°) keeps the tufts in a close-up.
+        ch.deriveNormals(strength: 1.5)
         // Fine sub-fibre fuzz (the pile at grazing range) as the detail band. A carpet is matte,
         // so the diffuse-visible occlusion companion is what actually reads (detail normals are a
         // specular-band effect on a matte dielectric — see setDetailRelief).
