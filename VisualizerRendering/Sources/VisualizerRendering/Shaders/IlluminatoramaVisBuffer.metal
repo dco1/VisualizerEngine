@@ -216,7 +216,11 @@ fragment GBufferOut illumi_vis_resolve_fs(
     float3 worldPosFwidth = abs(pX - in.worldPos) + abs(pY - in.worldPos);
 
     InteriorMapParams noInterior = {};
-    GBufferOut o = illumiGBufferShade(in, frontFacing, duvdx, duvdy, worldPosFwidth, instances, frame,
+    // One-pixel steps of the world position, signed like `duvdx` / `duvdy` (DH-1768, triplanar).
+    float3 worldPosDx = oddX ? in.worldPos - pX : pX - in.worldPos;
+    float3 worldPosDy = oddY ? in.worldPos - pY : pY - in.worldPos;
+    GBufferOut o = illumiGBufferShade(in, frontFacing, duvdx, duvdy, worldPosFwidth,
+                                      worldPosDx, worldPosDy, instances, frame,
                                       albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
                                       noInterior, albedoAtlas, nonColorAtlas);
     if (rp.debugMode == 4u) {   // S4: which rasterizer wrote it — software magenta, hardware cyan

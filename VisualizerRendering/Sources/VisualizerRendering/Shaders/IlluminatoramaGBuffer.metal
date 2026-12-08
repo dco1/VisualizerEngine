@@ -211,6 +211,9 @@ fragment GBufferOut illumi_fs(
     float2 duvdx = dfdx(in.uv);
     float2 duvdy = dfdy(in.uv);
     float3 worldPosFwidth = fwidth(in.worldPos);
+    // DH-1768 — the footprint a triplanar instance filters its three projections by.
+    float3 worldPosDx = dfdx(in.worldPos);
+    float3 worldPosDy = dfdy(in.worldPos);
     // DH-1487 — the cutout variant: outside the card's species leaf, nothing is drawn.
     if (kLeafCutout && !illumiLeafCutoutKeep(in.cardUV)) {
         discard_fragment();
@@ -219,7 +222,8 @@ fragment GBufferOut illumi_fs(
     }
     InteriorMapParams ip = {};
     if (kInteriorMap) { ip = imap; }
-    GBufferOut o = illumiGBufferShade(in, frontFacing, duvdx, duvdy, worldPosFwidth, instances, frame,
+    GBufferOut o = illumiGBufferShade(in, frontFacing, duvdx, duvdy, worldPosFwidth,
+                              worldPosDx, worldPosDy, instances, frame,
                               albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
                               ip, albedoAtlas, nonColorAtlas);
     // DH-1300 — make the material-layer slot global (see `layerSlotBase`).

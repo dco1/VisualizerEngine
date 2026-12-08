@@ -11,6 +11,7 @@
 #include "IlluminatoramaCommon.h"
 #include "IlluminatoramaMaterial.h"
 #include "IlluminatoramaGBufferDeform.h"
+#include "IlluminatoramaGBufferTriplanar.h"
 using namespace metal;
 
 // ── Leaf venation (DH-0947) ─────────────────────────────────────────────────
@@ -113,8 +114,19 @@ static inline __attribute__((always_inline)) void illumiSurfaceNormalMap(
     VSOut in, Instance inst, constant FrameUniforms& frame, float2 matUV, float2 duvdx, float2 duvdy,
     bool wantsDetailRelief, thread float3& n, thread float& detailOcc,
     const device float2* nonColorUVScale, const device float4* nonColorSliceMean,
-    texture2d_array<float, access::sample> nonColorAtlas, sampler texSampler
+    texture2d_array<float, access::sample> nonColorAtlas, sampler texSampler, IllumiTriplanar tri
 ) {
+    // DH-1768 — a triplanar instance reads its normal map over three projections of its own
+    // position (IlluminatoramaGBufferTriplanar.h) and needs no tangent; the uv path below is
+    // every other instance's, unchanged.
+    if (tri.on) {
+        if (inst.normalTextureSlice >= 0) {
+            illumiTriplanarNormal(tri, nonColorAtlas, texSampler, uint(inst.normalTextureSlice),
+                                  nonColorUVScale, nonColorSliceMean,
+                                  frame.antiTilingStrength * inst.antiTilingScale, n);
+        }
+        return;
+    }
     // Phase 4.5 — tangent-space normal-map sampling. The atlas is the
     // same `bgra8Unorm` non-colour atlas as metallic/roughness; the
     // normal map encodes tangent-space (x,y,z) into [0,1] via
@@ -215,10 +227,15 @@ static inline __attribute__((always_inline)) void illumiSurfaceBase(
     const device float2* albedoUVScale, const device float2* nonColorUVScale,
     const device float4* albedoSliceMean, const device float4* nonColorSliceMean,
     texture2d_array<float, access::sample> albedoAtlas,
-    texture2d_array<float, access::sample> nonColorAtlas, sampler texSampler
+    texture2d_array<float, access::sample> nonColorAtlas, sampler texSampler, IllumiTriplanar tri
 ) {
     albedo = inst.albedo;
-    if (!kGBufferPlain && inst.albedoTextureSlice >= 0) {
+    if (tri.on && inst.albedoTextureSlice >= 0) {
+        // DH-1768 — three projections of the instance's own position; the uv is not read.
+        albedo = illumiTriplanarSample(tri, albedoAtlas, texSampler, uint(inst.albedoTextureSlice),
+                                       albedoUVScale, albedoSliceMean,
+                                       frame.antiTilingStrength * inst.antiTilingScale, true).rgb;
+    } else if (!kGBufferPlain && inst.albedoTextureSlice >= 0) {
         // Phase 7 hex-stochastic anti-tiling: floor/wall surfaces tile seamlessly but
         // don't repeat visibly — three blended samples from stochastically-offset
         // lattice cells. `in.uv` is already in tile-space (world ÷ uvMetres), so
@@ -281,7 +298,10 @@ static inline __attribute__((always_inline)) void illumiSurfaceBase(
     albedo *= inst.macroTone;
 
     metallic = inst.metallic;
-    if (!kGBufferPlain && inst.metallicTextureSlice >= 0) {
+    if (tri.on && inst.metallicTextureSlice >= 0) {
+        metallic = illumiTriplanarSample(tri, nonColorAtlas, texSampler, uint(inst.metallicTextureSlice),
+                                         nonColorUVScale, nonColorSliceMean, 0.0f, false).r;
+    } else if (!kGBufferPlain && inst.metallicTextureSlice >= 0) {
         // SCN-style packed metallic-roughness usually puts metallic in B
         // (Blue) and roughness in G — but the exact channel depends on
         // how the asset was authored. Falling back to R keeps single-
@@ -292,7 +312,11 @@ static inline __attribute__((always_inline)) void illumiSurfaceBase(
     }
 
     roughness = inst.roughness;
-    if (!kGBufferPlain && inst.roughnessTextureSlice >= 0) {
+    if (tri.on && inst.roughnessTextureSlice >= 0) {
+        roughness = illumiTriplanarSample(tri, nonColorAtlas, texSampler, uint(inst.roughnessTextureSlice),
+                                          nonColorUVScale, nonColorSliceMean,
+                                          frame.antiTilingStrength * inst.antiTilingScale, true).g;
+    } else if (!kGBufferPlain && inst.roughnessTextureSlice >= 0) {
         // Hex-stochastic roughness — same three-cell blend as albedo so
         // roughness variation doesn't lag the albedo tile seam.
         float4 tx = sampleAtlasHex(nonColorAtlas, texSampler, matUV,

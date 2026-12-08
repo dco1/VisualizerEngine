@@ -465,6 +465,18 @@ public struct IlluminatoramaInstance {
     /// target. Mirrors `Instance.thinFilm` in `IlluminatoramaCommon.h`.
     public var thinFilm: SIMD4<Float> = .zero
 
+    /// **Triplanar texturing** (Daydream DH-1768) — tiles per OBJECT-space metre; 0 (the default)
+    /// is off and an exact shader no-op. When set, the G-buffer reads this instance's albedo,
+    /// normal map, roughness and metallic over three axis projections of its own position, blended
+    /// by the surface's facing, and ignores the mesh's uv — for a rounded solid (a rock) that no uv
+    /// can wrap without a seam. The detail-normal band is not sampled on this path. Meant for an
+    /// instance the vertex stage only transforms (no wind / sway): the pattern is pinned to the
+    /// undeformed object. Rides `thinFilm.w` (unused by the film).
+    public var triplanarScale: Float {
+        get { thinFilm.w }
+        set { thinFilm.w = max(newValue, 0) }
+    }
+
     /// **Thin-film weight** [0, 1] — 0 (default) is no film; 1 is the full interference tint.
     public var thinFilmWeight: Float {
         get { thinFilm.x }

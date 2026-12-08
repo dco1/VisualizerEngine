@@ -9,6 +9,7 @@
 //
 //   IlluminatoramaGBufferDeform.h   pass constants, VSOut, `illumiDeform` (vertex pose)
 //   IlluminatoramaGBufferSurface.h  material uv, normal map, base albedo / metallic / roughness
+//   IlluminatoramaGBufferTriplanar.h the same reads over three projections, for a solid with no uv
 //   IlluminatoramaGBufferDetail.h   micro-occlusion, wear, wood knots, carpet bands
 //   IlluminatoramaGBufferGround.h   the soil-marker ground
 //   IlluminatoramaGBufferBark.h     species bark + mossy log
@@ -33,10 +34,11 @@ using namespace metal;
 // space derivatives. Two callers (Signack S3, Daydream DH-1461): `illumi_fs` (hardware
 // interpolants, hardware derivatives) and the visibility-buffer resolve (attributes and their
 // derivatives reconstructed per pixel from the triangle id). The only fragment-stage facts the
-// body ever used — `front_facing`, `dfdx/dfdy(uv)` and `fwidth(worldPos)` — are parameters, so
-// the body can run in either.
+// body ever used — `front_facing`, `dfdx/dfdy(uv)`, `fwidth(worldPos)` and (for a triplanar
+// instance, DH-1768) `dfdx/dfdy(worldPos)` — are parameters, so the body can run in either.
 static inline GBufferOut illumiGBufferShade(
     VSOut in, bool frontFacing, float2 duvdx, float2 duvdy, float3 worldPosFwidth,
+    float3 worldPosDx, float3 worldPosDy,
     const device Instance* instances, constant FrameUniforms& frame,
     const device float2* albedoUVScale, const device float2* nonColorUVScale,
     const device float4* albedoSliceMean, const device float4* nonColorSliceMean,
@@ -84,14 +86,17 @@ static inline GBufferOut illumiGBufferShade(
     float detailOcc = 1.0;
     const bool wantsDetailRelief = !kGBufferPlain && (inst.detailOcclusionStrength > 0.0 ||
                                     inst.detailRoughnessStrength > 0.0);
+    // DH-1768 — a triplanar instance's projections, from the GEOMETRIC normal (before the normal
+    // map moves `n`). `tri.on` is false for every instance that does not opt in.
+    IllumiTriplanar tri = illumiTriplanarSetup(in.worldPos, worldPosDx, worldPosDy, n, inst);
     illumiSurfaceNormalMap(in, inst, frame, matUV, duvdx, duvdy, wantsDetailRelief, n, detailOcc,
-                           nonColorUVScale, nonColorSliceMean, nonColorAtlas, texSampler);
+                           nonColorUVScale, nonColorSliceMean, nonColorAtlas, texSampler, tri);
 
     float3 albedo;
     float metallic, roughness;
     illumiSurfaceBase(in, inst, frame, matUV, duvdx, duvdy, albedo, metallic, roughness,
                       albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
-                      albedoAtlas, nonColorAtlas, texSampler);
+                      albedoAtlas, nonColorAtlas, texSampler, tri);
     illumiSurfaceDetail(in, inst, worldPosFwidth, knot, wantsDetailRelief, detailOcc, n, albedo, roughness);
     illumiSurfaceGround(in, inst, n, albedo, roughness);
     illumiSurfaceBark(in, inst, n, albedo, roughness);

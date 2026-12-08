@@ -987,6 +987,9 @@ struct Instance {
     // NEW 16-byte cluster (offsets 432-447): stride 432 -> 448. x = thin_film_weight, y = thickness
     // (nm; 0 -> 400), z = film IOR (0 -> 1.4); weight 0 (the default) = no film. Read only through
     // the material-layer target. Mirrors `IlluminatoramaInstance.thinFilm`.
+    // w = TRIPLANAR tiles per object-space metre (Daydream DH-1768; 0 = off, the default): the
+    // G-buffer reads this instance's material over three projections of its own position instead
+    // of its uv (IlluminatoramaGBufferTriplanar.h). Unrelated to the film — it rides the free float.
     float4   thinFilm;
 
     // ── Per-material thin-sheet translucency (Daydream DH-1302) ──
