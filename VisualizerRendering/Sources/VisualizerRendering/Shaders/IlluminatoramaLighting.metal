@@ -1240,6 +1240,39 @@ static inline bool illumiViewToPixels(constant FrameUniforms& frame,
     return true;
 }
 
+// The view-space normal of the TRIANGLE under `px`, from its depth neighbours. On each axis the
+// neighbour nearer in depth is used, so a silhouette beside the pixel does not tilt the result.
+static inline float3 illumiDepthNormal(
+    depth2d<float, access::read> gDepth,
+    constant FrameUniforms&      frame,
+    float3                       viewPos,
+    uint2                        px,
+    uint2                        dims
+) {
+    float3 along[2];
+    for (int axis = 0; axis < 2; ++axis) {
+        float3 best = float3(0.0);
+        float  bestJump = INFINITY;
+        for (int side = -1; side <= 1; side += 2) {
+            int2 q = int2(px);
+            q[axis] += side;
+            if (q[axis] < 0 || q[axis] >= int(dims[axis])) continue;
+            float depth = gDepth.read(uint2(q));
+            if (depth >= 0.99999) continue;
+            float2 uv = (float2(q) + 0.5) / float2(dims);
+            float4 v  = frame.invProjection * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+            float3 d  = v.xyz / v.w - viewPos;
+            if (abs(d.z) < bestJump) { bestJump = abs(d.z); best = d * float(side); }
+        }
+        along[axis] = best;
+    }
+    float3 n = cross(along[0], along[1]);
+    float  len = length(n);
+    if (len <= 1e-12) return normalize(-viewPos);
+    n /= len;
+    return dot(n, viewPos) > 0.0 ? -n : n;      // face the eye
+}
+
 static inline float illumiContactShadow(
     depth2d<float, access::read> gDepth,
     constant FrameUniforms&      frame,
@@ -1290,6 +1323,14 @@ static inline float illumiContactShadow(
                                   length(pxEnd - pxStart));
     if (extentFade <= 0.0) return 0.0;  // and skip the march entirely: it can only be noise
 
+    // The same climb test against the triangle itself. `ndotl` above is the SHADING normal's, and
+    // on smooth-shaded relief a facet can sit much closer to the light's plane than its smoothed
+    // normal says: the ray then skims the facet it left and reports it as an occluder, drawing
+    // hard-edged dark triangles across a sunlit mound.
+    float3 Ng = illumiDepthNormal(gDepth, frame, viewPos, originPx, dims);
+    climbFade = min(climbFade, smoothstep(0.5, 1.0, (lengthWS * dot(Ng, LviewN)) / max(thickness, 1e-5)));
+    if (climbFade <= 0.0) return 0.0;
+
     float  stepLen = lengthWS / float(steps);
     // Self-shadow guard: lift the ray off the originating surface and require
     // an occluder to be at least this far in front before it counts.
@@ -1334,6 +1375,12 @@ static inline float illumiContactShadow(
         if (all(px == originPx)) continue;
         float  sceneDepth = gDepth.read(px);
         if (sceneDepth >= 0.99999) continue;                        // sky — no occluder
+        // An occluder stands ABOVE the receiver's triangle. The depth read is the surface at the
+        // pixel CENTRE, not under the ray, so on ground seen edge-on a neighbouring pixel of the
+        // same ground (or of a facet falling away from it) otherwise passes for something in front.
+        float2 centre = (float2(px) + 0.5) / float2(dims);
+        float4 cView  = frame.invProjection * float4(centre.x * 2.0 - 1.0, 1.0 - centre.y * 2.0, sceneDepth, 1.0);
+        if (dot(cView.xyz / cView.w - viewPos, Ng) < lengthWS * 0.1) continue;
 
         // Reconstruct the scene surface's view-space Z at this pixel and compare
         // distances-into-scene (camera looks down -Z, so distance == -z).
