@@ -75,6 +75,13 @@ public final class GrassTileField {
         /// written (compacted), so the buffers need room for the worst view, not for every slot;
         /// a blade past capacity is dropped (far rings first, as they claim space last).
         public var visibleFraction: Float = 0.6
+        /// Blades within this radius (m, plan) of the camera are kept whatever the view. The densest ring
+        /// lives here, so a host whose camera rarely looks at its own feet can shrink it.
+        public var alwaysKeepRadius: Float = 0.7
+        /// Grazing cover cap: the optical depth of blades a view needs along its line of sight (≈ 3 covers
+        /// 95 % of the ground). A low camera sees a dense field stacked many times over; with a cap the
+        /// kernel keeps only what reaches it. 0 = off (every blade the rings hold is drawn).
+        public var grazeCover: Float = 0
         public init() {}
     }
 
@@ -212,7 +219,8 @@ public final class GrassTileField {
                 plane0: planes[0], plane1: planes[1], plane2: planes[2], plane3: planes[3],
                 tune: SIMD4(p.farRange.x, p.farRange.y, p.liftRange.x, p.liftRange.y),
                 tune2: SIMD4(p.rootOcclusion, p.farNormalUp, p.normalUpRange.x, p.normalUpRange.y),
-                tune3: SIMD4(p.steepCos.x, p.steepCos.y, p.steepRange.x, p.steepRange.y))
+                tune3: SIMD4(p.steepCos.x, p.steepCos.y, p.steepRange.x, p.steepRange.y),
+                tune4: SIMD4(p.alwaysKeepRadius, p.grazeCover, 0, 0))
         enc.setComputePipelineState(resetPipeline)
         enc.setBuffer(counterBuffer, offset: 0, index: 0)
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
@@ -305,6 +313,15 @@ public final class GrassTileField {
         return keptBladeCount()
     }
 
+    /// TEST-OBSERVABLE: blades the view at `camera` WANTS to draw, not clamped to the buffer — what a host
+    /// sizes `visibleFraction` against (anything past `capacity` is dropped). `viewCull: false` is the
+    /// uncut field: what an orthographic camera, which culls nothing, asks for.
+    public func bladeDemand(cameraAt camera: SIMD3<Float>, viewCull: Bool = true) -> Int {
+        encodeGenerate(camera: camera, time: 0, viewCull: viewCull)
+        if let cb = engine.commandQueue.makeCommandBuffer() { cb.commit(); cb.waitUntilCompleted() }
+        return Int(counterBuffer.contents().bindMemory(to: UInt32.self, capacity: 1).pointee)
+    }
+
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
@@ -332,6 +349,7 @@ struct GrassTileUniforms {
     var tune: SIMD4<Float>
     var tune2: SIMD4<Float>
     var tune3: SIMD4<Float>
+    var tune4: SIMD4<Float>
 
     /// Eight `uint4` (x = window, y = blades per cell) laid out as a Metal `uint4[8]`.
     struct RingInfo {

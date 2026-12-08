@@ -42,6 +42,8 @@ struct GrassTileUniforms {
     float4 tune2;          // x = root occlusion (1 = none); y = far normal-to-up blend; z,w = its distance band (m)
     float4 tune3;          // steep-view thinning: x,y = cos(elevation) band (keep 0 → 1); z,w = horizontal distance band
                            // over which the thinning comes in (m). x ≥ y disables it.
+    float4 tune4;          // x = radius under the camera kept whatever the view (m); y = grazing cover cap: the
+                           // optical depth of blades a view needs along its line of sight (0 = off); z,w unused
 };
 
 static inline uint gt_pcg(uint v) {
@@ -136,11 +138,36 @@ kernel void grassTileGenerate(
         const float thin = 1.0f - smoothstep(u.tune3.x, u.tune3.y, cosE);
         steep = 1.0f - thin * smoothstep(u.tune3.z, u.tune3.w, length(xz - cam));
     }
-    const bool keep = gt_h01(key ^ 0x5BD1E995u) < wIn * wOut * m * steep;
+    const float keepHash = gt_h01(key ^ 0x5BD1E995u);
+    float keepP = wIn * wOut * m * steep;
+    if (keepHash >= keepP) return;   // a culled slot costs nothing: it never claims output space
+
+    // Grazing cover cap. Seen at a low angle the blades of a square metre stack up along the line of
+    // sight: the eye meets ρ·A / sin(elevation) blade areas per unit of screen, so a field dense enough
+    // to cover the ground from above is drawn many times over from a crouch. Keep only what reaches the
+    // cap — the picture is the same sward, the count is what THIS view needs. Elevation is measured
+    // against the GROUND's own normal, so a slope facing the viewer keeps its blades.
+    if (u.tune4.y > 0.0f) {
+        float3 gn = float3(0.0f, 1.0f, 0.0f);
+        if (all(muv >= 0.0f) && all(muv <= 1.0f)) {
+            constexpr sampler gs(filter::linear, address::clamp_to_edge);
+            const float2 texel = 1.0f / float2(float(ground.get_width()), float(ground.get_height()));
+            const float gx = ground.sample(gs, muv + float2(texel.x, 0.0f)).r - gy;
+            const float gz = ground.sample(gs, muv + float2(0.0f, texel.y)).r - gy;
+            gn = normalize(float3(-gx * u.maskRect.z / texel.x, 1.0f, -gz * u.maskRect.w / texel.y));
+        }
+        const float sinE = max(abs(dot(gn, toCam / max(dist, 1e-5f))), 0.02f);
+        const float cosE2 = 1.0f - sinE * sinE;
+        const float hMean = (u.sizes.z + 0.5f * u.sizes.w) * (1.0f + u.misc.w * float(r));
+        const float wMean = u.sizes.y * pow(u.shape.w, float(r)) * 0.95f;
+        // A blade seen side-on shows its length; from above, about half of it (its lean and droop).
+        const float area = 2.0f * wMean * 0.8f * hMean * sqrt(cosE2 + 0.25f * sinE * sinE);
+        const float perMetre = float(K) / (c * c);
+        keepP *= min(1.0f, u.tune4.y * sinE / max(perMetre * area, 1e-6f));
+        if (keepHash >= keepP) return;
+    }
 
     const uint rows = S + 1u;
-
-    if (!keep) return;   // a culled slot costs nothing: it never claims output space
 
     // ── Blade parameters (clump-coherent) ──
     const float clump  = gt_vnoise(xz * 2.5f);
@@ -174,7 +201,7 @@ kernel void grassTileGenerate(
     {
         const float3 ctr = root + up * (0.5f * hgt);
         const float rad  = hgt * 1.4f + sway + 0.05f;
-        bool vis = distH < 0.7f;
+        bool vis = distH < u.tune4.x;
         if (!vis) {
             vis = true;
             for (uint pi = 0u; pi < 4u; ++pi)
