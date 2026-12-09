@@ -38,6 +38,15 @@ public struct SignackRungs: Sendable, Equatable {
         self.indices = indices
     }
 
+    private init(ladderOnly rungs: [Rung]) {
+        self.rungs = rungs
+        self.indices = []
+    }
+
+    /// The same ladder with its triangle list let go, for a host whose indices already live in a GPU
+    /// buffer: every rung keeps its error, start and count (all a draw needs); `indices` is empty.
+    public func withoutIndices() -> SignackRungs { SignackRungs(ladderOnly: rungs) }
+
     /// Up to `maxRungs` rungs, each at most `ratio` × the previous rung's triangles. Stops early when
     /// the DAG can get no coarser (its roots).
     public init(_ h: SignackHierarchy, maxRungs: Int = 4, ratio: Float = 0.5) {
