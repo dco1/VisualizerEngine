@@ -58,6 +58,8 @@ final class VisBufferState {
     var resolve: [Int: MTLRenderPipelineState] = [:]
     var resolveDepth: MTLDepthStencilState?
     var idTarget: MTLTexture?
+    /// Set by a failed frame: the id target takes real memory from then on (Daydream DH-1778).
+    var idNeedsBacking = false
     var zeroArgs: MTLBuffer?
     var counters: MTLBuffer?
     /// Set when Metal refused a pipeline or the GPU cannot read its tile — the path stays off.
@@ -127,15 +129,29 @@ extension IlluminatoramaRenderer {
         d.colorAttachments[6].writeMask = []
     }
 
-    /// Attach the memoryless id target (cleared to 0 = "no visibility-buffer geometry") to this
-    /// frame's G-buffer pass. Free when nothing is deferred: memoryless, cleared in tile memory.
+    /// Above this many pixels the id target is `.private` instead of memoryless (8 bytes a pixel).
+    static let visBufferMemorylessMaxPixels = 12_000_000
+
+    /// Whether the last G-buffer pass's id target lives in tile memory only (diagnostics).
+    public var visBufferIDTargetIsMemoryless: Bool { vbs.idTarget?.storageMode == .memoryless }
+
+    /// Attach the id target (cleared to 0 = "no visibility-buffer geometry") to this frame's
+    /// G-buffer pass. Memoryless while it can be: free, cleared in tile memory.
+    ///
+    /// **Daydream DH-1778** — a pass holding a memoryless attachment cannot be split when its
+    /// geometry overflows the tile parameter buffer: Metal aborts the whole command buffer
+    /// ("Too much geometry to support memoryless render pass attachments") and a 24 MP still of a
+    /// 30 M triangle yard came back solid green. Large targets, and any renderer that has had a
+    /// frame fail, give it real memory so the GPU can render in parts.
     func attachVisBufferTarget(_ pass: MTLRenderPassDescriptor) {
         guard Self.visBufferSupported(device) else { return }
-        if vbs.idTarget?.width != width || vbs.idTarget?.height != height {
+        let backed = vbs.idNeedsBacking || width * height > Self.visBufferMemorylessMaxPixels
+        let storage: MTLStorageMode = backed ? .private : .memoryless
+        if vbs.idTarget?.width != width || vbs.idTarget?.height != height || vbs.idTarget?.storageMode != storage {
             let t = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Uint, width: width,
                                                              height: height, mipmapped: false)
             t.usage = .renderTarget
-            t.storageMode = .memoryless
+            t.storageMode = storage
             vbs.idTarget = device.makeTexture(descriptor: t)
             vbs.idTarget?.label = "Illuminatorama.visBuffer.ids"
         }

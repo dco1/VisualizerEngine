@@ -477,6 +477,9 @@ extension IlluminatoramaRenderer {
         var f = failed
         if gbs.debugFailNextFrames > 0 { gbs.debugFailNextFrames -= 1; f = true }
         gbs.lastFrameFailed = f
-        if f { gbs.failedFrameCount += 1 }
+        if f {
+            gbs.failedFrameCount += 1
+            vbs.idNeedsBacking = true   // DH-1778 — the retry must be able to render in parts
+        }
     }
 }
