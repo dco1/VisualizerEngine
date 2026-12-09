@@ -177,6 +177,7 @@ extension IlluminatoramaRenderer {
         if dfgLUTEnabled && layeredMultiscatter { u.shadowEnabled |= 4 }
         if dfgLUTEnabled && layeredClothSheen { u.shadowEnabled |= 8 }
         if metalNoFlatAmbient { u.shadowEnabled |= 2048 }   // DH-1534 — `kFrameFlagMetalNoAmbient`
+        if !interiorDiffuseFillEnabled { u.shadowEnabled |= 262144 }   // `kFrameFlagNoInteriorFill`
         if layeredDyedSheen { u.shadowEnabled |= 1024 }   // DH-1316 — `kFrameFlagDyedSheen` (bolted-on or layered sheen)
         if diffuseRoughnessEnabled { u.shadowEnabled |= 128 }   // DH-1301 — `kFrameFlagDiffuseRoughness`
         if layeredSpecularEnabled { u.shadowEnabled |= 256 }    // DH-1300 — `kFrameFlagLayeredSpecular`

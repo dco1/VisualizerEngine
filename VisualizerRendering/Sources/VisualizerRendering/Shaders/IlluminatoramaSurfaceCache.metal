@@ -193,7 +193,7 @@ static inline float3 sc_cardlessRadiance(
         isect.accept_any_intersection(false);
         if (!occ) irr += (1.0 / M_PI_F) * sunColor * hL;
     }
-    return d.emissionPad.xyz + d.albedoTriBase.xyz * irr;
+    return abs(d.emissionPad.xyz) + d.albedoTriBase.xyz * irr;
 }
 
 // B3-spline à-trous tap weight (the SVGF spatial kernel) for an offset in

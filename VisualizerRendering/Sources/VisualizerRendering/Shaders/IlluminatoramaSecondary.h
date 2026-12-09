@@ -416,7 +416,13 @@ static inline uint secondaryLayerBits(uint iid, const device RTInstanceData* ins
 /// hit's outgoing radiance directly (it is not reflected light, so it is NOT
 /// modulated by albedo, N·L or visibility).
 static inline float3 secondaryEmission(uint iid, const device RTInstanceData* insts) {
-    return insts[iid].emissionPad.xyz;
+    return abs(insts[iid].emissionPad.xyz);   // the sign is `secondaryGlowCounted`'s
+}
+
+/// The instance's glow is already delivered by a light (`rtGlowCountedByLight`), so a diffuse
+/// bounce ray that hits it must not collect it a second time.
+static inline bool secondaryGlowCounted(uint iid, const device RTInstanceData* insts) {
+    return any(insts[iid].emissionPad.xyz < 0.0);
 }
 
 /// Daydream DH-1308 — two material scalars packed into ONE float lane as

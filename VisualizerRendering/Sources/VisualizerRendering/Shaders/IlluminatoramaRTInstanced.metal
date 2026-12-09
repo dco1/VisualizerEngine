@@ -652,6 +652,28 @@ static inline uint rcFind(device atomic_uint* keys, uint2 key, bool insert) {
     return 0xFFFFFFFFu;
 }
 
+/// The mean light leaving the cached patch at `P`, if its cell holds enough samples. `jitter` (two
+/// uniforms) moves the lookup within the surface plane, so a still's frames average neighbouring cells
+/// into a filtered read; a jittered miss falls back to the patch itself.
+static inline bool rcLeaving(device atomic_uint* keys, device atomic_float* data,
+                             float3 P, float3 N, float cell, float2 jitter, thread float3& Lo)
+{
+    float3 t = normalize(cross(N, abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 b = cross(N, t);
+    float3 Pj = P + (t * (jitter.x - 0.5) + b * (jitter.y - 0.5)) * cell;
+    for (uint attempt = 0u; attempt < 2u; ++attempt) {
+        uint s = rcFind(keys, rcKey(attempt == 0u ? Pj : P, N, cell), false);
+        if (s == 0xFFFFFFFFu) continue;
+        float cnt = atomic_load_explicit(&data[s * 4u + 3u], memory_order_relaxed);
+        if (cnt < float(kRCMinCount)) continue;
+        Lo = float3(atomic_load_explicit(&data[s * 4u + 0u], memory_order_relaxed),
+                    atomic_load_explicit(&data[s * 4u + 1u], memory_order_relaxed),
+                    atomic_load_explicit(&data[s * 4u + 2u], memory_order_relaxed)) / cnt;
+        return true;
+    }
+    return false;
+}
+
 /// Distance along (o, d) to area light `al`'s rectangle when the ray leaves its EMITTING side
 /// through it (the side whose receivers it lights), or −1.
 static inline float pathPortalCrossing(RTAreaLight al, float3 o, float3 d) {
@@ -1386,7 +1408,8 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         h.bary = res.triangle_barycentric_coord;
         h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
         h.muO = saturate(-dot(h.N, dir));
-        if ((u.pathFlags & kPathFlagDebugNoEmissionHits) == 0u) L += T * secondaryEmission(h.instanceID, sec.insts);
+        if ((u.pathFlags & kPathFlagDebugNoEmissionHits) == 0u
+            && (specV || !secondaryGlowCounted(h.instanceID, sec.insts))) L += T * secondaryEmission(h.instanceID, sec.insts);
         // DH-1308 — the hit's LOBE, picked before the radiance cache is consulted: the cache holds the
         // light a surface sends back DIFFUSELY (view-independent), so only a diffuse pick may read or
         // write it. Picks ∝ the layer albedos (coat Ec, specular (1−Ec)·envSpec, diffuse (1−Ec)(1−m)
@@ -2183,11 +2206,42 @@ kernel void illumi_rt_lighting_tlas(
             SecondaryShadeParams pHit = secFull;   // DH-1588 — the cascades may prove this hit's sun shadow
             pHit.sunShadowProven = pHit.shadowRays == 0u ? 0u
                 : illumiHitSunProven(isect, accel, sunCascades, cascadeCull, cascadeCullStats, h.P, h.N, Ld, pHit.occluderMask);
+            // On the PATH lane a reflected surface is lit the way a directly seen one is, by the traced
+            // light, not the fitted room fill. With the fill, a mirror showed the room far brighter than
+            // the room around it (Daydream, a dark-tiled bathroom). Cache BUILD frames are held out of
+            // the still, so they skip this.
+            const bool tracedHit = u.pathBounces > 0u && u.radCacheCell <= 0.0 && cardState == SURF_STAT_RESHADE
+                                && !ablReflShade;
+            // The radiance cache already holds the light leaving this patch, averaged over many paths:
+            // read it, putting the texture's own detail back over the cell's average. A fresh path per
+            // reflection ray is the same light with one sample, and grains every mirror and metal.
+            if (tracedHit && u.radCacheCell < 0.0 && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
+                float3 Lo;
+                float2 jitter = float2(rnd(seed), rnd(seed));
+                if (rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo)) {
+                    float3 mean = insts[res.instance_id].albedoTriBase.xyz;
+                    float3 detail = clamp(secondaryAlbedo(h, secFull, sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
+                    acc += Lo * detail;
+                    continue;
+                }
+            }
+            // A lamp's own surface, a cell with no samples, or no cache: trace the hit's indirect.
+            // Emitting area lights are added here; the openings are the path's own.
+            if (tracedHit) {
+                const uint hitBits = secondaryLayerBits(res.instance_id, insts);
+                float3 envPart = float3(0.0);
+                cacheIrr = illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits, u.giProgressiveIndex * rrays + i,
+                                                   gid + uint2(7919u, 3571u), u, sec, secFull, skyEquirect, irrCube,
+                                                   albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart)
+                         + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
+                isect.accept_any_intersection(false);
+                pHit.areaLightCount = 0u;
+            }
             if (!ablReflShade)
             acc += shadeSecondarySurface(isect, accel, h, pHit, sec, irrCube, albedoAtlas, seed,
-                                         cardState == SURF_STAT_CACHED || cardState == SURF_STAT_FALLBACK,
+                                         tracedHit || cardState == SURF_STAT_CACHED || cardState == SURF_STAT_FALLBACK,
                                          cacheIrr, cacheTerm);
-            cacheRefl += cacheTerm;
+            if (!tracedHit) cacheRefl += cacheTerm;
         }
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;
         reflFresS = max(fres * u.reflStrength, float3(0.02));

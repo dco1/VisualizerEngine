@@ -2334,6 +2334,7 @@ kernel void illumi_lighting(
     // no-ops (×1.0) for every scene that never sets `interiorMask`.
     float interiorIBLK = 1.0;
     float interiorAmbK = 1.0;
+    bool interiorFrag = false;
     // Interior irradiance-band blend weight (FrameUniforms.interiorIrrUp.w). 0 for
     // every exterior fragment and every scene that never sets the bands — the diffuse
     // path below is then the exact cube sample it always was.
@@ -2359,6 +2360,7 @@ kernel void illumi_lighting(
         interiorAmbK = frame.interiorAmbient
                      * mix(1.0, roomBandGain, saturate(frame.interiorIrrUp.w));
         interiorBandW = saturate(frame.interiorIrrUp.w);
+        interiorFrag = true;
     }
 
     // ── DH-0140 slice 3 — thin-sheet TRANSLUCENCY for ordinary geometry (photo lane only) ──
@@ -2754,6 +2756,14 @@ kernel void illumi_lighting(
         indirect = amb * ao * interiorAmbK;
         dbgAmbient = amb * ao * interiorAmbK;
         if ((frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsAmbient)) != 0u) diffSkyInComposite = dbgAmbient;
+    }
+
+    // A host that wants a room lit by its direct light alone drops the diffuse environment
+    // here, after both branches; the specular lobe stays.
+    if ((frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag) {
+        indirect -= dbgDiffuseIBL + dbgAmbient;
+        dbgDiffuseIBL = float3(0.0);
+        dbgAmbient = float3(0.0);
     }
 
     // Issue #65 — fold the indirect DIFFUSE (diffuse-IBL irradiance + ambient

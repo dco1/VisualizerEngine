@@ -57,6 +57,7 @@ extension IlluminatoramaRenderer {
     public var layeredClothSheen: Bool { get { kLighting.layeredClothSheen } set { kLighting.layeredClothSheen = newValue } _modify { yield &kLighting.layeredClothSheen } }
     public var layeredDyedSheen: Bool { get { kLighting.layeredDyedSheen } set { kLighting.layeredDyedSheen = newValue } _modify { yield &kLighting.layeredDyedSheen } }
     public var metalNoFlatAmbient: Bool { get { kLighting.metalNoFlatAmbient } set { kLighting.metalNoFlatAmbient = newValue } _modify { yield &kLighting.metalNoFlatAmbient } }
+    public var interiorDiffuseFillEnabled: Bool { get { kLighting.interiorDiffuseFillEnabled } set { kLighting.interiorDiffuseFillEnabled = newValue } _modify { yield &kLighting.interiorDiffuseFillEnabled } }
     public var sphereLightsEnabled: Bool { get { kLighting.sphereLightsEnabled } set { kLighting.sphereLightsEnabled = newValue } _modify { yield &kLighting.sphereLightsEnabled } }
     public internal(set) var initTiming: IlluminatoramaInitTiming { get { kLighting.initTiming } set { kLighting.initTiming = newValue } _modify { yield &kLighting.initTiming } }
 }

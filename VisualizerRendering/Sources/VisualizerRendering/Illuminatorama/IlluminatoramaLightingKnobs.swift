@@ -279,6 +279,9 @@ final class LightingKnobs {
     /// for diffuse room bounce) is scaled by `1 - metallic`, so a metal's pixel is its environment
     /// reflection + lights instead of ~76% one uniform constant. `false` (the default) is byte-identical.
     var metalNoFlatAmbient: Bool = false
+    /// Off: interior-stamped fragments take no diffuse environment light (sky cube, host bands,
+    /// ambient supplement), only their direct lights. Specular is unchanged.
+    var interiorDiffuseFillEnabled: Bool = true
     /// Phase-by-phase breakdown of how long `init` took (see
     /// `IlluminatoramaInitTiming`). Recorded unconditionally so a host can fold it
     /// into its own launch timeline without a special build; `VIZ_ILLUMI_INIT_TIMING`

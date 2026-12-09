@@ -332,7 +332,8 @@ extension IlluminatoramaRenderer {
         if inst.clearcoat <= 0, inst.thinTransmission > 0 { c2.w = 1 + min(inst.thinTransmission, 1) }
         return RTInstanceData(nrm0: c0, nrm1: c1, nrm2: c2,
                               albedoTriBase: SIMD4(inst.albedo, normalBase),
-                              emissionPad: SIMD4(inst.emission, rtPackBaseLane(inst)))
+                              emissionPad: SIMD4(inst.rtExclude == IlluminatoramaInstance.rtGlowCountedByLight
+                                                    ? -inst.emission : inst.emission, rtPackBaseLane(inst)))
     }
 
     /// DH-1301 — the base layer's lane: metalness + roughness (`rtPackMaterialLane`), or, for a PURE

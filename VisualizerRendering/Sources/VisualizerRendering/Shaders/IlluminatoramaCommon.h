@@ -52,6 +52,9 @@ using namespace metal;
 #define kFrameFlagGIOwnsBands      16u
 #define kFrameFlagGIOwnsAmbient    32u
 #define kFrameFlagGIOwnsApertures  64u
+/// FrameUniforms.frameFlags bit 18 — interior fragments take no diffuse environment light
+/// (`IlluminatoramaRenderer.interiorDiffuseFillEnabled` off).
+#define kFrameFlagNoInteriorFill   262144u
 
 struct FrameUniforms {
     float4x4 viewProjection;

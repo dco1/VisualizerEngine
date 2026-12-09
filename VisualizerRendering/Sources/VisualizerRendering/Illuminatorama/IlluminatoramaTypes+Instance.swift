@@ -66,6 +66,10 @@ public struct IlluminatoramaInstance {
     /// Same 4 bytes; kept as `Int32` rather than an enum so the struct layout the
     /// Metal mirror depends on is untouched.
     public var rtExclude: Int32 = 0
+    /// `rtExclude` value: ordinary traced geometry whose glow a light already delivers (a lamp's
+    /// tube beside its area light). Reflections still show the glow; a diffuse bounce ray takes
+    /// no light from it. Carried to the shaders as a NEGATED emission in the instance row.
+    public static let rtGlowCountedByLight: Int32 = 3
     /// `rtExclude` value: raster-only, never intersected by any ray.
     public static let rtExcludeFully: Int32 = 1
     /// `rtExclude` value: invisible occluder — stops transport rays (shadow, GI),
