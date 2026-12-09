@@ -104,6 +104,9 @@ public final class GrassTileField {
     /// Skip a `step` whose camera, view and wind are those of the step before it: the buffers already
     /// hold exactly those blades. false regenerates every step. An A/B lever.
     public var skipsUnchangedSteps = true
+    /// Sun cascades from this one outward draw NO blades (3 = every cascade draws them, as shipped).
+    /// A look lever: 1 keeps blade shadows in the nearest cascade only, 0 drops them (DH-1772).
+    public var shadowCascadeLimit = 3 { didSet { if shadowCascadeLimit != oldValue { applyShadowCascadeLimit() } } }
     /// Generates actually encoded (a skipped step does not count).
     public private(set) var generateCount = 0
     private let resetPipeline: MTLComputePipelineState
@@ -160,7 +163,8 @@ public final class GrassTileField {
         guard let vBuf = device.makeBuffer(length: verts * MemoryLayout<IlluminatoramaVertex>.stride,
                                            options: .storageModeShared),
               let cntBuf = device.makeBuffer(length: 4, options: .storageModeShared),
-              let argBuf = device.makeBuffer(length: 20, options: .storageModeShared),
+              // Two indexed-indirect records: the blades, then an empty one (`shadowCascadeLimit`).
+              let argBuf = device.makeBuffer(length: Self.drawRecordStride * 2, options: .storageModeShared),
               let resetPSO = engine.pipelineCache.pipelineState(name: "grassTileReset", device: device),
               let finPSO = engine.pipelineCache.pipelineState(name: "grassTileFinalize", device: device),
               // The descriptor wants position/normal streams even though a direct mesh never reads them.
@@ -220,6 +224,22 @@ public final class GrassTileField {
             indirectDrawBuffer: argBuf)
         guard let handle = renderer.registerGPUMesh(desc) else { return nil }
         self.meshHandle = handle
+        memset(argBuf.contents(), 0, argBuf.length)
+    }
+
+    private static let drawRecordStride = 20
+
+    /// Points the sun cascades past the limit at the empty draw record, and regenerates once so the
+    /// shadow maps are redrawn rather than reused.
+    private func applyShadowCascadeLimit() {
+        guard let mesh = meshHandle?.mesh else { return }
+        for c in 0..<3 { mesh.shadowViewDrawOffsets[.cascade(c)] = c >= shadowCascadeLimit ? Self.drawRecordStride : nil }
+        lastStep = nil
+    }
+
+    /// Blade triangles sun cascade `cascade` draws. Diagnostics; drain the queue first (`keptBladeCount`).
+    public func shadowTriangles(cascade: Int) -> Int {
+        meshHandle?.mesh.shadowTriangleEstimate(view: .cascade(cascade)) ?? 0
     }
 
     /// The kernel writes through `encodeGenerate`; a tile field has no sim, so a "step" is one dispatch.
