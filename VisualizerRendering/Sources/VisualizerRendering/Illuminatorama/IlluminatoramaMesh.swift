@@ -230,7 +230,7 @@ public final class IlluminatoramaMesh {
         var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
         var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
         for v in 0..<vertexCount {
-            let p = base.load(fromByteOffset: v * stride, as: SIMD3<Float>.self)
+            let p = IlluminatoramaVertex.vec3(base, v * stride)
             lo = simd_min(lo, p); hi = simd_max(hi, p)
         }
         let c = (lo + hi) * 0.5
@@ -250,11 +250,11 @@ public final class IlluminatoramaMesh {
         if let cached = cachedWindAttributeMax { return cached }
         guard vertexBuffer.storageMode != .private, vertexCount > 0 else { return nil }
         let stride = MemoryLayout<IlluminatoramaVertex>.stride
-        let offset = MemoryLayout<IlluminatoramaVertex>.offset(of: \.tangent) ?? 48
+        let offset = IlluminatoramaVertex.tangentOffset
         let base = vertexBuffer.contents()
         var sway: Float = 1, flutter: Float = 1
         for v in 0..<vertexCount {
-            let t = base.load(fromByteOffset: v * stride + offset, as: SIMD4<Float>.self)
+            let t = IlluminatoramaVertex.vec4(base, v * stride + offset)
             sway = max(sway, t.x); flutter = max(flutter, t.z)
         }
         let result = (sway: sway, flutter: flutter)
@@ -272,7 +272,7 @@ public final class IlluminatoramaMesh {
     public private(set) var cpuAuthoredVertices: Bool = true
 
     /// The positions of `vertexBuffer` alone, packed 12 bytes a vertex, for the depth-only shadow
-    /// passes (Daydream DH-1625) — they read nothing else of the 80-byte vertex. Made on first ask
+    /// passes (Daydream DH-1625) — they read nothing else of the 72-byte vertex. Made on first ask
     /// and shared by every mesh over the same vertices (`init(sharingVerticesOf:)`). Nil for a
     /// mesh whose vertices a kernel may rewrite (`cpuAuthoredVertices == false`): a copy of those
     /// would go stale, so they keep casting from the full vertex.

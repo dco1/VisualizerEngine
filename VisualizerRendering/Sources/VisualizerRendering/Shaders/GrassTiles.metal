@@ -274,7 +274,7 @@ kernel void grassTileGenerate(
         // alpha 0 = the engine's foliage thin-sheet flag (same as the PBD ribbons).
         const float4 c4 = float4(col, u.misc.x);
         Vertex vl, vr;
-        vl.position = pL; vl._padPos = 0.0f; vl.normal = nL; vl._padNrm = 0.0f;
+        vl.position = pL; vl.normal = nL;
         vl.uv = float2(0.0f); vl.cardUV = float2(0.0f);
         vr = vl; vr.position = pR; vr.normal = nR;
         // Arbitrary stable tangent, as the engine's repack kernel writes (grass samples no normal map).

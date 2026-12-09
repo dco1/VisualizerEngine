@@ -65,7 +65,7 @@ extension IlluminatoramaMesh {
         let vbase = vertexBuffer.contents()
         let ibase = indexBuffer.contents()
         func pos(_ i: Int) -> SIMD3<Float> {
-            vbase.load(fromByteOffset: i * stride, as: SIMD3<Float>.self)
+            IlluminatoramaVertex.vec3(vbase, i * stride)
         }
         var out = [SIMD4<Float>](); out.reserveCapacity(triCount)
         for t in 0..<triCount {
@@ -117,7 +117,7 @@ extension IlluminatoramaMesh {
         guard vertexBuffer.storageMode != .private else { return [] }
         let stride = MemoryLayout<IlluminatoramaVertex>.stride
         // uv sits after position (float3 + pad) and normal (float3 + pad).
-        let uvOffset = MemoryLayout<IlluminatoramaVertex>.offset(of: \.uv) ?? 32
+        let uvOffset = IlluminatoramaVertex.uvOffset
         let vcount = vertexCount
         let vbase = vertexBuffer.contents()
         let ibase = indexBuffer.contents()
@@ -162,7 +162,7 @@ extension IlluminatoramaMesh {
         guard triCount > 0 else { return [] }
         guard vertexBuffer.storageMode != .private else { return [] }
         let stride = MemoryLayout<IlluminatoramaVertex>.stride
-        let nOffset = MemoryLayout<IlluminatoramaVertex>.offset(of: \.normal) ?? 16
+        let nOffset = IlluminatoramaVertex.normalOffset
         let vcount = vertexCount
         let vbase = vertexBuffer.contents()
         let ibase = indexBuffer.contents()
@@ -186,7 +186,7 @@ extension IlluminatoramaMesh {
                 out.append(.zero); out.append(.zero); out.append(.zero); continue
             }
             for i in [idx.0, idx.1, idx.2] {
-                let n = vbase.load(fromByteOffset: i * stride + nOffset, as: SIMD3<Float>.self)
+                let n = IlluminatoramaVertex.vec3(vbase, i * stride + nOffset)
                 out.append(SIMD4<Float>(n, 0))
             }
         }
@@ -205,7 +205,7 @@ extension IlluminatoramaMesh {
         let vbase = vertexBuffer.contents()
         var positions = [SIMD3<Float>](); positions.reserveCapacity(vertexCount)
         for v in 0..<vertexCount {
-            positions.append(vbase.load(fromByteOffset: v * stride, as: SIMD3<Float>.self))
+            positions.append(IlluminatoramaVertex.vec3(vbase, v * stride))
         }
         let ibase = indexBuffer.contents()
         var indices = [UInt32](); indices.reserveCapacity(indexCount)

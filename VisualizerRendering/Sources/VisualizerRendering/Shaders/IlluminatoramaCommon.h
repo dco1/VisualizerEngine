@@ -1071,25 +1071,24 @@ static inline float3 anisoBaseTangent(float3 N, bool grainVertical) {
 // diffuse) and cannot include this header, so the one definition lives where both can reach it.
 #include "IlluminatoramaBSDF.h"
 
+// 72 bytes, tightly packed (DH-1789) — MUST match `IlluminatoramaVertex` in Swift
+// (IlluminatoramaTypes+Camera.swift). `float3` is 16 bytes in MSL, which is what made this 112.
+// `packed_float4` for the last two: a plain `float4` would align to 16 and put 8 pad bytes back.
 struct Vertex {
-    float3 position;
-    float  _padPos;
-    float3 normal;
-    float  _padNrm;
-    float2 uv;
+    packed_float3 position;     // offset  0
+    packed_float3 normal;       // offset 12
+    packed_float2 uv;           // offset 24
     // DH-1487 — leaf-cutout card coordinates (IlluminatoramaLeafCutout.h); (0, 0) = no cutout.
-    // Was `_padUv`, the padding that kept the stride at 48: every writer already zeroed it.
-    float2 cardUV;
+    packed_float2 cardUV;       // offset 32
     // Phase 4.5 — tangent (xyz) + handedness (w). Bitangent =
     // cross(normal, tangent.xyz) * tangent.w. Zero tangent means "no
     // normal-map data for this vertex" and the fragment shader falls
     // through to the geometric normal.
-    float4 tangent;
-    // Phase 4.17 — per-vertex RGBA color, multiplied into albedo at
-    // shading time. Default white per vertex on assets that ship no
-    // .color semantic. Stride 96 → 112.
-    float4 color;
+    packed_float4 tangent;      // offset 40
+    // Phase 4.17 — per-vertex RGBA color, multiplied into albedo at shading time.
+    packed_float4 color;        // offset 56
 };
+static_assert(sizeof(Vertex) == 72, "Vertex must stay 72 bytes (IlluminatoramaVertex in Swift)");
 
 // ── G-buffer pass ────────────────────────────────────────────────────────────
 

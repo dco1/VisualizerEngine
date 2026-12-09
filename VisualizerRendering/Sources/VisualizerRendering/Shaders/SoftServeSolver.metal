@@ -29,17 +29,15 @@ using namespace metal;
 //
 // plausibility: real — exact same math as main's CPU paths, parallelised on GPU.
 
-// ── Shared vertex type — MUST match IlluminatoramaVertex in Swift. stride 80. ──
+// ── Shared vertex type — MUST match IlluminatoramaVertex in Swift. stride 72 (DH-1789). ──
 struct IlluminatoramaVertex {
-    float3  position;   // offset  0
-    float   _padPos;    // offset 12
-    float3  normal;     // offset 16
-    float   _padNrm;    // offset 28
-    float2  uv;         // offset 32
-    float2  _padUv;     // offset 40
-    float4  tangent;    // offset 48
-    float4  color;      // offset 64
-    // total = 80
+    packed_float3  position;   // offset  0
+    packed_float3  normal;     // offset 12
+    packed_float2  uv;         // offset 24
+    packed_float2  cardUV;     // offset 32
+    packed_float4  tangent;    // offset 40
+    packed_float4  color;      // offset 56
+    // total = 72
 };
 
 // ── Coil extrusion uniform — Swift mirror: CoilUniforms. 48 bytes. ─────────────

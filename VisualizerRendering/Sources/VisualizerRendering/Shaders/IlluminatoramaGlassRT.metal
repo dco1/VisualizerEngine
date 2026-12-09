@@ -335,14 +335,15 @@ static inline SecondaryShadeParams glassSecondaryParams(constant GlassRTUniforms
 // ── Vertex stage ─────────────────────────────────────────────────────────────
 
 // Interleaved vertex the renderer's mesh buffers use (IlluminatoramaVertex,
-// stride 112). Only position + normal are read here. Mirror of `Vertex` in
-// Illuminatorama.metal.
+// stride 72, DH-1789). Only position + normal are read here. Mirror of `Vertex` in
+// IlluminatoramaCommon.h.
 struct GlassVertex {
-    float3 position; float _padPos;
-    float3 normal;   float _padNrm;
-    float2 uv;       float2 _padUv;
-    float4 tangent;
-    float4 color;
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+    packed_float2 cardUV;
+    packed_float4 tangent;
+    packed_float4 color;
 };
 
 struct GlassVSOut {

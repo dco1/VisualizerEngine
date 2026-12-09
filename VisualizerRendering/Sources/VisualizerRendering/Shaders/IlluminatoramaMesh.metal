@@ -59,9 +59,7 @@ kernel void illumi_repack_pos_norm(
 
     Vertex v;
     v.position = p;
-    v._padPos  = 0.0;
     v.normal   = n;
-    v._padNrm  = 0.0;
     v.uv       = uv;
     v.cardUV   = float2(0.0);
     v.tangent  = float4(t, 1.0);

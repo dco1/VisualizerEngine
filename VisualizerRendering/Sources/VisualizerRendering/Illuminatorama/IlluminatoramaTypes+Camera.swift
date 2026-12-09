@@ -1,53 +1,91 @@
 import Metal
 import simd
 
-/// Vertex format consumed by the G-buffer vertex shader. Tightly packed so the
-/// `MTLVertexDescriptor` is unambiguous and matches the `Vertex` struct in the
-/// shader byte-for-byte. Phase 4.5 added the tangent + handedness slot to
-/// support tangent-space normal-map sampling; stride goes 48 → 64 (33%
-/// vertex-buffer growth, applied uniformly because the vertex shader can't
-/// branch on per-mesh schema).
+/// Vertex format consumed by the G-buffer vertex shader and every kernel that reads a mesh buffer.
+///
+/// **72 bytes, tightly packed** (DH-1789): ten attributes of 4-byte floats, no padding. It was 112 —
+/// `SIMD3<Float>` occupies 16 bytes in Swift and `float3` 16 in Metal, so a position, a normal and a
+/// padded uv spent 40 bytes on nothing; at ~40 M vertices on 4000 Sunset that was ~1.6 GB. The Metal
+/// mirror (`Vertex`, IlluminatoramaCommon.h) uses `packed_float3` / `packed_float4`.
+///
+/// The stored fields are raw floats so the layout is exact; `position`, `normal`, `uv`, `cardUV`,
+/// `tangent` and `color` are computed views with the same names and types the struct always had.
+/// `MemoryLayout.offset(of:)` cannot see a computed property: use the `…Offset` constants below.
 public struct IlluminatoramaVertex {
-    public var position: SIMD3<Float>
-    public var _padPos: Float = 0      // align next SIMD3 to 16
-    public var normal: SIMD3<Float>
-    public var _padNrm: Float = 0
-    public var uv: SIMD2<Float>
-    public var _padUv: SIMD2<Float> = .zero  // pad to 16 so stride was 48 — the shader's `cardUV` (DH-1487)
+    // Byte offsets, in the order the Metal struct declares them.
+    public static let positionOffset = 0
+    public static let normalOffset   = 12
+    public static let uvOffset       = 24
+    public static let cardUVOffset   = 32
+    public static let tangentOffset  = 40
+    public static let colorOffset    = 56
+
+    var px: Float, py: Float, pz: Float
+    var nx: Float, ny: Float, nz: Float
+    var u: Float, v: Float
+    var cu: Float = 0, cv: Float = 0
+    var tx: Float, ty: Float, tz: Float, tw: Float
+    var cr: Float = 1, cg: Float = 1, cb: Float = 1, ca: Float = 1
+
+    public var position: SIMD3<Float> {
+        get { SIMD3(px, py, pz) }
+        set { px = newValue.x; py = newValue.y; pz = newValue.z }
+    }
+    public var normal: SIMD3<Float> {
+        get { SIMD3(nx, ny, nz) }
+        set { nx = newValue.x; ny = newValue.y; nz = newValue.z }
+    }
+    public var uv: SIMD2<Float> {
+        get { SIMD2(u, v) }
+        set { u = newValue.x; v = newValue.y }
+    }
     /// Leaf-cutout card coordinates (IlluminatoramaLeafCutout.h, Daydream DH-1487): (0, 0) = no cutout;
-    /// read only when the mesh is flagged `leafCutout`. Stored in the old padding — the stride is unchanged.
+    /// read only when the mesh is flagged `leafCutout`.
     public var cardUV: SIMD2<Float> {
-        get { _padUv }
-        set { _padUv = newValue }
+        get { SIMD2(cu, cv) }
+        set { cu = newValue.x; cv = newValue.y }
     }
     /// Tangent in object space (xyz) + handedness in `w`. The fragment
     /// shader builds the bitangent as `cross(normal, tangent) * w` so a
     /// mirrored mesh's TBN frame stays consistent. Zero tangent = "no
     /// normal-map data"; the fragment shader falls through to interpolated
     /// vertex normal.
-    public var tangent: SIMD4<Float>
-    /// Phase 4.17 — per-vertex RGBA color, multiplied into the
-    /// fragment's albedo at shading time. Scenes that paint pattern
-    /// detail (HotAirBalloon's chevron stripes, GiantGummyBears' candy
-    /// gradients, anything with a `SCNGeometrySource(semantic: .color)`)
-    /// store their pattern here so the deferred pass doesn't lose it.
-    /// Default `(1, 1, 1, 1)` is a no-op — the fragment shader's
-    /// `albedo *= color.rgb` then leaves the material's diffuse
-    /// untouched for meshes that don't ship a colour source. Stride
-    /// grows 96 → 112 (one float4 column). Synthesised tangents in the
-    /// 4.13a repack kernel default the colour to white too.
-    public var color: SIMD4<Float> = SIMD4(1, 1, 1, 1)
+    public var tangent: SIMD4<Float> {
+        get { SIMD4(tx, ty, tz, tw) }
+        set { tx = newValue.x; ty = newValue.y; tz = newValue.z; tw = newValue.w }
+    }
+    /// Per-vertex RGBA colour, multiplied into the fragment's albedo at shading time. Default
+    /// `(1, 1, 1, 1)` is a no-op — the fragment shader's `albedo *= color.rgb` then leaves the
+    /// material's diffuse untouched for meshes that don't ship a colour source.
+    public var color: SIMD4<Float> {
+        get { SIMD4(cr, cg, cb, ca) }
+        set { cr = newValue.x; cg = newValue.y; cb = newValue.z; ca = newValue.w }
+    }
+
+    /// A `float3` / `float4` field read out of a raw vertex buffer at a byte offset. The 72-byte vertex
+    /// is not 16-byte aligned, so a plain `load(as: SIMD3<Float>.self)` would trap; this reads floats.
+    @inline(__always) public static func vec3(_ base: UnsafeRawPointer, _ offset: Int) -> SIMD3<Float> {
+        SIMD3(base.loadUnaligned(fromByteOffset: offset, as: Float.self),
+              base.loadUnaligned(fromByteOffset: offset + 4, as: Float.self),
+              base.loadUnaligned(fromByteOffset: offset + 8, as: Float.self))
+    }
+    @inline(__always) public static func vec4(_ base: UnsafeRawPointer, _ offset: Int) -> SIMD4<Float> {
+        SIMD4(base.loadUnaligned(fromByteOffset: offset, as: Float.self),
+              base.loadUnaligned(fromByteOffset: offset + 4, as: Float.self),
+              base.loadUnaligned(fromByteOffset: offset + 8, as: Float.self),
+              base.loadUnaligned(fromByteOffset: offset + 12, as: Float.self))
+    }
 
     public init(position: SIMD3<Float>,
                 normal: SIMD3<Float>,
                 uv: SIMD2<Float>,
                 tangent: SIMD4<Float> = .zero,
                 color: SIMD4<Float> = SIMD4(1, 1, 1, 1)) {
-        self.position = position
-        self.normal = normal
-        self.uv = uv
-        self.tangent = tangent
-        self.color = color
+        px = position.x; py = position.y; pz = position.z
+        nx = normal.x; ny = normal.y; nz = normal.z
+        u = uv.x; v = uv.y
+        tx = tangent.x; ty = tangent.y; tz = tangent.z; tw = tangent.w
+        cr = color.x; cg = color.y; cb = color.z; ca = color.w
     }
 }
 

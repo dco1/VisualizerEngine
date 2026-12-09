@@ -153,7 +153,7 @@ extension IlluminatoramaMesh {
             // An out-of-range index is the mesh's own defect; read it as NaN so it never compares
             // equal (both sides then fall in the middle) and fails the finite check (→ whole).
             guard v < vertexCount else { return SIMD3(repeating: .nan) }
-            return verts.load(fromByteOffset: v * Self.stride, as: SIMD3<Float>.self)
+            return IlluminatoramaVertex.vec3(verts, v * Self.stride)
         }
 
         @inline(__always) func triangle(_ t: Int) -> (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) {

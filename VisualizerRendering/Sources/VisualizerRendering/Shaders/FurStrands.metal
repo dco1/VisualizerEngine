@@ -153,8 +153,7 @@ kernel void furSkinGenerate(
     fur_frame(u, uv, P, dU, dV, N);
     Vertex v;
     v.position = P - N * 0.0006f;            // just under the strand roots (no z-fight)
-    v._padPos = 0.0f;
-    v.normal = N; v._padNrm = 0.0f;
+    v.normal = N;
     v.uv = float2(0.0f); v.cardUV = float2(0.0f);
     v.tangent = float4(dU, 1.0f);
     // Dense undercoat seen between strands: dark, saturated, deep in its own shadow.
@@ -314,8 +313,8 @@ kernel void furStrandGenerate(
         col *= mix(0.45f, 1.0f, saturate(cover * 1.5f));
 
         Vertex vl, vr;
-        vl.position = p - perp * w; vl._padPos = 0.0f;
-        vl.normal = tan_; vl._padNrm = 0.0f;       // TANGENT in the normal slot (hair tag below)
+        vl.position = p - perp * w;
+        vl.normal = tan_;       // TANGENT in the normal slot (hair tag below)
         vl.uv = float2(0.0f); vl.cardUV = float2(0.0f);
         vl.tangent = float4(0.0f);
         vl.color = float4(col, 0.995f);
