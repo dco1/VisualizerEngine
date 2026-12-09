@@ -29,6 +29,19 @@ final class SignackInstanceBatchTests: XCTestCase {
                                    impostorPixels: 48, frustum: SignackFrustum(clip: proj * viewM), maxDistance: 180)
     }
 
+    func testRungErrorScaleHandsOverNearer() {
+        let rungs = Self.rungs().rungs
+        var view = Self.view()
+        view.frustum = nil; view.impostorPixels = 0; view.maxDistance = 0
+        var scaled = view
+        scaled.rungErrorScale = [1, 0.5]
+        // A little short of where rung 1 takes over unscaled.
+        let d = 0.8 * rungs[1].error * view.pixelScale / view.threshold
+        let b = SignackGPUInstanceBounds(center: view.position + SIMD3(0, 0, -d), radius: 0, scale: 1)
+        XCTAssertEqual(Self.reference(b, view, rungs: rungs, impostor: false)?.0, 0)
+        XCTAssertGreaterThan(Self.reference(b, scaled, rungs: rungs, impostor: false)?.0 ?? 0, 0)
+    }
+
     func testBucketsMatchTheCPUReference() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
               let pipelines = SignackGPUPipelines.shared(device: device) else { throw XCTSkip("no Metal") }
@@ -55,7 +68,8 @@ final class SignackInstanceBatchTests: XCTestCase {
                 b[i] = bounds[i]
             }
         }
-        let view = Self.view()
+        var view = Self.view()
+        view.rungErrorScale = [1, 0.5, 0.5]
         guard let cb = queue.makeCommandBuffer() else { return XCTFail("cb") }
         SignackGPUInstancePass.encode([(batch, view)], pipelines: pipelines, commandBuffer: cb)
         cb.commit(); cb.waitUntilCompleted()

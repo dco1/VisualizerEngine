@@ -29,6 +29,10 @@ public struct SignackInstanceView: Sendable, Equatable {
     public var frustum: SignackFrustum?
     /// Beyond this a plant is not drawn at all (m; 0 = no limit).
     public var maxDistance: Float
+    /// Multiplies each rung's baked error for this view (missing = 1). Below 1, that rung takes
+    /// over nearer the camera — a live view trading detail a still keeps.
+    public var rungErrorScale: [Float] = []
+    func errorScale(_ rung: Int) -> Float { rung < rungErrorScale.count ? rungErrorScale[rung] : 1 }
 
     public init(position: SIMD3<Float>, pixelScale: Float, isOrthographic: Bool = false, threshold: Float = 1,
                 impostorPixels: Float = 0, frustum: SignackFrustum? = nil, maxDistance: Float = 0) {
@@ -64,7 +68,7 @@ struct SignackGPUInstanceUniforms {
         plane0 = plane(0); plane1 = plane(1); plane2 = plane(2); plane3 = plane(3); plane4 = plane(4); plane5 = plane(5)
         camera = SIMD4(view.position, view.pixelScale)
         let r = batch.rungs
-        func err(_ i: Int) -> Float { i < r.count ? r[i].error : 0 }
+        func err(_ i: Int) -> Float { i < r.count ? r[i].error * view.errorScale(i) : 0 }
         func start(_ i: Int) -> UInt32 { i < r.count ? UInt32(r[i].indexStart) : 0 }
         func count(_ i: Int) -> UInt32 { i < r.count ? UInt32(r[i].indexCount) : 0 }
         rungError0 = SIMD4(err(0), err(1), err(2), err(3)); rungError1 = SIMD4(err(4), err(5), err(6), err(7))
@@ -126,7 +130,7 @@ extension SignackGPUInstanceBatch {
         let px = v.pixelScale / dist
         var bucket = 0
         if impostor, 2 * r * px < v.impostorPixels { bucket = rungs.count } else {
-            for k in 1..<max(1, rungs.count) where rungs[k].error * b.scale * px <= v.threshold { bucket = k }
+            for k in 1..<max(1, rungs.count) where rungs[k].error * v.errorScale(k) * b.scale * px <= v.threshold { bucket = k }
         }
         let on = v.frustum.map { f in f.planes.allSatisfy { simd_dot(SIMD3($0.x, $0.y, $0.z), c) + $0.w >= -r } } ?? true
         return (bucket, on)
