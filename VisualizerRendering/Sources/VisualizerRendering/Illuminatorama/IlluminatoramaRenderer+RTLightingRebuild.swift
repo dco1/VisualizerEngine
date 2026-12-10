@@ -337,7 +337,8 @@ extension IlluminatoramaRenderer {
                 desc.intersectionFunctionTableOffset = 0
                 desc.transformationMatrix = rtDescriptorTransform(inst.modelMatrix, mask: desc.mask)
                 descPtr[i] = desc
-                dataPtr[i] = Self.rtInstanceRow(inst, normalBase: Float(s.normalBase))
+                dataPtr[i] = Self.rtInstanceRow(inst, normalBase: Float(s.normalBase),
+                                                sliceGlow: emissionSliceBounceColors)
             }
         }
         // (c2) Curve-set instance descriptors (#60 item 7) — one per set,
@@ -485,7 +486,8 @@ extension IlluminatoramaRenderer {
                 // second frame after a rebuild every re-shaded secondary hit lost its
                 // texture and its light masking. `normalBase` is topology, so it comes
                 // back out of the row.
-                dataPtr[i] = Self.rtInstanceRow(inst, normalBase: dataPtr[i].albedoTriBase.w)
+                dataPtr[i] = Self.rtInstanceRow(inst, normalBase: dataPtr[i].albedoTriBase.w,
+                                                sliceGlow: emissionSliceBounceColors)
             }
         }
         // Glass instances [rtGlassInstanceBase, …): refresh transform + normal +

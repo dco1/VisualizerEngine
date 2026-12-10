@@ -318,7 +318,14 @@ extension IlluminatoramaRenderer {
     /// `normalBase` is the instance's offset into the concatenated `objNormal` /
     /// `objUV`, which is topology (fixed at rebuild), so the refit passes back the
     /// value already in the row.
-    static func rtInstanceRow(_ inst: IlluminatoramaInstance, normalBase: Float) -> RTInstanceData {
+    static func rtInstanceRow(_ inst: IlluminatoramaInstance, normalBase: Float,
+                              sliceGlow: [Int32: SIMD3<Float>] = [:]) -> RTInstanceData {
+        // The glow a secondary ray collects: the scalar, plus a textured glow's mean where the host
+        // has declared one (`emissionSliceBounceColors`).
+        var glow = inst.emission
+        if inst.emissionTextureSlice >= 0, let mean = sliceGlow[inst.emissionTextureSlice] {
+            glow += mean * inst.emissionIntensity
+        }
         var c0 = inst.normalMatrix.columns.0, c1 = inst.normalMatrix.columns.1
         var c2 = inst.normalMatrix.columns.2
         c0.w = Float(inst.albedoTextureSlice + 1)
@@ -333,7 +340,7 @@ extension IlluminatoramaRenderer {
         return RTInstanceData(nrm0: c0, nrm1: c1, nrm2: c2,
                               albedoTriBase: SIMD4(inst.albedo, normalBase),
                               emissionPad: SIMD4(inst.rtExclude == IlluminatoramaInstance.rtGlowCountedByLight
-                                                    ? -inst.emission : inst.emission, rtPackBaseLane(inst)))
+                                                    ? -glow : glow, rtPackBaseLane(inst)))
     }
 
     /// DH-1301 — the base layer's lane: metalness + roughness (`rtPackMaterialLane`), or, for a PURE

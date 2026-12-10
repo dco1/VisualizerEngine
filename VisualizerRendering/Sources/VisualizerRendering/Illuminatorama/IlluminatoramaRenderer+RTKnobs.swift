@@ -91,5 +91,6 @@ extension IlluminatoramaRenderer {
     public var svgfSigmaZ: Float { get { kRT.svgfSigmaZ } set { kRT.svgfSigmaZ = newValue } _modify { yield &kRT.svgfSigmaZ } }
     public var svgfSigmaN: Float { get { kRT.svgfSigmaN } set { kRT.svgfSigmaN = newValue } _modify { yield &kRT.svgfSigmaN } }
     public var svgfLumFloor: Float { get { kRT.svgfLumFloor } set { kRT.svgfLumFloor = newValue } _modify { yield &kRT.svgfLumFloor } }
+    public var emissionSliceBounceColors: [Int32: SIMD3<Float>] { get { kRT.emissionSliceBounceColors } set { kRT.emissionSliceBounceColors = newValue } _modify { yield &kRT.emissionSliceBounceColors } }
     public internal(set) var rtStaleBLASReuseCount: Int { get { kRT.rtStaleBLASReuseCount } set { kRT.rtStaleBLASReuseCount = newValue } _modify { yield &kRT.rtStaleBLASReuseCount } }
 }

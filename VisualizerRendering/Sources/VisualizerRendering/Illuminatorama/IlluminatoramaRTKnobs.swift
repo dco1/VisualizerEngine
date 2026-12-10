@@ -533,4 +533,9 @@ final class RTKnobs {
     /// impossible while entries own their meshes, and gated at 0 by
     /// `RTMeshCacheIdentityTests`, which is what proved this was happening.
     var rtStaleBLASReuseCount = 0
+    /// What a secondary ray sees of a TEXTURE-driven glow, keyed by `emissionTextureSlice`: the
+    /// texture's mean linear colour, scaled per instance by `emissionIntensity`. Secondary rays do
+    /// not sample the emission texture, so without an entry here such a surface lights nothing and
+    /// is dark in reflections. Empty (the default) is byte-identical.
+    var emissionSliceBounceColors: [Int32: SIMD3<Float>] = [:]
 }
