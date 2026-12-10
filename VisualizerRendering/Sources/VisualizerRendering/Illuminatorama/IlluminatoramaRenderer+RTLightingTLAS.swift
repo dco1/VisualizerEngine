@@ -109,8 +109,17 @@ extension IlluminatoramaRenderer {
         // a zero-strength AO never builds a TLAS for nothing.
         let aoRT = rtaoEnabled && rtaoIntensity > 0 && rtTLASForReflections && rtEnabled
             && !gbs.meshGroups.isEmpty && !instances.isEmpty
-        guard rtTLASSupported, (extractedRT || hasGlass || reflectionsRT || sunShadowRT || aoRT) else {
+        // Sixth trigger (Daydream DH-1567): the live GI probe grid traces the TLAS from its own small
+        // compute pass, on a frame where nothing else traces. Glass-arm caps, like the three above.
+        let liveGIRT = liveGIWanted && !gbs.meshGroups.isEmpty && !instances.isEmpty
+        guard rtTLASSupported, (extractedRT || hasGlass || reflectionsRT || sunShadowRT || aoRT || liveGIRT) else {
             rts.rtTLASActive = false; return }
+        // …and when it is the ONLY client, the TLAS follows the scene at the grid's pace, not the
+        // frame's: while instances are still moving (a drag, an edit) nothing is rebuilt or refit and
+        // nothing traces; the probes hold their light until the scene has settled.
+        if liveGIRT && !(extractedRT || hasGlass || reflectionsRT || sunShadowRT || aoRT) {
+            if liveGIDefersTLASSync() { rts.rtTLASActive = false; return }
+        }
         // Curve primitives (#60 item 7): adopt registry changes BEFORE the
         // topology hash, so a registration/unregistration lands as a rebuild.
         syncCurveRegistry()
@@ -228,6 +237,7 @@ extension IlluminatoramaRenderer {
             if swapShaped { rts.rtLastSwapRebuildMs = rts.rtLastRebuildMs }
             rts.rtTLASTopologyHash = topo
             rts.rtTLASBuiltCurveVersion = rts.rtCurveSyncVersion
+            if liveGIRT { lgi.framesSinceSync = 0; lgi.status.tlasSyncs += 1; liveGINoteChange() }
         } else {
             rts.rtConsecutiveRebuilds = 0   // stable topology this frame → reset
             // DH-0622 — cards otherwise bake only in `rebuildRTAccel`, i.e. on a topology change,
@@ -250,8 +260,10 @@ extension IlluminatoramaRenderer {
             if gbs.instanceStableFrames >= 1, gls.glassStableFrames >= 1,
                rts.rtCurveSets.isEmpty, !rts.rtHasDeformingBLAS, rts.rtTLASActive {
                 staticSkipStats.tlasRefitsSkipped += 1
+                if liveGIRT { lgi.framesSinceSync = 0 }
                 return
             }
+            if liveGIRT { lgi.framesSinceSync = 0; lgi.status.tlasSyncs += 1; liveGINoteChange() }
             // Phase B — re-fit deforming BLASes from this frame's live vertices
             // BEFORE the TLAS refit so the RT passes trace current geometry.
             refitDeformingBLAS(cb)

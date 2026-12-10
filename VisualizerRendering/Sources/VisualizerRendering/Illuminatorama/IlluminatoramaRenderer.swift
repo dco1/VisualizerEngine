@@ -111,6 +111,8 @@ public final class IlluminatoramaRenderer {
     let kRT = RTKnobs()
     let kMisc = MiscKnobs()
     let kGI = GIKnobs()
+    /// Daydream DH-1567 — the live GI probe grid (`IlluminatoramaRenderer+LiveGI.swift`).
+    let lgi = LiveGIState()
     let kLens = LensKnobs()
     let kGlass = GlassKnobs()
 

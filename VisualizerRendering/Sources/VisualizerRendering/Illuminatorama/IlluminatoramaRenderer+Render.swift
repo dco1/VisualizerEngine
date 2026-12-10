@@ -278,6 +278,8 @@ extension IlluminatoramaRenderer {
         // Sets `rtTLASActive` → trace the instance AS; otherwise fall back to
         // the primitive-AS soup / room path. No-op unless extraction RT is on.
         updateRTAccel(cb)
+        // Daydream DH-1567 — re-trace this frame's slice of the live GI probe grid. No-op unless enabled.
+        encodeLiveGIUpdate(cb)
         // Hardware RT sun lighting (soft shadows + 1-bounce GI), added into the
         // HDR composite before particles / TAA / bloom. No-op unless enabled.
         //

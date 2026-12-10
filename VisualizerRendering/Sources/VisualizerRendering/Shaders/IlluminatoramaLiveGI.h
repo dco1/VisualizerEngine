@@ -1,0 +1,79 @@
+// Daydream DH-1567 — LIVE GI: a world-space probe grid of INTERREFLECTED light, updated a little every
+// frame, read by the deferred lighting kernel on interior fragments.
+//
+// What a probe holds: the light that reaches its point after at least ONE bounce off the room — never
+// the sky or a lamp seen directly (the deferred pass already lights a pixel with its sun, its lamps and
+// its window apertures; adding them again here would count them twice). As a function of direction it
+// is kept to first order: the mean over the sphere, and the mean weighted by the direction's x, y, z.
+// With L(ω) ≈ a + b·ω (a = mean L, b = 3·mean(L ω)) the cosine-weighted hemisphere integral about a
+// normal n is  (1/π)∫ L max(0, n·ω) dω = a + (2/3) b·n = mean + 2·(dir · n).
+//
+// Leaks: a grid knows nothing of walls. Two tests keep a probe's light on its own side of one —
+//   • the probe's ROOM MASK (the light-layer bits of the surfaces it sees most) must meet the
+//     fragment's own light-layer bits, and
+//   • the probe must stand IN FRONT of the fragment's surface plane.
+// A probe buried in a wall or a sofa (its rays strike back faces) has mask 0 and lights nothing.
+#ifndef ILLUMINATORAMA_LIVE_GI_H
+#define ILLUMINATORAMA_LIVE_GI_H
+
+#include <metal_stdlib>
+using namespace metal;
+
+/// One probe. Mirror of Swift `IlluminatoramaLiveGIProbe` (64 bytes).
+struct LiveGIProbe {
+    float4 mean;   // rgb = mean interreflected radiance over the sphere; w = the room mask (a bit-cast uint)
+    float4 dirX;   // rgb = mean(L · ω.x); w = updates folded in (0 ⇒ never traced)
+    float4 dirY;   // rgb = mean(L · ω.y); w = the update's sun heat per direction cell (a bit-cast uint)
+    float4 dirZ;   // rgb = mean(L · ω.z); w = updates of the sun's share folded in
+};
+
+/// The grid. Mirror of Swift `IlluminatoramaLiveGIGrid` (48 bytes).
+struct LiveGIGrid {
+    float4 originSpacing;   // xyz = world position of probe (0,0,0); w = metres between probes
+    uint4  dimsEnabled;     // xyz = probes per axis; w = 1 when the grid is live (0 ⇒ never read)
+    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = spare; w = spare
+};
+
+/// The interreflected light arriving at `P` on a surface facing `N` — rgb as E/π (what `albedo ×` wants),
+/// a = how much of the lookup the grid could answer (0 ⇒ no usable probe: the caller adds nothing).
+static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g,
+                                  float3 P, float3 N, uint layerBits)
+{
+    float spacing = g.originSpacing.w;
+    float3 q = (P - g.originSpacing.xyz) / spacing;
+    float3 f = floor(q);
+    float3 t = q - f;
+    int3 base = int3(f);
+    int3 dims = int3(g.dimsEnabled.xyz);
+    float3 sum = float3(0.0);
+    float wSum = 0.0, support = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        int3 o = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+        int3 c = base + o;
+        if (any(c < int3(0)) || any(c >= dims)) continue;
+        float3 tw = mix(1.0 - t, t, float3(o));
+        float w = tw.x * tw.y * tw.z;
+        if (w <= 1e-5) continue;
+        LiveGIProbe p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
+        if (p.dirX.w < g.params.y) continue;                              // not traced enough yet
+        if ((as_type<uint>(p.mean.w) & layerBits) == 0u) continue;        // another room's, or buried
+        // In front of this surface's plane, and counted more the more squarely it stands there: a probe
+        // level with the surface sees half of what the surface cannot.
+        float ahead = dot(float3(c) - q, N);                              // in grid cells
+        if (ahead < -0.02) continue;
+        float facing = 0.25 + 0.75 * saturate(ahead * 2.0);
+        float3 e = p.mean.xyz + 2.0 * (p.dirX.xyz * N.x + p.dirY.xyz * N.y + p.dirZ.xyz * N.z);
+        // First-order ringing: opposite a strong source the fit dips under zero; no light is negative,
+        // and a surface never gets less than a share of the probe's mean.
+        e = max(e, p.mean.xyz * 0.15);
+        sum += e * (w * facing);
+        wSum += w * facing;
+        support += w;
+    }
+    if (wSum <= 1e-5) return float4(0.0);
+    // A lookup most of whose corners were refused still answers in full (renormalised) once a fifth of
+    // its weight is there; under that it fades out rather than extrapolate one far corner.
+    return float4(sum / wSum, saturate(support * 5.0));
+}
+
+#endif

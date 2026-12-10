@@ -440,8 +440,11 @@ extension IlluminatoramaRenderer {
         extendedGBufferActive = extendedGBufferEnabled && ensureExtendedGBufferResources()
         if !extendedGBufferEnabled, gbs.gbufferMaterial != nil { gbs.gbufferMaterial = nil }   // the lane left: give the memory back
         u.extendedGBuffer = extendedGBufferActive ? 1 : 0
+        prepareLiveGIFrame()   // DH-1567 — the grid this frame's lighting reads
         gbs.leanMasks = leanLightingEnabled
-            ? SIMD2(u.shadowEnabled, Self.leanFeatureMask(u, materials: leanLightingMaterials)) : nil
+            ? SIMD2(u.shadowEnabled, Self.leanFeatureMask(u, materials: leanLightingMaterials)
+                                     | (liveGIReadable ? 1 << 13 : 0))   // `kLFLiveGI`
+            : nil
         memcpy(frameUniformBuffer.contents(), &u, MemoryLayout<IlluminatoramaFrameUniforms>.stride)
     }
 

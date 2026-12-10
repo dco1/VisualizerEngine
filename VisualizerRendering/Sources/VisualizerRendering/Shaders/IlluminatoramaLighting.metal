@@ -14,6 +14,7 @@
 // (`coneSample`) plus <metal_raytracing>; the non-RT variant dead-strips the
 // whole path at pipeline-specialization time.
 #include "IlluminatoramaSecondary.h"
+#include "IlluminatoramaLiveGI.h"   // Daydream DH-1567 — the live GI probe grid
 // DH-1014 — the layered BSDF's energy bookkeeping (multiscatter, the diffuse base's share,
 // the sheen LUT) and the cloth-sheen lobe itself, shared with the DFG bake + the RT kernel.
 #include "IlluminatoramaBSDF.h"
@@ -1505,6 +1506,7 @@ constant uint kLightingFeat = is_function_constant_defined(kLightingFeatureMaskF
 #define kLFLeafScene    (1u << 10)   // leafTransmittanceRatio > 0 || leafTransmission > 0
 #define kLFPlushScene   (1u << 11)   // plushTransmission > 0 || plushSheen > 0
 #define kLFShadeScene   (1u << 12)   // shadeTransmission > 0
+#define kLFLiveGI       (1u << 13)   // the live GI probe grid is on (DH-1567)
 // Material bits (the host declares which G-buffer material classes its scene draws):
 #define kLFHair         (1u << 16)   // hair-tagged fibres
 #define kLFAniso        (1u << 17)   // brushed / grained anisotropy (normalRoughness.a > 1)
@@ -1594,6 +1596,10 @@ kernel void illumi_lighting(
     // Daydream DH-1462 — the cloud deck's sun transmittance (IlluminatoramaCloudShadow.h); the
     // disabled 8-float dummy when off, so every lookup is 1.
     const device float*                     cloudShadow     [[buffer(11)]],
+    // Daydream DH-1567 — the live GI probe grid (IlluminatoramaLiveGI.h): interreflected light for interior
+    // fragments. `liveGI.dimsEnabled.w` 0 ⇒ never read (the host binds a one-probe stand-in).
+    constant LiveGIGrid&                    liveGI          [[buffer(14)]],
+    const device LiveGIProbe*               liveGIProbes    [[buffer(15)]],
     // The defocus shading-rate tile map (least |CoC| of each 16×16 tile's geometry) — exists only in
     // the coarse / skip variants (`kLightingShadingRate`), which the host binds it for.
     texture2d<float, access::read>          rateTiles       [[texture(24), function_constant(kLightingShadingRate)]],
@@ -2422,6 +2428,8 @@ kernel void illumi_lighting(
     float3 aovEnvDiffuse = float3(0.0), aovCoatEnv = float3(0.0);
     float  baseAttenForAOV = 1.0;                                   // the clearcoat's base attenuation, if any
     float  aovAirT = 1.0; float3 aovAirlight = float3(0.0);         // aerial perspective's transmittance + airlight
+    // DH-1567 — the diffuse base's weight, for the live GI below (the IBL branch refines it).
+    float3 giKD = float3(1.0 - metallic);
     if (kLightingIBLEnabled) {  // function_constant(0)
         constexpr sampler cubeSampler(filter::linear, mip_filter::linear);
 
@@ -2575,6 +2583,7 @@ kernel void illumi_lighting(
             band *= apBandFactor * (roomOwn ? 1.0 : roomBandGain);
             irradianceSat = mix(irradianceSat, band, interiorBandW);
         }
+        giKD = kD;
         float3 diffuseIBL = kD * irradianceSat * albedo;
         // Signack S5 — the SKY behind a leaf, through it: τ × the outdoor irradiance along −N, with
         // the same AO / interior / intensity factors as the diffuse lobe (see the LIMITS note in
@@ -2764,6 +2773,15 @@ kernel void illumi_lighting(
         indirect -= dbgDiffuseIBL + dbgAmbient;
         dbgDiffuseIBL = float3(0.0);
         dbgAmbient = float3(0.0);
+    }
+
+    // Daydream DH-1567 — LIVE GI: the room's own interreflected light, from the probe grid, where the
+    // host's stand-in fill used to be. Real radiance (not × `iblIntensity`), under the same AO.
+    if (lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && interiorFrag) {
+        float4 gi = liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
+        float3 giDiffuse = giKD * albedo * gi.rgb * (ao * gi.a * liveGI.params.x);
+        indirect += giDiffuse;
+        dbgDiffuseIBL += giDiffuse;
     }
 
     // Issue #65 — fold the indirect DIFFUSE (diffuse-IBL irradiance + ambient
