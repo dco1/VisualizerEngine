@@ -54,6 +54,7 @@ struct IlluminatoramaLiveGIUpdateUniforms {
     var trace: SIMD4<Float> = .zero
     var masks: SIMD4<UInt32> = .zero
     var misc: SIMD4<UInt32> = .zero
+    var lamps: SIMD4<UInt32> = .zero
 }
 
 /// What the grid is doing, for a host's instruments and gates.
@@ -85,7 +86,7 @@ final class LiveGIState {
     var bounds: (min: SIMD3<Float>, max: SIMD3<Float>)?
     var spacing: Float = 0.5
     var maxProbes = 48_000
-    var probesPerFrame = 512
+    var probesPerFrame = 448
     var restProbesPerFrame = 384
     var restInterval = 4
     var extraRays = 16
@@ -103,8 +104,18 @@ final class LiveGIState {
     var syncStableFrames = 12
     var maxSyncInterval = Int.max
 
-    var pointRooms: [UInt32] = []
-    var pointLightCopies: [MTLBuffer] = []
+    /// A lamp's first bounce (see the shader): visibility rays per probe to the points the lamps lit,
+    /// and the most such points an update traces (rays per lamp = this over the lamp count, 1…16).
+    var lampConnections = 8
+    var maxLampPoints = 256
+    /// Two sets of lit points: the one this update's lamp rays write, and the last update's, which
+    /// this update's probes connect to (`lampFlip` says which is which).
+    var lampPoints: [MTLBuffer] = []
+    var lampFlip = 0
+    var lampPointsReady = 0
+    var lampPointLayout: (lamps: Int, raysPerLamp: Int) = (0, 0)
+    var pickPipeline: MTLComputePipelineState?
+    var picks: MTLBuffer?
 
     var probes: MTLBuffer?
     var standIn: MTLBuffer?
@@ -182,14 +193,8 @@ extension IlluminatoramaRenderer {
     public var liveGIMinUpdates: Int { get { lgi.minUpdates } set { lgi.minUpdates = max(1, newValue) } }
     /// Luminance cap on one ray's radiance (0 = none): a ray into a sun patch is the grid's noise.
     public var liveGIRadianceClamp: Float { get { lgi.radianceClamp } set { lgi.radianceClamp = max(0, newValue) } }
-    /// The room each point light STANDS in, by its index in `pointLights` (0 or missing ⇒ the light's
-    /// own `layerMask`). A probe ray's hit takes its lamps unshadowed, so the room mask is the only
-    /// thing keeping a lamp out of the room behind a wall — and a host that shadow-maps a point light
-    /// resets that mask to all rooms (the cube is its occluder in the deferred pass). Measured in
-    /// Daydream (`testPointLightCubemapShadow`): a candle's bounce lit the room behind a solid wall.
-    /// With this the grid holds such a light to its own room; what it sends through a doorway still
-    /// arrives, as the bounce of the surfaces it lights.
-    public var liveGIPointLightRooms: [UInt32] { get { lgi.pointRooms } set { lgi.pointRooms = newValue } }
+    /// Visibility rays per probe to the points the lamps lit (0 ⇒ lamps reach the grid not at all).
+    public var liveGILampConnections: Int { get { lgi.lampConnections } set { lgi.lampConnections = max(0, min(32, newValue)) } }
     /// Shadow rays per window aperture at a probe ray's hit (0 ⇒ unoccluded).
     public var liveGIAreaShadowRays: Int { get { lgi.areaShadowRays } set { lgi.areaShadowRays = max(0, min(4, newValue)) } }
     /// Frames the scene must hold before the TLAS is synced for the grid, and the longest it waits
@@ -205,6 +210,7 @@ extension IlluminatoramaRenderer {
         lgi.cursor = 0
         lgi.liveCount = 0
         lgi.census = true
+        lgi.lampPointsReady = 0
         lgi.sweepsSinceSun = 0; lgi.sweepsSinceLights = 0; lgi.sweepsSinceScene = 0
         lgi.status.sweeps = 0; lgi.status.updates = 0; lgi.status.tlasSyncs = 0; lgi.status.deferredFrames = 0
         lgi.status.liveProbes = 0; lgi.status.changes = 0; lgi.status.raysLastFrame = 0
@@ -390,43 +396,36 @@ extension IlluminatoramaRenderer {
         lgi.status.liveProbes = n
     }
 
-    /// The frame's point lights with every all-rooms light the host gave a room held to it
-    /// (`liveGIPointLightRooms`); nil when none needs it and the frame's own buffer serves.
-    func liveGIPointLights() -> MTLBuffer? {
-        guard !pointLights.isEmpty, !lgi.pointRooms.isEmpty else { return nil }
-        var lights = pointLights
-        var held = false
-        for i in lights.indices where i < lgi.pointRooms.count && lgi.pointRooms[i] != 0
-            && lights[i].layerMask == 0xFFFF_FFFF {
-            lights[i].layerMask = lgi.pointRooms[i]
-            held = true
+    /// INSTRUMENT — what the last update's lamp rays found, per lamp (point lights first, then spots):
+    /// how many of its rays lit a room surface, and how far away on average. A lamp that reads 0 of n
+    /// sends the grid nothing — its rays end in its own housing, or leave the house. Read after the
+    /// frame has completed (a blocking render); the buffer is the GPU's own.
+    public func liveGILampCensus() -> [(lamp: Int, rays: Int, lit: Int, meanDistance: Float)] {
+        guard lgi.lampPoints.count == 2, lgi.lampPointLayout.lamps > 0 else { return [] }
+        let buf = lgi.lampPoints[lgi.lampFlip]                        // the set the last update wrote
+        let (lamps, per) = lgi.lampPointLayout
+        let words = buf.contents().bindMemory(to: Float.self, capacity: lamps * per * 12)
+        let bits = buf.contents().bindMemory(to: UInt32.self, capacity: lamps * per * 12)
+        return (0..<lamps).map { l in
+            let origin = l < pointLights.count ? pointLights[l].position
+                : spotLights[min(l - pointLights.count, spotLights.count - 1)].position
+            var lit = 0, sum: Float = 0
+            for k in 0..<per {
+                let o = (l * per + k) * 12
+                guard bits[o + 3] != 0 else { continue }
+                lit += 1
+                sum += simd_distance(SIMD3(words[o], words[o + 1], words[o + 2]), origin)
+            }
+            return (l, per, lit, lit > 0 ? sum / Float(lit) : 0)
         }
-        guard held else { return nil }
-        // One copy per frame-ring slot: a frame still on the GPU keeps the lights it was given.
-        let slot = lts.frameRingIndex
-        let bytes = MemoryLayout<IlluminatoramaPointLight>.stride * lights.count
-        while lgi.pointLightCopies.count <= slot {
-            guard let b = device.makeBuffer(length: max(bytes, 4096), options: .storageModeShared) else { return nil }
-            b.label = "Illuminatorama.liveGI.pointLights"
-            lgi.pointLightCopies.append(b)
-        }
-        if lgi.pointLightCopies[slot].length < bytes {
-            guard let b = device.makeBuffer(length: bytes, options: .storageModeShared) else { return nil }
-            b.label = "Illuminatorama.liveGI.pointLights"
-            lgi.pointLightCopies[slot] = b
-        }
-        lights.withUnsafeBufferPointer { src in
-            if let base = src.baseAddress { memcpy(lgi.pointLightCopies[slot].contents(), base, bytes) }
-        }
-        return lgi.pointLightCopies[slot]
     }
 
     /// Re-trace this frame's slice of the grid. After `updateRTAccel`; no-op without a live TLAS.
     func encodeLiveGIUpdate(_ cb: MTLCommandBuffer) {
         guard liveGIReadable, rts.rtTLASActive, let tlas = rts.rtTLAS, let probes = lgi.probes, let sunParts = lgi.sunParts,
               let instData = rts.rtInstanceDataBuffer, let objN = rts.rtObjNormalBuffer else { return }
-        if lgi.tracePipeline == nil || lgi.resolvePipeline == nil {
-            // Two kernels, compiled once: off the frame when a runloop can land them, blocking where none can.
+        if lgi.tracePipeline == nil || lgi.resolvePipeline == nil || lgi.pickPipeline == nil {
+            // Three kernels, compiled once: off the frame when a runloop can land them, blocking where none can.
             func make(_ name: String) -> MTLComputePipelineState? {
                 blockingLightingCompile
                     ? engine.pipelineCache.pipelineState(name: name, device: device)
@@ -435,8 +434,9 @@ extension IlluminatoramaRenderer {
             }
             if lgi.tracePipeline == nil { lgi.tracePipeline = make("illumi_live_gi_trace") }
             if lgi.resolvePipeline == nil { lgi.resolvePipeline = make("illumi_live_gi_resolve") }
+            if lgi.pickPipeline == nil { lgi.pickPipeline = make("illumi_live_gi_pick") }
         }
-        guard let trace = lgi.tracePipeline, let resolve = lgi.resolvePipeline else { return }
+        guard let trace = lgi.tracePipeline, let resolve = lgi.resolvePipeline, let pickKernel = lgi.pickPipeline else { return }
         if lgi.liveCount == 0 { rebuildLiveGIList() }
         guard lgi.liveCount > 0, let list = lgi.liveList else { return }
         liveGINoteLightingChanges()
@@ -447,7 +447,27 @@ extension IlluminatoramaRenderer {
         if !following && Int(lgi.frameSeed) % lgi.restInterval != 0 { lgi.status.raysLastFrame = 0; return }
         let rays = 16 + lgi.extraRays
         let slice = min(lgi.liveCount, following ? lgi.probesPerFrame : lgi.restProbesPerFrame)
-        let resultBytes = slice * rays * 32
+        // The lamps: a few rays each (fewer as they multiply), and every probe's connections to what they lit.
+        let lampCount = glassHitLocalLightsEnabled ? min(pointLights.count + spotLights.count, lgi.maxLampPoints) : 0
+        let raysPerLamp = lampCount > 0 ? max(1, min(16, lgi.maxLampPoints / lampCount)) : 0
+        let lampPointCount = lampCount * raysPerLamp
+        // Connections are to the points the LAST update lit (this update's are traced beside the probes).
+        let connectTo = lgi.lampPointsReady
+        let connections = connectTo > 0 ? lgi.lampConnections : 0
+        while lgi.lampPoints.count < 2 {
+            guard let b = device.makeBuffer(length: lgi.maxLampPoints * 48, options: .storageModeShared) else { return }
+            b.label = "Illuminatorama.liveGI.lampPoints"
+            lgi.lampPoints.append(b)
+        }
+        let lampsLast = lgi.lampPoints[lgi.lampFlip], lampsNow = lgi.lampPoints[1 - lgi.lampFlip]
+        let pickBytes = max(8, slice * connections * 8)
+        if (lgi.picks?.length ?? 0) < pickBytes {
+            lgi.picks = device.makeBuffer(length: pickBytes, options: .storageModePrivate)
+            lgi.picks?.label = "Illuminatorama.liveGI.picks"
+        }
+        guard let picks = lgi.picks else { return }
+        let per = rays + connections
+        let resultBytes = slice * per * 32
         if (lgi.rayResults?.length ?? 0) < resultBytes {
             lgi.rayResults = device.makeBuffer(length: resultBytes, options: .storageModePrivate)
             lgi.rayResults?.label = "Illuminatorama.liveGI.rays"
@@ -469,10 +489,11 @@ extension IlluminatoramaRenderer {
         let sunMemory = lgi.sweepsSinceSun < lgi.followSweeps ? lgi.sunFollowMemory
             : lgi.sweepsSinceScene < lgi.followSweeps ? lgi.sceneFollowMemory : lgi.memory
         u.misc = SIMD4(UInt32(lgi.liveCount), lgi.census ? 1 : 0, UInt32(restMemory), UInt32(min(sunMemory, lgi.memory)))
+        u.lamps = SIMD4(UInt32(connections), UInt32(connectTo), UInt32(raysPerLamp), UInt32(lampPointCount))
+        lgi.lampPointLayout = (lampCount, raysPerLamp)
 
         guard let enc = timedComputeEncoder(cb, "liveGI") else { return }
         enc.label = "Illuminatorama.liveGI.update"
-        enc.setComputePipelineState(trace)
         enc.setAccelerationStructure(tlas, bufferIndex: 0)
         enc.setBuffer(instData, offset: 0, index: 1)
         enc.setBuffer(objN, offset: 0, index: 2)
@@ -480,13 +501,16 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(probes, offset: 0, index: 4)
         enc.setBuffer(rts.rtObjUVBuffer ?? instData, offset: 0, index: 5)
         enc.setBuffer(albedoAtlas.uvScaleBuffer, offset: 0, index: 6)
-        enc.setBuffer(liveGIPointLights() ?? pointLightBuffer, offset: 0, index: 7)
+        enc.setBuffer(pointLightBuffer, offset: 0, index: 7)
         enc.setBuffer(spotLightBuffer, offset: 0, index: 8)
         enc.setBuffer(areaCount > 0 ? areaLightBuffer : instData, offset: 0, index: 9)
         enc.setBuffer(shd.spotProfileBuffer, offset: 0, index: 10)
         enc.setBuffer(cloudShadowBinding, offset: 0, index: 11)
         enc.setBuffer(list, offset: 0, index: 12)
         enc.setBuffer(results, offset: 0, index: 13)
+        enc.setBuffer(lampsLast, offset: 0, index: 15)
+        enc.setBuffer(picks, offset: 0, index: 16)
+        enc.setBuffer(lampsNow, offset: 0, index: 17)
         enc.setTexture(ibls.irradianceCube, index: 0)
         enc.setTexture(albedoAtlas.texture, index: 1)
         for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
@@ -497,7 +521,14 @@ extension IlluminatoramaRenderer {
             enc.dispatchThreadgroups(MTLSize(width: (threads + w - 1) / w, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
         }
-        dispatch(trace, slice * rays)
+        if connections > 0 {
+            enc.setComputePipelineState(pickKernel)
+            dispatch(pickKernel, slice)
+        }
+        enc.setComputePipelineState(trace)
+        dispatch(trace, slice * per + lampPointCount)
+        lgi.lampFlip = 1 - lgi.lampFlip
+        lgi.lampPointsReady = lampPointCount
         enc.setComputePipelineState(resolve)
         enc.setBuffer(sunParts, offset: 0, index: 14)
         dispatch(resolve, slice)
@@ -512,6 +543,6 @@ extension IlluminatoramaRenderer {
             rebuildLiveGIList()
         }
         lgi.status.updates += 1
-        lgi.status.raysLastFrame = slice * rays
+        lgi.status.raysLastFrame = slice * per + lampPointCount
     }
 }

@@ -39,7 +39,23 @@ using namespace raytracing;
 //     `misc.w` updates: the host shortens the one a change touches — a lamp switched on shortens the
 //     lamps' memory and leaves the sun's alone — and lets both grow long while nothing changes.
 
-/// Mirror of Swift `IlluminatoramaLiveGIUpdateUniforms` (160 bytes).
+//
+// A LAMP IS THE OTHER NOISE, and the same answer would not do. A lamp's pool is a square metre of floor a
+// hundred times brighter than the room: a probe's sixteen rays find it or miss it, and a grid filling from
+// nothing showed it as half-metre blotches for seconds (Daydream's 4000 Sunset at night: a red patch on the
+// wall above the television). So a lamp's FIRST bounce is not left to the probe's rays at all:
+//   • `liveGILampRay` fires a few rays from every lamp out of its own opening each update and records
+//     where they land and what leaves there (a lit point: position, normal, the light it sends on).
+//   • every probe then CONNECTS to `lamps.x` of those points with one visibility ray each, picked
+//     (`illumi_live_gi_pick`, once per probe) in proportion to what each would deliver unoccluded — so the only thing left to chance is whether the
+//     point is in view, and every probe that frame works from the same points: its neighbours' errors are
+//     its own, which is a smooth field, not a blotchy one.
+//   • and the hits of a probe's own rays take NO lamp (their counts are zero in the shade below): the
+//     lamp's first bounce is counted once, here, and its later bounces ride the grid as before.
+// A lamp ray is a traced ray, so a lamp behind a solid wall lights nothing through it — the unshadowed
+// lamp fill at a hit needed a room mask to say so, and a shadow-mapped candle had none.
+
+/// Mirror of Swift `IlluminatoramaLiveGIUpdateUniforms` (176 bytes).
 struct LiveGIUpdateUniforms {
     LiveGIGrid grid;
     float4 sunDir;      // xyz = toward the sun; w = spare
@@ -49,7 +65,23 @@ struct LiveGIUpdateUniforms {
     float4 trace;       // x = max ray distance (m), y = spare, z = radiance clamp (luma), w = diffuse roughness on
     uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
     uint4  misc;        // x = live-list length, y = 1 on a census sweep, z = memory (updates remembered) of all but the sun, w = of the sun
+    uint4  lamps;       // x = connections per probe, y = lit points to connect to (the last update's), z = rays per lamp, w = lamp rays this update
 };
+
+/// One point a lamp's ray lit (48 bytes). `power` is what the patch the ray stands for sends on, per
+/// steradian·m² toward a receiver: albedo/π × the lamp's intensity down that ray × the solid angle the
+/// ray stands for — so a probe at distance d, seeing it at cosine c, receives `power · c / d²`.
+struct LiveGILampPoint {
+    packed_float3 P;      uint bits;      // the room bits of the surface; 0 ⇒ the ray lit nothing
+    packed_float3 N;      float luma;     // luma of `power`
+    packed_float3 power;  float spare;
+};
+// A lamp's ray passes through the lamp's OWN glowing parts (its shade, its globe, its flame: the instances
+// whose glow the light already delivers) and stops at anything else. A fixed gap — the path lane's shadow
+// ray stops 25 cm short of a lamp — would not do from this end: a candle stands 15 cm off the floor, and
+// two fifths of what it sends down lands inside that gap (measured: its room read a quarter dark).
+constant float kLiveGILampGap = 0.01;
+constant uint  kLiveGILampHops = 4u;
 
 /// One ray's answer, trace → resolve (32 bytes).
 struct LiveGIRay {
@@ -114,6 +146,203 @@ static inline float3 liveGIBinDirection(uint bin, float2 j) {
     return float3(r * cos(phi), z, r * sin(phi));
 }
 
+/// What lit point `v` would deliver to a probe at `P` with nothing in the way: `power · cos / d²`, the
+/// distance held to half a probe spacing (a point at a probe's elbow is one sample of a patch, not a
+/// singularity). `w` is the pick weight: its luma, quartered for a point in a room the probe is not in
+/// (probably behind a wall — still picked, or a doorway's light would never be found).
+static inline float3 liveGILampTerm(LiveGILampPoint v, float3 P, float minD2, uint mask, thread float& w, thread float3& dir) {
+    w = 0.0;
+    if (v.bits == 0u) return float3(0.0);
+    float3 to = float3(v.P) - P;
+    float d2 = dot(to, to);
+    dir = to * rsqrt(max(d2, 1e-8));
+    float c = -dot(float3(v.N), dir);
+    if (c <= 0.0) return float3(0.0);
+    float g = c / max(d2, minD2);
+    w = v.luma * g * ((v.bits & mask) != 0u ? 1.0 : 0.25);
+    return float3(v.power) * g;
+}
+
+/// One connection a probe will make this update (8 bytes): which lit point, and what its term is scaled by
+/// — (total / its pick weight) / (connections · 4π). `index` past the count ⇒ none.
+struct LiveGIPick { uint index; float scale; };
+
+/// THE PICKS — one thread per probe: its `lamps.x` connections, drawn in proportion to what each lit point
+/// would deliver unoccluded (stratified: connection j takes the j-th slice of the total). Done once per
+/// probe, here, and not once per ray: with 234 lit points and 16 connections that walk, repeated in every
+/// ray's thread, cost more than the rays did (the update went from 1.0 to 2.0 ms on an M1 Max).
+kernel void illumi_live_gi_pick(
+    constant LiveGIUpdateUniforms&         u             [[buffer(3)]],
+    const device LiveGIProbe*              probes        [[buffer(4)]],
+    const device uint*                     liveList      [[buffer(12)]],
+    const device LiveGILampPoint*          lampPoints    [[buffer(15)]],
+    device LiveGIPick*                     picks         [[buffer(16)]],
+    uint slot [[thread_position_in_grid]])
+{
+    if (slot >= u.update.y) return;
+    uint count = u.lamps.y, K = u.lamps.x;
+    for (uint j = 0u; j < K; ++j) { picks[slot * K + j].index = 0xFFFFFFFFu; picks[slot * K + j].scale = 0.0; }
+    if (count == 0u || K == 0u) return;
+    uint idx = liveGIProbeIndex(liveList, u, slot);
+    uint3 dims = u.grid.dimsEnabled.xyz;
+    uint3 c = uint3(idx % dims.x, (idx / dims.x) % dims.y, idx / (dims.x * dims.y));
+    float3 P = u.grid.originSpacing.xyz + float3(c) * u.grid.originSpacing.w;
+    uint mask = probes[idx].dirX.w > 0.5 ? as_type<uint>(probes[idx].mean.w) : 0xFFFFFFFFu;
+    float minD2 = 0.25 * u.grid.originSpacing.w * u.grid.originSpacing.w;
+    float total = 0.0, w; float3 dir;
+    for (uint v = 0u; v < count; ++v) { liveGILampTerm(lampPoints[v], P, minD2, mask, w, dir); total += w; }
+    if (total <= 0.0) return;
+    float xi = float(pcgHash(idx * 0x9E3779B9u ^ u.update.w) >> 8u) * (1.0 / 16777216.0);   // one offset for all K
+    float step = total / float(K), target = xi * step, run = 0.0;
+    uint j = 0u;
+    for (uint v = 0u; v < count && j < K; ++v) {
+        liveGILampTerm(lampPoints[v], P, minD2, mask, w, dir);
+        if (w <= 0.0) continue;
+        run += w;
+        while (j < K && target <= run) {                              // a heavy point takes several slices
+            picks[slot * K + j].index = v;
+            picks[slot * K + j].scale = total / (w * float(K) * 4.0 * M_PI_F);
+            j++; target += step;
+        }
+    }
+}
+
+/// Connection `j` of the probe in `slot`: the lit point it was dealt, and one ray to see whether that
+/// point is in view. Comes back as `rest` = its share of the probe's sphere mean, `sun` = the direction.
+static inline LiveGIRay liveGIConnect(instance_acceleration_structure accel, LiveGIUpdateUniforms u,
+                                      const device LiveGIProbe* probes, const device LiveGILampPoint* points,
+                                      const device LiveGIPick* picks, uint idx, uint slot, uint j) {
+    LiveGIRay out;
+    out.rest = float3(0.0); out.sun = float3(0.0); out.bits = 0u; out.sky = 0u;
+    LiveGIPick pk = picks[slot * u.lamps.x + j];
+    if (pk.index >= u.lamps.y) return out;
+    uint3 dims = u.grid.dimsEnabled.xyz;
+    uint3 c = uint3(idx % dims.x, (idx / dims.x) % dims.y, idx / (dims.x * dims.y));
+    float3 P = u.grid.originSpacing.xyz + float3(c) * u.grid.originSpacing.w;
+    float minD2 = 0.25 * u.grid.originSpacing.w * u.grid.originSpacing.w;
+    float w; float3 dir;
+    float3 term = liveGILampTerm(points[pk.index], P, minD2, 0xFFFFFFFFu, w, dir);
+    if (w <= 0.0) return out;
+    float dist = length(float3(points[pk.index].P) - P);
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.accept_any_intersection(true);
+    ray ry;
+    ry.origin = P; ry.direction = dir;
+    ry.min_distance = 1e-3; ry.max_distance = max(dist - 0.02, 2e-3);
+    if (isect.intersect(ry, accel, u.masks.y).type != intersection_type::none) return out;
+    float3 L = term * pk.scale;
+    float luma = dot(L, float3(0.2126, 0.7152, 0.0722));
+    if (u.trace.z > 0.0 && luma > u.trace.z) L *= u.trace.z / luma;
+    out.rest = L;
+    out.sun = dir;
+    out.bits = 1u;
+    return out;
+}
+
+/// THE LAMPS' RAYS — one thread per ray, `lamps.z` per lamp (points first, then spots): where the lamp's
+/// light lands and what leaves there. Directions follow the R2 sequence over updates, so a lamp's pool
+/// is covered evenly in a few updates instead of at random. They ride the probes' own dispatch (the
+/// threads past the last probe's): a traced pass costs 0.4–0.7 ms on an M1 Max just to start, whatever
+/// it traces, and a pass of their own was most of what the lamps added. So the points a probe connects
+/// to are the PREVIOUS update's — the lamps have not moved, or the grid would not be tracing.
+static inline void liveGILampRay(instance_acceleration_structure accel, const device RTInstanceData* insts,
+                                 const device float4* objNormal, LiveGIUpdateUniforms u,
+                                 const device float2* objUV, const device float2* albedoUVScale,
+                                 const device RTPointLight* pointLights, const device RTSpotLight* spotLights,
+                                 const device float* spotProfiles, device LiveGILampPoint* lampPoints,
+                                 texture2d_array<float, access::sample> albedoAtlas, uint tid)
+{
+    if (tid >= u.lamps.w) return;
+    uint m = max(u.lamps.z, 1u);
+    uint lamp = tid / m, k = tid % m;
+    LiveGILampPoint out;
+    out.P = float3(0.0); out.N = float3(0.0); out.power = float3(0.0); out.bits = 0u; out.luma = 0.0; out.spare = 0.0;
+    lampPoints[tid] = out;
+
+    // A stratum per ray (k of m), walked by the R2 sequence over updates, offset per lamp.
+    uint h = pcgHash(lamp * 0x9E3779B9u + 0x51u);
+    float2 xi = fract(float2(float(h >> 8u), float(pcgHash(h) >> 8u)) * (1.0 / 16777216.0)
+                      + float(u.update.w % 4096u) * float2(0.7548776662, 0.5698402910));
+    xi.x = (float(k) + xi.x) / float(m);
+    xi.y = fract(xi.y + float(k) * 0.6180339887);                    // each ray its own azimuth, not one meridian
+
+    float3 origin, d, intensity; float radius, soft, solid;
+    if (lamp < u.counts.x) {
+        RTPointLight pl = pointLights[lamp];
+        if (pl.giVisible == 0u) return;
+        float z = 1.0 - 2.0 * xi.x, r = sqrt(max(0.0, 1.0 - z * z)), phi = 6.2831853 * xi.y;
+        d = float3(r * cos(phi), z, r * sin(phi));
+        origin = pl.position; intensity = pl.color; radius = pl.radius; soft = pl.softRadius;
+        solid = 4.0 * M_PI_F;
+    } else {
+        RTSpotLight sl = spotLights[lamp - u.counts.x];
+        if (sl.giVisible == 0u) return;
+        float cosOuter = clamp(sl.outerCone, -1.0, 0.9999);
+        float cosT = 1.0 - xi.x * (1.0 - cosOuter), sinT = sqrt(max(0.0, 1.0 - cosT * cosT)), phi = 6.2831853 * xi.y;
+        float3 axis = normalize(sl.direction);
+        float3 t = normalize(abs(axis.y) < 0.99 ? cross(axis, float3(0.0, 1.0, 0.0)) : cross(axis, float3(1.0, 0.0, 0.0)));
+        float3 b = cross(axis, t);
+        d = axis * cosT + (t * cos(phi) + b * sin(phi)) * sinT;
+        float cone = smoothstep(sl.outerCone, sl.innerCone, cosT) * illumiSpotProfile(spotProfiles, sl.profileIndex, cosT);
+        if (cone <= 0.0) return;
+        origin = sl.position; intensity = sl.color * cone; radius = sl.radius; soft = sl.softRadius;
+        solid = 2.0 * M_PI_F * (1.0 - cosOuter);
+        // Its light leaves through its OPENING (the shade's rim, DH-1363), as the path lane's lamp sample
+        // has it: a point on that disc, not the bulb behind it — from the bulb, a 55° cone behind a 45 mm
+        // rim ends in the shade (measured on Daydream's 4000 Sunset: two fixtures lit nothing at all).
+        if (sl.openingRadius > 0.0) {
+            uint q = pcgHash(h ^ (u.update.w * 0x85EBCA6Bu + k * 0xC2B2AE35u));
+            float rr = sl.openingRadius * sqrt(float(q >> 8u) * (1.0 / 16777216.0));
+            float ph = 6.2831853 * float(pcgHash(q) >> 8u) * (1.0 / 16777216.0);
+            origin += axis * max(sl.openingOffset, 0.0) + (t * cos(ph) + b * sin(ph)) * rr;
+        }
+    }
+    if (radius <= kLiveGILampGap) return;
+
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.accept_any_intersection(false);
+    ray ry;
+    ry.origin = origin; ry.direction = d;
+    ry.min_distance = kLiveGILampGap; ry.max_distance = radius;
+    auto res = isect.intersect(ry, accel, u.masks.y);
+    for (uint hop = 0u; hop < kLiveGILampHops; ++hop) {
+        if (res.type == intersection_type::none) return;
+        if (!secondaryGlowCounted(res.instance_id, insts)) break;
+        if (hop + 1u == kLiveGILampHops) return;
+        ry.min_distance = res.distance + 1e-3;
+        res = isect.intersect(ry, accel, u.masks.y);
+    }
+    uint iid = res.instance_id, prim = res.primitive_id;
+    float3 N = hitWorldNormal(iid, prim, insts, objNormal);
+    if (dot(N, d) >= 0.0) return;                                     // a back face: nothing leaves toward the room
+    uint bits = secondaryLayerBits(iid, insts);
+    if (bits == 0xFFFFFFFFu || (bits & u.masks.x) == 0u) return;      // the yard: not a room's light
+
+    SecondaryShadeParams p;
+    p.albedoAtlasEnabled = u.masks.z;   p.objUVCount = u.masks.w;
+    SecondaryScene sc;
+    sc.insts = insts;                   sc.objNormal = objNormal;
+    sc.objUV = objUV;                   sc.uvScale = albedoUVScale;
+    SecondaryHit hit;
+    hit.P = origin + d * res.distance;
+    hit.N = N;
+    hit.bary = res.triangle_barycentric_coord;
+    hit.instanceID = iid; hit.primitiveID = prim;
+    hit.muO = saturate(-dot(N, d));
+    float3 A = secondaryAlbedo(hit, p, sc, albedoAtlas);
+    // E·dA = I · window² · d²/(d² + r²) · dΩ — the cosine and the 1/d² of the irradiance are the patch's own area.
+    float dist = res.distance;
+    float window = saturate(1.0 - pow(dist / radius, 4.0));
+    float fall = window * window * (dist * dist) / max(dist * dist + soft * soft, 1e-4);
+    float3 power = A * (1.0 / M_PI_F) * intensity * (fall * solid / float(m));
+    out.P = hit.P; out.N = N; out.power = power;
+    out.bits = bits & u.masks.x;
+    out.luma = dot(power, float3(0.2126, 0.7152, 0.0722));
+    lampPoints[tid] = out;
+}
+
 kernel void illumi_live_gi_trace(
     instance_acceleration_structure        accel         [[buffer(0)]],
     const device RTInstanceData*           insts         [[buffer(1)]],
@@ -129,14 +358,26 @@ kernel void illumi_live_gi_trace(
     const device float*                    cloudShadow   [[buffer(11)]],
     const device uint*                     liveList      [[buffer(12)]],
     device LiveGIRay*                      results       [[buffer(13)]],
+    const device LiveGILampPoint*          lampPoints    [[buffer(15)]],
+    const device LiveGIPick*               picks         [[buffer(16)]],
+    device LiveGILampPoint*                lampOut       [[buffer(17)]],
     texturecube<float, access::sample>     irrCube       [[texture(0)]],
     texture2d_array<float, access::sample> albedoAtlas   [[texture(1)]],
     uint tid [[thread_position_in_grid]])
 {
     uint rays = clamp(u.update.z, kLiveGIBins, kLiveGIMaxRays);
-    uint slot = tid / rays, i = tid % rays;
-    if (slot >= u.update.y) return;
+    uint per = rays + u.lamps.x;                                      // a probe's rays, then its connections
+    if (tid >= u.update.y * per) {                                    // …and after the probes, the lamps' own rays
+        liveGILampRay(accel, insts, objNormal, u, objUV, albedoUVScale, pointLights, spotLights, spotProfiles,
+                      lampOut, albedoAtlas, tid - u.update.y * per);
+        return;
+    }
+    uint slot = tid / per, i = tid % per;
     uint idx = liveGIProbeIndex(liveList, u, slot);
+    if (i >= rays) {
+        results[tid] = liveGIConnect(accel, u, probes, lampPoints, picks, idx, slot, i - rays);
+        return;
+    }
     bool traced = probes[idx].dirX.w > 0.5;
     uint heat = traced ? as_type<uint>(probes[idx].dirY.w) : 0u;
     uint bin = liveGIRayBin(i, heat, liveGIHotCount(heat));
@@ -180,7 +421,7 @@ kernel void illumi_live_gi_trace(
     p.interiorRoomGains = nullptr;      p.interiorRoomGainEnabled = 0.0;
     p.diffuseRoughnessOn = u.trace.w;   p._padRoomGain1 = 0.0; p._padRoomGain2 = 0.0;
     p.albedoAtlasEnabled = u.masks.z;   p.objUVCount = u.masks.w;
-    p.pointLightCount = u.counts.x;     p.spotLightCount = u.counts.y;
+    p.pointLightCount = 0u;             p.spotLightCount = 0u;        // a lamp's first bounce is `liveGIConnect`'s
     p.areaLightCount = u.counts.z;      p.areaShadowRays = u.counts.w;
     p.occluderMask = u.masks.y;
     p.sunShadowProven = 1u;             // the sun is shaded below, on its own
@@ -239,6 +480,7 @@ kernel void illumi_live_gi_resolve(
 {
     if (slot >= u.update.y) return;
     uint rays = clamp(u.update.z, kLiveGIBins, kLiveGIMaxRays);
+    uint per = rays + u.lamps.x;
     uint idx = liveGIProbeIndex(liveList, u, slot);
     LiveGIProbe old = probes[idx];
     bool traced = old.dirX.w > 0.5;
@@ -262,7 +504,7 @@ kernel void illumi_live_gi_resolve(
     for (uint i = 0u; i < rays; ++i) {
         uint bin = liveGIRayBin(i, heat, hot);
         if (bin >= kLiveGIBins) break;                                // no hot cell: no extras at all
-        LiveGIRay r = results[slot * rays + i];
+        LiveGIRay r = results[slot * per + i];
         // The room and the buried test are the sixteen even rays' to decide; the extras are aimed.
         if (r.bits == kLiveGIBackFace) { if (i < kLiveGIBins) back++; continue; }
         if (r.bits == 0u) {
@@ -282,6 +524,13 @@ kernel void illumi_live_gi_resolve(
         rm += a; rx += a * d.x; ry += a * d.y; rz += a * d.z;
         sm += s; sx += s * d.x; sy += s * d.y; sz += s * d.z;
         if (dot(s, float3(1.0)) > 0.0) sunny |= (1u << bin);
+    }
+    // The lamps' first bounce: each connection already carries its share of the sphere mean, and its direction.
+    for (uint j = 0u; j < u.lamps.x; ++j) {
+        LiveGIRay r = results[slot * per + rays + j];
+        if (r.bits == 0u) continue;
+        float3 a = float3(r.rest), d = float3(r.sun);
+        rm += a; rx += a * d.x; ry += a * d.y; rz += a * d.z;
     }
     // A cell that returned sun is hot for the next three updates; one that did not cools by a step.
     uint newHeat = 0u;
