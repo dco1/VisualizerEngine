@@ -2233,6 +2233,8 @@ kernel void illumi_lighting(
         // diffuse cove/softbox, shadowSliceIndex < 0) the mask is its only containment
         // (a window portal without it lights the yard through the back of its own wall).
         if ((al.layerMask & fragLayer) == 0u) continue;
+        // DH-1836 — a room-only rect: the mask cannot keep it off all-bits geometry (the yard).
+        if (al.roomOnly > 0.5 && fragLayer == 0xFFFFFFFFu) continue;
         // DH-0601 — portal VISIBILITY term. A window portal by day is the room's dominant
         // source; without occlusion nothing indoors casts a shadow. When the host assigned
         // this light a slice of the SHARED spot-shadow atlas, project the fragment into the

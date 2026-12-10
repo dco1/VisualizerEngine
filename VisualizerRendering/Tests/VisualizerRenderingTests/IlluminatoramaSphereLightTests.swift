@@ -342,6 +342,15 @@ final class IlluminatoramaSphereLightTests: XCTestCase {
         XCTAssertEqual(IlluminatoramaPointLight(position: .zero, radius: 1, color: .zero).specularScale, 1)
     }
 
+    /// An area light's `roomOnly` (Daydream DH-1836) took the float after `isAperture` (was `_pad3`): pin
+    /// the slot the Metal `AreaLight` / `RTAreaLight` mirror, and that it is off unless asked for.
+    func testAreaLightLayoutPinsRoomOnlySlot() {
+        let aperture = MemoryLayout<IlluminatoramaAreaLight>.offset(of: \.isAperture)!
+        XCTAssertEqual(MemoryLayout<IlluminatoramaAreaLight>.offset(of: \.roomOnly), aperture + 4)
+        XCTAssertEqual(MemoryLayout<IlluminatoramaAreaLight>.offset(of: \.belowColor), aperture + 8)
+        XCTAssertEqual(IlluminatoramaAreaLight(center: .zero, ex: .zero, ey: .zero, color: .zero, radius: 1).roomOnly, 0)
+    }
+
     func testFlagOffIgnoresBulbRadiusBitForBit() throws {
         let a = try render(sphere: false, bulb: 0)
         let b = try render(sphere: false, bulb: 0.4)

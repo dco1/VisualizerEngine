@@ -804,6 +804,7 @@ static inline float3 pathSpotContribution(RTSpotLight sl, float3 P, float3 N, ui
 /// body before its visibility rays, including its `kSecondaryAreaSkip` cut.
 static inline float3 pathEmitterContribution(RTAreaLight al, float3 P, float3 N, uint layerBits) {
     if (al.isAperture > 0.5 || (al.layerMask & layerBits) == 0u) return float3(0.0);
+    if (al.roomOnly > 0.5 && layerBits == 0xFFFFFFFFu) return float3(0.0);   // DH-1836 — room fragments only
     float3 nL = cross(al.ex, al.ey);
     float  nLlen = length(nL);
     if (nLlen < 1e-8) return float3(0.0);

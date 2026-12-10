@@ -161,7 +161,7 @@ struct RTAreaLight {
     float4x4 shadowMatrix;
     int      shadowSliceIndex;
     int      castsShadow;
-    float    isAperture; float _pad3;   // DH-0989 (was `_pad2`) — see `AreaLight.isAperture`
+    float    isAperture; float roomOnly;   // DH-0989 (was `_pad2`) — see `AreaLight.isAperture`; DH-1836 (was `_pad3`) — `AreaLight.roomOnly`
     float3   belowColor; float horizonSplit;   // DH-1686 — see `AreaLight.belowColor`
 };
 
@@ -807,6 +807,7 @@ static inline float3 secondaryAreaLightFill(thread Isect& isect,
         RTAreaLight al = sc.areaLights[i];
         if (emittersOnly && al.isAperture > 0.5) continue;   // DH-0989: the path samples those
         if ((al.layerMask & layerBits) == 0u) continue;
+        if (al.roomOnly > 0.5 && layerBits == 0xFFFFFFFFu) continue;   // DH-1836 — room fragments only
         float3 nL = cross(al.ex, al.ey);
         float  nLlen = length(nL);
         if (nLlen < 1e-8) continue;

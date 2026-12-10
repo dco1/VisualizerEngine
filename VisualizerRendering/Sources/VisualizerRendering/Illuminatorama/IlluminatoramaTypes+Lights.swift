@@ -93,7 +93,13 @@ public struct IlluminatoramaAreaLight {
     /// share from the deferred pass; an emitter (a light strip, a skylight lens) stays an emitter.
     /// Was `_pad2` — same 4 bytes. Default 0 ⇒ every existing caller is an emitter, unchanged.
     public var isAperture: Float = 0
-    public var _pad3: Float = 0
+    /// **Room-only receivers** for a rect (Daydream DH-1836) — the point light's `roomOnly` (DH-1616),
+    /// on every lane that reads area lights (deferred, GI secondary hits, path vertices). 1 ⇒ the rect
+    /// reaches only fragments that belong to a room (`layer != 0xFFFFFFFF`). For an UNSHADOWED emitter
+    /// whose only containment is its room mask: no mask keeps it off all-bits geometry, so a stair's
+    /// step light a foot inside an exterior wall lit the lawn beyond it. Was `_pad3` — same 4 bytes;
+    /// default 0 ⇒ unchanged. Mirrors the Metal `AreaLight.roomOnly` / `RTAreaLight.roomOnly`.
+    public var roomOnly: Float = 0
     /// Daydream DH-1686 — the radiance seen through the part of the rectangle BELOW the receiver's
     /// horizon (read only with `horizonSplit` on). A window portal stands for what a receiver sees
     /// through the hole, and that is not one colour: looking out and UP through a window you see
