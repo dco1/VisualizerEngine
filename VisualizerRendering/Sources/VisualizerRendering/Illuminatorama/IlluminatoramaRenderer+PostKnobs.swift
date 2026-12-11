@@ -41,6 +41,7 @@ extension IlluminatoramaRenderer {
     public var scotopicKnee: Float { get { kPost.scotopicKnee } set { kPost.scotopicKnee = newValue } _modify { yield &kPost.scotopicKnee } }
     public var scotopicTint: SIMD3<Float> { get { kPost.scotopicTint } set { kPost.scotopicTint = newValue } _modify { yield &kPost.scotopicTint } }
     public var tonemapSaturation: Float { get { kPost.tonemapSaturation } set { kPost.tonemapSaturation = newValue } _modify { yield &kPost.tonemapSaturation } }
+    public var observer: IlluminatoramaObserver { get { kPost.observer } set { kPost.observer = newValue } _modify { yield &kPost.observer } }
     public var localToneMapping: IlluminatoramaLocalToneMapping { get { kPost.localToneMapping } set { kPost.localToneMapping = newValue } _modify { yield &kPost.localToneMapping } }
     public var whiteBalanceK: Float { get { kPost.whiteBalanceK } set { kPost.whiteBalanceK = newValue } _modify { yield &kPost.whiteBalanceK } }
     public var tint: Float { get { kPost.tint } set { kPost.tint = newValue } _modify { yield &kPost.tint } }

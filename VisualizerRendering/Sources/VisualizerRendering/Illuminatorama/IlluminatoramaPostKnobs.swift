@@ -201,6 +201,9 @@ final class PostKnobs {
     /// after the exposure meter (the meter never sees its own adaptation). `strength == 0`
     /// (default) ⇒ not encoded ⇒ byte-identical frames for every scene that doesn't opt in.
     var localToneMapping = IlluminatoramaLocalToneMapping()
+    /// Who is looking at the finished frame: the camera (the settings above and in the film and
+    /// lens knobs, as the host left them) or a person (`IlluminatoramaObserver`, DH-1852).
+    var observer: IlluminatoramaObserver = .photograph
     // ── Tonemap colour-grade (white-balance / tint / contrast / shadows / highlights) ──
     /// White-balance colour temperature in Kelvin (~2000–10000). 6500 = neutral
     /// (channel gain (1,1,1) → exact no-op). Photo-tool convention (DH-0453):

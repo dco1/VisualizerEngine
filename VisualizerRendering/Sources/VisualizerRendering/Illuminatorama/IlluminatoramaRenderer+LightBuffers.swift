@@ -346,7 +346,8 @@ extension IlluminatoramaRenderer {
         u.pointShadowBias = pointShadowsEnabled ? pointShadowBias : 0
         // Scotopic (Purkinje) night desaturation. 0 (default) ⇒ the tonemap branch
         // never runs ⇒ byte-identical; hosts fade it in with their night blend.
-        u.scotopicDesaturation = max(0, scotopicDesaturation)
+        // The eye loses colour by how dim each part of the view IS (its mesopic stage), not by the clock.
+        u.scotopicDesaturation = observer.isEye ? 0 : max(0, scotopicDesaturation)
         // Photographic finish — highlight chroma roll-off + split tone. 0 / 6500 /
         // 6500 (the defaults) make every branch an exact no-op, so Visualizer and any
         // scene that never opts in is byte-identical.

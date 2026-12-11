@@ -22,13 +22,13 @@ final class IlluminatoramaLocalToneMapTests: XCTestCase {
 
     // ── Harness ─────────────────────────────────────────────────────────────
 
-    private struct Harness {
+    struct Harness {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let pass: IlluminatoramaLocalToneMapPass
     }
 
-    private func makeHarness() throws -> Harness {
+    func makeHarness() throws -> Harness {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal") }
         guard let queue = device.makeCommandQueue() else { throw XCTSkip("no queue") }  // gpu-ok: test harness
         let url = URL(fileURLWithPath: #filePath)
@@ -45,7 +45,7 @@ final class IlluminatoramaLocalToneMapTests: XCTestCase {
     }
 
     /// An rgba16Float image from per-pixel linear RGB.
-    private func makeImage(_ h: Harness, width: Int, height: Int,
+    func makeImage(_ h: Harness, width: Int, height: Int,
                            _ rgb: (Int, Int) -> SIMD3<Float>) -> MTLTexture {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width,
                                                          height: height, mipmapped: false)
@@ -68,14 +68,15 @@ final class IlluminatoramaLocalToneMapTests: XCTestCase {
     }
 
     /// Run the pass; returns the output's linear RGB (nil when the pass encoded nothing).
-    private func run(_ h: Harness, _ src: MTLTexture, _ s: IlluminatoramaLocalToneMapping,
-                     metered: Float = 1, hostExposure: Float = 1, autoExposure: Bool = false)
+    func run(_ h: Harness, _ src: MTLTexture, _ s: IlluminatoramaLocalToneMapping,
+             metered: Float = 1, hostExposure: Float = 1, autoExposure: Bool = false,
+             foveation: IlluminatoramaFoveation? = nil)
         -> [SIMD3<Float>]? {
         let expo = h.device.makeBuffer(length: 16, options: .storageModeShared)!
         expo.contents().storeBytes(of: SIMD4<Float>(0, metered, 0, 1 / 60), as: SIMD4<Float>.self)
         let cb = h.queue.makeCommandBuffer()!
         guard let out = h.pass.encode(cb, source: src, exposureBuffer: expo, hostExposure: hostExposure,
-                                      autoExposure: autoExposure, settings: s,
+                                      autoExposure: autoExposure, settings: s, foveation: foveation,
                                       makeEncoder: { _ in cb.makeComputeCommandEncoder() }) else {
             cb.commit()
             return nil

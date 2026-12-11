@@ -67,7 +67,9 @@ struct LTMParams {
     float4 pfloor;  // x floor luminance (cd/m², needs meso.y), y floor print level (exposed), zw unused
     float4 meso2;   // x mesopic model (0 CIE 191 m, 1 blue shift), y log10 lo, z log10 hi, w pixel floor ON
     float4 adapt2;  // x photopic field luminance (cd/m², needs meso.y; 0 = off), y cone floor ON,
-                    // z mesopic weight from the spatial adaptation ON, w unused
+                    // z mesopic weight from the spatial adaptation ON, w chromatic adaptation degree D (0 = off)
+    float4 fovea;   // foveation (all zero = off): xy gaze (px), z clear radius (px), w blur radius at the far radius (px)
+    float4 fovea2;  // x colour lost at the far radius, y far radius (px), zw unused
 };
 
 // Stats buffer written by `illumiLTMStats` (one threadgroup) and read by the apply:
@@ -78,6 +80,10 @@ constant constexpr int   kLTMCurveN    = 161;
 constant constexpr float kLTMCurveStep = 0.25;
 constant constexpr int   kLTMStatsHead = 4;
 constant constexpr int   kLTMMaxBins   = 160;
+// After the curve table: the chromatic adaptation's rgb gain (`illumiLTMIlluminant`), +1 unused.
+constant constexpr int   kLTMIlluminantAt   = kLTMStatsHead + kLTMCurveN;
+// The exposed level the illuminant estimate clips each channel at: display white.
+constant constexpr float kLTMIlluminantClip = 1.0;
 
 // The frame's exposure, exactly as the tonemap derives it (IlluminatoramaTonemap.metal:
 // `autoBase * frame.exposure`). `expoState[1]` is ExposureState.smoothedExposure —
@@ -102,6 +108,7 @@ static inline float ltmLogBrightness(float3 rgb, float exposure, constant LTMPar
 // 1 ── the pyramid level: mean log2 brightness over each factor×factor block.
 kernel void illumiLTMLogLuminance(texture2d<float, access::read>  src    [[texture(0)]],
                                   texture2d<float, access::write> lowLog [[texture(1)]],
+                                  texture2d<float, access::write> lowRGB [[texture(6)]],
                                   constant LTMParams& p                  [[buffer(0)]],
                                   device const float* expoState          [[buffer(1)]],
                                   uint2 gid [[thread_position_in_grid]]) {
@@ -111,14 +118,18 @@ kernel void illumiLTMLogLuminance(texture2d<float, access::read>  src    [[textu
     const uint x0 = gid.x * f, y0 = gid.y * f;
     const uint x1 = min(x0 + f, p.sizes.x), y1 = min(y0 + f, p.sizes.y);
     float acc = 0.0;
+    float3 rgbAcc = float3(0.0);   // the exposed block, clipped at display white (the illuminant estimate)
     uint n = 0u;
     for (uint y = y0; y < y1; ++y) {
         for (uint x = x0; x < x1; ++x) {
-            acc += ltmLogBrightness(src.read(uint2(x, y)).rgb, exposure, p);
+            float3 c = src.read(uint2(x, y)).rgb;
+            acc += ltmLogBrightness(c, exposure, p);
+            if (all(isfinite(c))) rgbAcc += clamp(c * exposure, 0.0, kLTMIlluminantClip);
             n += 1u;
         }
     }
     lowLog.write(float4(n > 0u ? acc / float(n) : p.grid.x, 0.0, 0.0, 0.0), gid);
+    lowRGB.write(float4(n > 0u ? rgbAcc / float(n) : float3(0.0), 1.0), gid);
 }
 
 // 2 ── splat (as a gather): one thread per grid cell (x, y, bin).
@@ -380,6 +391,95 @@ static inline float ltmTailLUT(device const float* stats, float d) {
     return mix(stats[kLTMStatsHead + i0], stats[kLTMStatsHead + i0 + 1], t);
 }
 
+// 2c ── chromatic adaptation (opt-in, `adapt2.w` > 0) ───────────────────────────────────────────────
+// An eye discounts the colour of the light it is adapted to: a white wall under a 2700 K lamp
+// reads white, where a camera's one white balance prints it orange. The illuminant is ESTIMATED
+// from the frame alone (no history, nothing arrives late), then the frame is re-balanced von Kries
+// style by the degree D the host asks for (CIECAM02's D is ~0.8 in a lamp-lit room: most of the
+// cast is discounted, not all).
+//
+// The estimate is Finlayson & Trezzi's "shades of grey" (2004): the Minkowski 6-norm of the
+// exposed frame, per channel. p = 1 is grey-world, which a wood floor or a red sofa drags toward
+// its own colour; p = ∞ is the single brightest pixel, which is noise. At 6 the bright, lit
+// surfaces — the lamp pools on a ceiling, the walls beside a window — carry the estimate, and
+// those are the surfaces that show the light's colour. Taken over BLOCK MEANS of the exposed
+// frame clipped at display white (`lowRGB`), so a single texel cannot move it and a source far
+// over white (a bare lamp, the sky in a window) counts as the neutral clip it would print at.
+kernel void illumiLTMIlluminant(texture2d<float, access::read> lowRGB [[texture(6)]],
+                                constant LTMParams& p                 [[buffer(0)]],
+                                device float* stats                   [[buffer(2)]],
+                                uint tid    [[thread_index_in_threadgroup]],
+                                uint tgSize [[threads_per_threadgroup]]) {
+    threadgroup float3 acc[64];
+    threadgroup float  cnt[64];
+    const uint W = p.sizes.z, H = p.sizes.w;
+    const uint lanes = min(tgSize, 64u);
+    float3 a = float3(0.0);
+    float n = 0.0;
+    if (tid < lanes) {
+        for (uint y = tid; y < H; y += lanes) {
+            for (uint x = 0u; x < W; ++x) {
+                float3 c = lowRGB.read(uint2(x, y)).rgb;
+                float3 c2 = c * c;
+                a += c2 * c2 * c2;
+                n += 1.0;
+            }
+        }
+        acc[tid] = a;
+        cnt[tid] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) return;
+    float3 A = float3(0.0);
+    float N = 0.0;
+    for (uint k = 0u; k < lanes; ++k) { A += acc[k]; N += cnt[k]; }
+    float3 gain = float3(1.0);
+    if (N > 0.0) {
+        const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+        float3 est = pow(max(A / N, float3(1e-30)), float3(1.0 / 6.0));
+        float Y = dot(est, lumaW);
+        if (Y > 1e-6 && all(isfinite(est))) {
+            float3 e = est / Y;                                   // the light's colour, unit luminance
+            float3 full = 1.0 / clamp(e, 0.25, 4.0);              // von Kries: that light → neutral
+            float3 g = mix(float3(1.0), full, saturate(p.adapt2.w));
+            g /= max(dot(e * g, lumaW), 1e-4);                    // a surface in that light keeps its luminance
+            gain = g;
+        }
+    }
+    stats[kLTMIlluminantAt + 0] = gain.r;
+    stats[kLTMIlluminantAt + 1] = gain.g;
+    stats[kLTMIlluminantAt + 2] = gain.b;
+}
+
+// ── Foveation (opt-in, `fovea`) ───────────────────────────────────────────────────────────────
+// Acuity and colour fall away from where the eye is looking. `ecc` runs 0 inside the clear radius
+// to 1 at the far radius (the frame's half-diagonal).
+static inline float ltmEccentricity(constant LTMParams& p, uint2 gid) {
+    if (!(p.fovea2.y > 0.0)) return 0.0;
+    return smoothstep(p.fovea.z, p.fovea2.y, length(float2(gid) + 0.5 - p.fovea.xy));
+}
+// A 12-tap disc of radius `r` px round the pixel, turned per pixel so the taps do not line up
+// into a pattern. Linear radiance, so the blur conserves light.
+static inline float3 ltmPeripheralBlur(texture2d<float, access::read> src, constant LTMParams& p,
+                                       uint2 gid, float3 centre, float r) {
+    const float turn = 6.2831853 * fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
+    const int2 hi = int2(p.sizes.xy) - 1;
+    float3 acc = centre;
+    float n = 1.0;
+    for (int i = 0; i < 12; ++i) {
+        float a = turn + float(i) * 2.39996323;
+        float d = r * sqrt((float(i) + 0.5) / 12.0);
+        int2 q = clamp(int2(gid) + int2(round(float2(cos(a), sin(a)) * d)), int2(0), hi);
+        float3 s = src.read(uint2(q)).rgb;
+        if (all(isfinite(s))) { acc += s; n += 1.0; }
+    }
+    return acc / n;
+}
+static inline float3 ltmPeripheralColour(float3 rgb, float ecc, constant LTMParams& p) {
+    float k = ecc * p.fovea2.x;
+    return k > 0.0 ? mix(rgb, float3(dot(rgb, float3(0.2126, 0.7152, 0.0722))), k) : rgb;
+}
+
 // 3b ── the neighbourhood's PLAIN adaptation level per cell: the blurred grid summed over every
 // brightness bin (Σ w·L / Σ w) — its mean log brightness, NOT edge-aware (the eye's adaptation is
 // set by its surround, whatever the pixel's own level). Read only by the mesopic weight.
@@ -405,12 +505,20 @@ kernel void illumiLTMApply(texture2d<float, access::read>  src  [[texture(0)]],
     if (gid.x >= p.sizes.x || gid.y >= p.sizes.y) return;
     float4 c = src.read(gid);
     if (!all(isfinite(c.rgb))) { dst.write(c, gid); return; }
-    // Adaptation from the frame: a field exposed within tolerance of the key is left EXACTLY as
+    // Foveation: the periphery is seen less sharply. Before the adaptation, as the eye's optics
+    // and receptor spacing come before its adaptation.
+    const float ecc = ltmEccentricity(p, gid);
+    if (ecc * p.fovea.w > 0.5) c.rgb = ltmPeripheralBlur(src, p, gid, c.rgb, ecc * p.fovea.w);
+    // Chromatic adaptation: the frame re-balanced toward the light it is lit by.
+    if (p.adapt2.w > 0.0) {
+        c.rgb *= float3(stats[kLTMIlluminantAt], stats[kLTMIlluminantAt + 1], stats[kLTMIlluminantAt + 2]);
+    }
+    // Adaptation from the frame: a field exposed within tolerance of the key is left as
     // rendered (no lift, no mesopic shift).
     float ceilingFromFrame = -1.0;
     if (p.adapt.x > 0.5) {
         ceilingFromFrame = stats[1];
-        if (!(ceilingFromFrame > 0.0)) { dst.write(c, gid); return; }
+        if (!(ceilingFromFrame > 0.0)) { dst.write(float4(ltmPeripheralColour(c.rgb, ecc, p), c.a), gid); return; }
     }
     const float exposure = ltmExposure(p, expoState);
     const float L = ltmLogBrightness(c.rgb, exposure, p);
@@ -506,5 +614,5 @@ kernel void illumiLTMApply(texture2d<float, access::read>  src  [[texture(0)]],
             rgb = mix(rgb, rodLum * tint, w);
         }
     }
-    dst.write(float4(rgb * exp2(gain), c.a), gid);
+    dst.write(float4(ltmPeripheralColour(rgb * exp2(gain), ecc, p), c.a), gid);
 }

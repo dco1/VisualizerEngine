@@ -185,6 +185,15 @@ public struct IlluminatoramaLocalToneMapping: Equatable, Sendable {
     /// (`mesopicPixelFloor` still floors it with the pixel's own level.) Opt-in.
     public var mesopicSpatialAdaptation: Bool = false
 
+    // ── Chromatic adaptation (opt-in) ────────────────────────────────────
+    /// 0 = off. The degree D (0…1) to which the colour of the light is discounted, von Kries
+    /// style: an eye adapted to a 2700 K lamp reads a white wall white, where a camera's one
+    /// white balance prints it orange. The light's colour is estimated from the frame itself
+    /// (shades of grey, the Minkowski 6-norm of the exposed frame — see the shader), each frame,
+    /// with no history. CIECAM02's D is ~0.8 in a lamp-lit room. A host using it leaves its own
+    /// white balance neutral. Needs the operator on (`isEnabled`).
+    public var chromaticAdaptation: Float = 0
+
     /// Rod luminance (photopic-equivalent: D65 grey keeps its luminance) — Larson et al. 1997.
     /// Mirrors the shader's `ltmScotopicRatio` path.
     public static func larsonRodLuminance(_ c: SIMD3<Float>) -> Float {
@@ -303,12 +312,19 @@ final class IlluminatoramaLocalToneMapPass {
         var pfloor: SIMD4<Float> = .zero
         /// x = mesopic model, y/z = log10 range, w = pixel floor ON.
         var meso2: SIMD4<Float> = .zero
-        /// x = photopic field luminance (cd/m²; 0 = off), yzw unused.
+        /// x = photopic field luminance (cd/m²; 0 = off), y cone floor, z spatial adaptation,
+        /// w = chromatic adaptation degree D (0 = off).
         var adapt2: SIMD4<Float> = .zero
+        /// Foveation (all zero = off): xy = gaze (px), z = clear radius (px), w = blur radius at
+        /// the far radius (px).
+        var fovea: SIMD4<Float> = .zero
+        /// x = colour lost at the far radius (0…1), y = far radius (px), zw unused.
+        var fovea2: SIMD4<Float> = .zero
     }
 
     /// Floats in the stats buffer (`illumiLTMStats`): 4 header + the f(d) table.
-    static let statsFloatCount = 4 + 161
+    /// …then the chromatic adaptation's rgb gain (+1 unused) — `kLTMIlluminantAt`.
+    static let statsFloatCount = 4 + 161 + 4
     /// The f(d) table's step (stops) — the shader's `kLTMCurveStep`.
     static let curveStep: Float = 0.25
 
@@ -346,6 +362,10 @@ final class IlluminatoramaLocalToneMapPass {
     private let adaptPipeline: MTLComputePipelineState?
     private var adaptation: MTLTexture?
     private let statsPipeline: MTLComputePipelineState?
+    /// The scene illuminant → the chromatic adaptation's gain (`chromaticAdaptation`).
+    private let illuminantPipeline: MTLComputePipelineState?
+    /// Block means of the exposed frame clipped at display white — what the illuminant is read from.
+    private var lowRGB: MTLTexture?
     /// Frame statistics + the fitted curve (`illumiLTMStats` → apply). Shared storage so a host
     /// can read the adaptation state the GPU settled on (`lastLiftCeiling` — a plain load of the
     /// latest completed write, never a wait; the same idiom as the renderer's `lastAutoExposure`).
@@ -372,7 +392,7 @@ final class IlluminatoramaLocalToneMapPass {
 
     /// The kernels' names in `IlluminatoramaLocalToneMap.metal`.
     static let kernelNames = ["illumiLTMLogLuminance", "illumiLTMGridBuild", "illumiLTMGridBlur", "illumiLTMApply",
-                              "illumiLTMStats", "illumiLTMAdaptation"]
+                              "illumiLTMStats", "illumiLTMAdaptation", "illumiLTMIlluminant"]
 
     /// Pipelines from the shared cache (the renderer's own library; no new queue or library).
     convenience init(engine: SimEngine) {
@@ -389,6 +409,7 @@ final class IlluminatoramaLocalToneMapPass {
         applyPipeline = pipeline(Self.kernelNames[3])
         statsPipeline = pipeline(Self.kernelNames[4])
         adaptPipeline = pipeline(Self.kernelNames[5])
+        illuminantPipeline = pipeline(Self.kernelNames[6])
         statsBuffer = device.makeBuffer(length: Self.statsFloatCount * MemoryLayout<Float>.stride,
                                         options: .storageModeShared)
         statsBuffer?.label = "Illuminatorama.ltm.stats"
@@ -396,7 +417,7 @@ final class IlluminatoramaLocalToneMapPass {
 
     var isAvailable: Bool {
         lumPipeline != nil && buildPipeline != nil && blurPipeline != nil && applyPipeline != nil
-            && statsPipeline != nil && statsBuffer != nil && adaptPipeline != nil
+            && statsPipeline != nil && statsBuffer != nil && adaptPipeline != nil && illuminantPipeline != nil
     }
 
     /// Encode the operator on `source` (scene-referred HDR, rgba16Float) and return the adapted
@@ -406,15 +427,16 @@ final class IlluminatoramaLocalToneMapPass {
     /// the same inputs the tonemap combines, so the operator's anchor is in the tonemap's units.
     func encode(_ cb: MTLCommandBuffer, source: MTLTexture, exposureBuffer: MTLBuffer,
                 hostExposure: Float, autoExposure: Bool,
-                settings s: IlluminatoramaLocalToneMapping,
+                settings s: IlluminatoramaLocalToneMapping, foveation: IlluminatoramaFoveation? = nil,
                 makeEncoder: (String) -> MTLComputeCommandEncoder?) -> MTLTexture? {
         guard s.isEnabled, isAvailable,
               let lumP = lumPipeline, let buildP = buildPipeline,
               let blurP = blurPipeline, let applyP = applyPipeline,
-              let statsP = statsPipeline, let stats = statsBuffer, let adaptP = adaptPipeline else { return nil }
+              let statsP = statsPipeline, let stats = statsBuffer, let adaptP = adaptPipeline,
+              let illumP = illuminantPipeline else { return nil }
         let lay = Self.layout(width: source.width, height: source.height, settings: s)
         guard ensureTextures(lay) else { return nil }
-        guard let lowLog, let gridA, let gridB, let output else { return nil }
+        guard let lowLog, let gridA, let gridB, let output, let lowRGB else { return nil }
 
         let bin = max(0.25, s.edgeStops)
         var p = Params(
@@ -438,7 +460,16 @@ final class IlluminatoramaLocalToneMapPass {
             meso2: SIMD4(Float(s.mesopicModel.rawValue), s.mesopicLogRange.x,
                          max(s.mesopicLogRange.y, s.mesopicLogRange.x + 1e-3), s.mesopicPixelFloor ? 1 : 0),
             adapt2: SIMD4(s.adaptationFromFrame && s.adaptationPhotopicNits.isFinite ? max(0, s.adaptationPhotopicNits) : 0,
-                          s.mesopicConeFloor ? 1 : 0, s.mesopicSpatialAdaptation ? 1 : 0, 0))
+                          s.mesopicConeFloor ? 1 : 0, s.mesopicSpatialAdaptation ? 1 : 0,
+                          s.chromaticAdaptation.isFinite ? max(0, min(1, s.chromaticAdaptation)) : 0))
+        if let fv = foveation {
+            // Radii are fractions of the frame's half-diagonal, so a wide and a tall frame soften alike.
+            let halfDiagonal = 0.5 * (Float(lay.fullW) * Float(lay.fullW) + Float(lay.fullH) * Float(lay.fullH)).squareRoot()
+            let clear = max(0, min(1, fv.clearRadius)) * halfDiagonal
+            p.fovea = SIMD4(fv.gaze.x * Float(lay.fullW), fv.gaze.y * Float(lay.fullH), clear,
+                            max(0, fv.edgeBlur) * Float(lay.fullH))
+            p.fovea2 = SIMD4(max(0, min(1, fv.edgeDesaturation)), max(halfDiagonal, clear + 1), 0, 0)
+        }
         lastLayout = lay
         lastParams = p
 
@@ -448,6 +479,7 @@ final class IlluminatoramaLocalToneMapPass {
         enc.setComputePipelineState(lumP)
         enc.setTexture(source, index: 0)
         enc.setTexture(lowLog, index: 1)
+        enc.setTexture(lowRGB, index: 6)
         enc.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
         enc.setBuffer(exposureBuffer, offset: 0, index: 1)
         Self.dispatch2D(enc, lumP, lay.lowW, lay.lowH)
@@ -466,6 +498,15 @@ final class IlluminatoramaLocalToneMapPass {
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: min(64, statsP.maxTotalThreadsPerThreadgroup),
                                                                 height: 1, depth: 1))
+        // 2c. the scene illuminant → the chromatic adaptation's gain (one threadgroup over the
+        // block means step 1 left at slot 6). Only with `chromaticAdaptation`: the apply reads
+        // the gain only then.
+        if p.adapt2.w > 0 {
+            enc.setComputePipelineState(illumP)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: min(64, illumP.maxTotalThreadsPerThreadgroup),
+                                                                    height: 1, depth: 1))
+        }
         // 3. blur x (A→B), y (B→A), range (A→B)
         enc.setComputePipelineState(blurP)
         for (axis, (src, dst)) in [(gridA, gridB), (gridB, gridA), (gridA, gridB)].enumerated() {
@@ -494,7 +535,8 @@ final class IlluminatoramaLocalToneMapPass {
     }
 
     private func ensureTextures(_ lay: Layout) -> Bool {
-        if layoutCache == lay, lowLog != nil, gridA != nil, gridB != nil, output != nil, adaptation != nil { return true }
+        if layoutCache == lay, lowLog != nil, gridA != nil, gridB != nil, output != nil, adaptation != nil,
+           lowRGB != nil { return true }
         func tex2D(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, _ label: String) -> MTLTexture? {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: max(1, w),
                                                              height: max(1, h), mipmapped: false)
@@ -520,8 +562,9 @@ final class IlluminatoramaLocalToneMapPass {
         gridB = tex3D("Illuminatorama.ltm.gridB")
         output = tex2D(lay.fullW, lay.fullH, .rgba16Float, "Illuminatorama.ltm.out")
         adaptation = tex2D(lay.gridW, lay.gridH, .r32Float, "Illuminatorama.ltm.adaptation")
+        lowRGB = tex2D(lay.lowW, lay.lowH, .rgba16Float, "Illuminatorama.ltm.lowRGB")
         layoutCache = lay
-        let ok = lowLog != nil && gridA != nil && gridB != nil && output != nil && adaptation != nil
+        let ok = lowLog != nil && gridA != nil && gridB != nil && output != nil && adaptation != nil && lowRGB != nil
         if !ok { Self.log.error("local tone map: texture allocation failed") }
         return ok
     }

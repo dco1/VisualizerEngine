@@ -105,6 +105,10 @@ extension IlluminatoramaRenderer {
         // below, which eases toward them.
         if appliesSharedLensFX { applySharedLensFX(); applySharedColorGrade() }
         if appliesSharedDenoiser { applySharedDenoiser() }
+        // The observer's finishing chain for THIS frame (after the panel's lens dials above, which it
+        // replaces); the host's own settings come back on return (`IlluminatoramaObserver`).
+        let restoreObserver = applyObserver()
+        defer { restoreObserver() }
         // Ping-pong the instance buffer FIRST: after this swap,
         // currentInstanceBuffer is what was previousInstanceBuffer last frame
         // (so uploadInstances overwrites it with this frame's data), and

@@ -191,6 +191,10 @@ final class PostFXState {
 
     /// This frame's adapted HDR (nil = the pass didn't run). Reset before DOF each frame.
     var localToneMapOutput: MTLTexture?
+    /// The eye's foveation for the frame being encoded (`applyObserver`); nil = none.
+    var foveation: IlluminatoramaFoveation?
+    /// The last frame was the eye's — so a change of observer snaps the eased camera dials.
+    var lastObserverWasEye = false
 
     /// Phase 4.21 — estimate the scene's log-luminance once per frame and
     /// EMA-smooth into `exposureBuffer.smoothedExposure`. Lives between

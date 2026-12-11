@@ -167,7 +167,7 @@ extension IlluminatoramaRenderer {
         guard localToneMapping.isEnabled else { return }
         pfx.localToneMapOutput = localToneMapPass.encode(
             cb, source: source, exposureBuffer: pfx.exposureBuffer, hostExposure: pfx.easedExposure / preExposureDivisor,
-            autoExposure: autoExposureEnabled, settings: localToneMapping,
+            autoExposure: autoExposureEnabled, settings: localToneMapping, foveation: pfx.foveation,
             makeEncoder: { self.timedComputeEncoder(cb, $0) })
     }
 
