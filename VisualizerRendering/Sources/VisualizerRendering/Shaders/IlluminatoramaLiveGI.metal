@@ -606,6 +606,9 @@ kernel void illumi_live_gi_resolve(
 //     apertures; a sphere ray that leaves through one of those is dropped (the path lane's own partition).
 //   • THE SUN'S AND THE LAMPS' FIRST BOUNCE IS TRACED FROM THE LIGHT — rays through each opening along the
 //     sun, rays out of each lamp — to lit points every probe of that room then sums.
+//   • A LIT POINT IN ANOTHER ROOM COUNTS AS FAR AS THE PROBE SEES THAT ROOM (`liveGIRoomInView`): its own
+//     room's points arrive whole; a neighbour's — through a doorway, across an open plan — in the share
+//     of the probe's own rays that way that ended in that room. A wall passes none.
 //   • THE LATER BOUNCES ARE ITERATED IN THE FRAME: a sphere ray's hit is recorded once, and each pass
 //     re-reads the grid at those hits (no rays), one bounce per pass.
 
@@ -619,7 +622,7 @@ struct LiveGISolveUniforms {
     uint4  lights;      // x = point lights, y = spot lights, z = rays per lamp, w = lamp rays
     uint4  points;      // x = lit points (lamp rays + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
     uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
-    float4 misc;        // x = diffuse roughness on, y = spare, z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps')
+    float4 misc;        // x = diffuse roughness on, y = spare, z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in)
 };
 
 /// What a sphere ray found on a room's surface, kept for the bounce passes (32 bytes).
@@ -1041,6 +1044,32 @@ kernel void illumi_live_gi_solve_trace(
     results[tid] = out;
 }
 
+/// How much of room `roomBits` a probe has in view around direction `dir`, 0…1, read off where its own
+/// sphere rays ended (`rayBits`: each ray's hit's room bits). The lit points of a room the probe is NOT
+/// in are scaled by this: a doorway's or an open plan's light arrives in proportion to how much of that
+/// room the probe can see that way, and a wall — which none of its rays pass — lets nothing through.
+/// Bilinear over the four direction cells around `dir` (sectors wrap; bands do not), so it varies
+/// smoothly from probe to probe. No rays of its own.
+static inline float liveGIRoomInView(thread uint* rayBits, uint H, float3 dir, uint roomBits) {
+    float zb = (1.0 - dir.y) * 2.0 - 0.5;                              // band coordinate, cell centres at integers
+    float phi = atan2(dir.z, dir.x);
+    float sb = (phi < 0.0 ? phi + 6.2831853 : phi) * (4.0 / 6.2831853) - 0.5;
+    float z0 = floor(zb), s0 = floor(sb);
+    float tz = zb - z0, ts = sb - s0;
+    uint per = max(H / kLiveGIBins, 1u);
+    float seen = 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        float w = ((k & 1u) != 0u ? ts : 1.0 - ts) * ((k & 2u) != 0u ? tz : 1.0 - tz);
+        if (w <= 0.0) continue;
+        uint band = uint(clamp(int(z0) + int(k >> 1u), 0, 3));
+        uint sector = uint((int(s0) + int(k & 1u) + 4) % 4);
+        uint bin = (band << 2u) | sector, n = 0u;
+        for (uint j = 0u; j < per; ++j) n += (rayBits[bin + kLiveGIBins * j] & roomBits) != 0u ? 1u : 0u;
+        seen += w * float(n) / float(per);
+    }
+    return seen;
+}
+
 /// THE GATHER — one thread per probe. Pass 0: what arrives first (the openings, the glow, the lit points)
 /// and, on a census, the room. Pass ≥ 1: that, plus the grid's own light leaving every recorded hit — one
 /// more bounce per pass. Reads `probesIn`, writes `probesOut` (the host alternates them).
@@ -1068,9 +1097,12 @@ kernel void illumi_live_gi_solve_gather(
 
     if (u.points.w == 0u) {
         uint back = 0u;
+        uint rayBits[kLiveGIMaxRays];
+        for (uint i = 0u; i < kLiveGIMaxRays; ++i) rayBits[i] = 0u;
         for (uint i = 0u; i < H; ++i) {
             LiveGIRay r = results[slot * per + i];
             if (r.bits == kLiveGIBackFace) { if (i < kLiveGIBins) back++; continue; }
+            rayBits[i] = r.bits;
             float3 d = liveGISolveDirection(i);
             float3 a = float3(r.rest) * inv;
             rm += a; rx += a * d.x; ry += a * d.y; rz += a * d.z;
@@ -1086,10 +1118,16 @@ kernel void illumi_live_gi_solve_gather(
         float minD2 = 0.25 * u.grid.originSpacing.w * u.grid.originSpacing.w;
         for (uint v = 0u; v < u.points.x && mask != 0u; ++v) {
             LiveGILampPoint lp = litPoints[v];
-            if ((lp.bits & mask) == 0u) continue;
+            bool away = (lp.bits & mask) == 0u;                       // in a room this probe is not in
+            if (away && (uint(u.misc.w) & 16u) != 0u) continue;
             float w; float3 dir;
             float3 a = liveGILampTerm(lp, P, minD2, mask, w, dir) * (1.0 / (4.0 * M_PI_F));
             if (w <= 0.0) continue;
+            if (away) {
+                float seen = liveGIRoomInView(rayBits, H, dir, lp.bits);
+                if (seen <= 0.0) continue;
+                a *= seen;
+            }
             rm += a; rx += a * dir.x; ry += a * dir.y; rz += a * dir.z;
         }
         LiveGISunPart b;
