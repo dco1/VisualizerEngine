@@ -23,6 +23,12 @@ final class RTState {
     var rcDataBuffer: MTLBuffer?
     var rcDummyKeys: MTLBuffer?
     var rcDummyData: MTLBuffer?
+    /// The cache's cell (m) when THIS frame's path pass read it (a use frame), else 0 — what a later pass
+    /// of the same frame (the glass pass, DH-1837) may read it at. Zeroed at the top of every frame.
+    var rcReadCell: Float = 0
+    /// True on a frame the PATH lane lit the composite (cache or no cache) — the frames on which a pixel of
+    /// the composite is the traced answer for the surface it shows (DH-1837). Reset with `rcReadCell`.
+    var pathLaneThisFrame = false
 
     // RT diffuse (soft shadow + 1-bounce GI) buffer — written by the RT pass,
     // bilateral-filtered into the composite by `encodeRTDenoiseComposite`.

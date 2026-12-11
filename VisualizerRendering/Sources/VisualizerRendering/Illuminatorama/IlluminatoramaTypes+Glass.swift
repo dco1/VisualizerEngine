@@ -191,7 +191,11 @@ struct IlluminatoramaGlassRTUniforms {
     /// Angular size of one output pixel (radians) — sets the star point-spread and the
     /// moon's limb anti-aliasing, exactly as the primary sky branch computes it.
     var nightPixAngle: Float = 0
-    var _nightPad0: Float = 0; var _nightPad1: Float = 0; var _nightPad2: Float = 0
+    /// DH-1837 — the path lane's radiance-cache cell (m) on a frame this pass may read it, else 0.
+    var radCacheCell: Float = 0
+    /// DH-1837 — 1 ⇒ an opaque hit that is the surface visible at some pixel takes that pixel of the pre-glass composite.
+    var hitFromScreen: Float = 0
+    var _nightPad2: Float = 0
     // Interior irradiance bands — mirror of the Metal GlassRTUniforms tail.
     var interiorIrrUp: SIMD4<Float> = .zero
     var interiorIrrSide: SIMD4<Float> = .zero
@@ -222,6 +226,9 @@ struct IlluminatoramaGlassRTUniforms {
     var defocusLens: SIMD4<Float> = .zero
     /// xyz = the camera's unit view axis (depth is measured along it, as the DOF measures it).
     var cameraForward: SIMD4<Float> = SIMD4(0, 0, -1, 0)
+    /// DH-1837 — this frame's view-projection and its inverse (the G-buffer's own), for `hitFromScreen`.
+    var viewProjection: simd_float4x4 = matrix_identity_float4x4
+    var invViewProjection: simd_float4x4 = matrix_identity_float4x4
 
     mutating func setInteriorRoomGains(_ gains: [Float], enabled: Bool) {
         let p = InteriorRoomGains.pack(gains, enabled: enabled)

@@ -867,6 +867,7 @@ public final class VolumetricCloudRenderer {
             bakeDomeStrip(tile, params: params)   // releases `domeSem` via its completion handler
             return
         }
+        domeGeneration &+= 1
         if !dispatchKernel(target: outputTexture,
                            resolution: resolution,
                            label: "volSkyRender.dome",
@@ -875,6 +876,10 @@ public final class VolumetricCloudRenderer {
             domeSem.signal()
         }
     }
+
+    /// Counts every dispatch that writes the dome (`outputTexture`): a host that keeps something derived
+    /// from the dome's CONTENT (Daydream's live bounce solve, DH-1842) compares this to know it moved.
+    public private(set) var domeGeneration = 0
 
     /// Encode and commit one volSkyRender dispatch into `target`. Returns
     /// `true` if the buffer was committed (caller does NOT signal `sem` —
@@ -1026,6 +1031,7 @@ public final class VolumetricCloudRenderer {
         }
         lastDomeRenderTime = CACurrentMediaTime()
         lastBakedDomeKey = nil   // a capture bake: the next throttled tick compares afresh
+        domeGeneration &+= 1
     }
 
     // ── Reuse surface for an in-view (perspective) cloud pass ────────
@@ -1147,6 +1153,7 @@ public final class VolumetricCloudRenderer {
 
     /// Bake the next strip (caller holds `domeSem`).
     private func bakeDomeStrip(_ tile: MTLComputePipelineState, params: Params) {
+        domeGeneration &+= 1
         let from = domeNextRow, to = min(resolution.y, from + domeStripRows)
         if dispatchKernel(target: outputTexture, resolution: resolution, label: "volSkyRender.dome.strip",
                           pipeline: tile, sem: domeSem, rows: from..<to) {

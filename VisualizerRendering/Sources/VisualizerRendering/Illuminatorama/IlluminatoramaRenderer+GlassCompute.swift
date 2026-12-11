@@ -80,6 +80,11 @@ extension IlluminatoramaRenderer {
         // every row's base 0 means "face normal" — see `rtGlassCornerNormalBuffer`).
         b.buffer(gls.rtGlassCornerNormalBuffer ?? instData, offset: 0, index: 16)
         b.buffer(statsBinding, offset: 0, index: 21)   // DH-1625 — work census
+        // DH-1837 — the path lane's radiance cache, read at this pass's opaque hits when
+        // `u.radCacheCell` > 0; any buffer otherwise (the shader then never loads from it).
+        let rcOn = rts.rcReadCell > 0 && gls.radianceCacheRead
+        b.buffer((rcOn ? rts.rcKeysBuffer : nil) ?? rts.rcDummyKeys ?? instData, offset: 0, index: 22)
+        b.buffer((rcOn ? rts.rcDataBuffer : nil) ?? rts.rcDummyData ?? instData, offset: 0, index: 23)
         // DH-0718 — area lights at the refracted hit (buffer 17); dummy when none.
         b.buffer(secondaryAreaLightCount > 0 ? areaLightBuffer : instData,
                               offset: 0, index: 17)
@@ -190,6 +195,7 @@ extension IlluminatoramaRenderer {
         cenc.setTexture(targets.pos, index: 6)
         cenc.setTexture(targets.normal, index: 7)
         cenc.setTexture(pfx.hdrCompositeTexture, index: 8)
+        cenc.setTexture(gbs.depthTexture, index: 9)   // DH-1837 — the opaque scene's depth (`u.hitFromScreen`)
         let tg = MTLSize(width: 8, height: 8, depth: 1)
         cenc.dispatchThreads(MTLSize(width: targets.pos.width, height: targets.pos.height, depth: 1),
                              threadsPerThreadgroup: tg)

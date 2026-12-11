@@ -303,6 +303,7 @@ extension IlluminatoramaRenderer {
         // also runs with TAA off, nothing cleaned them at all ("dark noisy
         // blotches"). Both lighting kernels now write the same `rtDiffuseTexture`,
         // so the same chain reads it whichever one ran.
+        rts.rcReadCell = 0; rts.pathLaneThisFrame = false   // DH-1837 — set by the path pass, read by the glass pass
         if rts.rtTLASActive && rtEnabled && rtOpaqueLightingEnabled {
             encodeRTLightingTLASPass(cb)
             encodeRTDiffuseDenoiseChain(cb)

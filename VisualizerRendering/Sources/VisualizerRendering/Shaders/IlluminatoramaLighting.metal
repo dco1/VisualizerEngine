@@ -2223,12 +2223,18 @@ kernel void illumi_lighting(
     // refine (17 portals) this kernel went 141 → 48 ms, held frame unchanged. Clear ⇒ the loop as before.
     bool skipHandedApertures = (frameFlags & kFrameFlagSkipHandedApertures) != 0u
         && (frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsApertures)) != 0u;
+    // Daydream DH-1842 — an interior fragment the one-frame grid answers for (the test `interiorFrag` makes below).
+    bool gridOwnsApertures = lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && liveGI.params.z > 0.5
+        && lf(kLFInterior) && frame.interiorMask != 0u && fragLayer != 0xFFFFFFFFu && (fragLayer & frame.interiorMask) != 0u;
     const uint areaBit0 = frame.pointLightCount + frame.spotLightCount, areaBitEnd = areaBit0 + frame.areaLightCount;
     for (uint an = lightTileNext(lightTile, areaBit0, areaBitEnd);   // DH-1625 — only this tile's lights
          lf(kLFArea) && an < areaBitEnd; an = lightTileNext(lightTile, an + 1u, areaBitEnd)) {
         const uint i = an - areaBit0;
         AreaLight al = areaLights[i];
         if (skipHandedApertures && al.isAperture > 0.5) continue;
+        // Daydream DH-1842 — the one-frame live GI grid traces the openings itself (to the sky and the yard
+        // they actually show): where it answers, a window aperture is not added here as well.
+        if (gridOwnsApertures && al.isAperture > 0.5) continue;
         // Light-layer mask — same rule as point/spot. For an UNSHADOWED area light (a
         // diffuse cove/softbox, shadowSliceIndex < 0) the mask is its only containment
         // (a window portal without it lights the yard through the back of its own wall).
@@ -2634,6 +2640,19 @@ kernel void illumi_lighting(
                       abs(R.y)) * apBandFactor * roomBandGain;
             specBandW = interiorBandW * smoothstep(0.05, 0.30, roughness);
             specEnv = mix(specEnv, specBand, specBandW);
+        }
+        // Daydream DH-1842 — where the solved grid lights a room, a reflection there sees THAT ROOM: the
+        // grid's light from around the reflection vector (its lit walls, its windows, its pools), in
+        // place of the outdoor cube and of the fitted bands. Blurred — the live view traces no
+        // reflection — but at the level the room really has, which is what an export's traced
+        // reflection averages to: measured on a tiled bathroom, the cube-and-bands reflection was three
+        // times the export's and made the live view 0.9 stops the brighter of the two. Real radiance,
+        // so it is carried past `iblIntensity` and the cube-era interior factor like the bands are.
+        if (gridOwnsApertures) {
+            float4 giR = liveGISampleToward(liveGIProbes, liveGI, worldPos, N, R, fragLayer);
+            float gridSpecW = giR.a * liveGI.params.x;
+            specEnv = mix(specEnv, giR.rgb / max(frame.iblIntensity, 1e-4), gridSpecW);
+            specBandW = max(specBandW, gridSpecW);
         }
         float3 specularIBL;
         if (kLightingDFGLUTEnabled) {  // function_constant(2)

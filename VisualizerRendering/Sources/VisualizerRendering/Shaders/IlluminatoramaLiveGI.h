@@ -31,13 +31,15 @@ struct LiveGIProbe {
 struct LiveGIGrid {
     float4 originSpacing;   // xyz = world position of probe (0,0,0); w = metres between probes
     uint4  dimsEnabled;     // xyz = probes per axis; w = 1 when the grid is live (0 ⇒ never read)
-    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = spare; w = spare
+    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842); w = spare
 };
 
-/// The interreflected light arriving at `P` on a surface facing `N` — rgb as E/π (what `albedo ×` wants),
-/// a = how much of the lookup the grid could answer (0 ⇒ no usable probe: the caller adds nothing).
-static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g,
-                                  float3 P, float3 N, uint layerBits)
+/// The light arriving at `P`, on a surface facing `N`, from around the direction `D` — rgb as E/π (what
+/// `albedo ×` wants when `D` is `N`; the room a reflection sees, blurred, when `D` is the reflection
+/// vector), a = how much of the lookup the grid could answer (0 ⇒ no usable probe: the caller adds
+/// nothing). `N` chooses the probes (those in front of the surface); `D` is where they are asked to look.
+static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGIGrid g,
+                                        float3 P, float3 N, float3 D, uint layerBits)
 {
     float spacing = g.originSpacing.w;
     float3 q = (P - g.originSpacing.xyz) / spacing;
@@ -62,7 +64,7 @@ static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g
         float ahead = dot(float3(c) - q, N);                              // in grid cells
         if (ahead < -0.02) continue;
         float facing = 0.25 + 0.75 * saturate(ahead * 2.0);
-        float3 e = p.mean.xyz + 2.0 * (p.dirX.xyz * N.x + p.dirY.xyz * N.y + p.dirZ.xyz * N.z);
+        float3 e = p.mean.xyz + 2.0 * (p.dirX.xyz * D.x + p.dirY.xyz * D.y + p.dirZ.xyz * D.z);
         // First-order ringing: opposite a strong source the fit dips under zero; no light is negative,
         // and a surface never gets less than a share of the probe's mean.
         e = max(e, p.mean.xyz * 0.15);
@@ -74,6 +76,13 @@ static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g
     // A lookup most of whose corners were refused still answers in full (renormalised) once a fifth of
     // its weight is there; under that it fades out rather than extrapolate one far corner.
     return float4(sum / wSum, saturate(support * 5.0));
+}
+
+/// The interreflected light arriving at `P` on a surface facing `N`.
+static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g,
+                                  float3 P, float3 N, uint layerBits)
+{
+    return liveGISampleToward(probes, g, P, N, N, layerBits);
 }
 
 #endif

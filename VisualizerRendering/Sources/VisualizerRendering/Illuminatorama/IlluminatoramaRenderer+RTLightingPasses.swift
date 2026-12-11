@@ -97,6 +97,8 @@ extension IlluminatoramaRenderer {
         let rcCell = pathOn ? max(0, rtPathRadianceCacheCell) : 0
         u.radCacheCell = rcCell > 0 ? (rts.rcFramesSinceReset < rtPathRadianceCacheBuildFrames ? rcCell : -rcCell) : 0
         if rcCell > 0 { rts.rcFramesSinceReset += 1 }
+        rts.rcReadCell = u.radCacheCell < 0 ? -u.radCacheCell : 0
+        rts.pathLaneThisFrame = pathOn
         // A build frame needs one full walk per pixel, not `giRays` of them: the cache averages
         // millions of walks either way, and the reads are where the extra paths pay.
         if u.radCacheCell > 0 { u.giRays = min(u.giRays, UInt32(max(1, rtPathRadianceCacheBuildRays))) }

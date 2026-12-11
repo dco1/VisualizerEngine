@@ -78,6 +78,10 @@ public struct IlluminatoramaLiveGIStatus: Equatable, Sendable {
     public var raysLastFrame = 0
     /// The grid is still catching up with the last change (full budget, short memory behind it).
     public var following = false
+    /// Whole-grid solves since the last reset (the one-frame mode).
+    public var solves = 0
+    /// Room censuses since the last reset (the one-frame mode).
+    public var censuses = 0
 }
 
 @MainActor
@@ -144,6 +148,31 @@ final class LiveGIState {
     /// A sync the grid is waiting on (the scene has not held still yet), and how many frames in a row
     /// the grid has had work outstanding — see `liveGIPending`.
     var syncOwed = false
+
+    // ── The one-frame solve (DH-1842; `IlluminatoramaRenderer+LiveGISolve.swift`) ──
+    /// The whole grid is solved, complete, in the frame something changed; nothing is remembered.
+    var instant = false
+    var sphereRays = 64
+    var apertureSide = 3
+    var sunSide = 4
+    var bouncePasses = 4
+    var instantStableFrames = 2
+    /// Geometry has moved since the last solve was asked for (the one-frame mode).
+    var sceneMoved = false
+    var maxLitPoints = 1024
+    var solveOwed = true
+    var censusOwed = true
+    let censusFlag = LiveGICensusFlag()
+    var scratchProbes: MTLBuffer?
+    var baseParts: MTLBuffer?
+    var hits: MTLBuffer?
+    var aperturePicks: MTLBuffer?
+    var litPoints: MTLBuffer?
+    var solvePipelines: [String: MTLComputePipelineState] = [:]
+    /// Every opening the house has onto the outdoors (`liveGIOpenings`), and its copy for the kernels.
+    var openings: [IlluminatoramaAreaLight] = []
+    var skyGeneration = 0
+    var openingsBuffer: MTLBuffer?
     var pendingFrames = 0
     var pendingPatience = 900
     var status = IlluminatoramaLiveGIStatus()
@@ -214,20 +243,26 @@ extension IlluminatoramaRenderer {
         lgi.sweepsSinceSun = 0; lgi.sweepsSinceLights = 0; lgi.sweepsSinceScene = 0
         lgi.status.sweeps = 0; lgi.status.updates = 0; lgi.status.tlasSyncs = 0; lgi.status.deferredFrames = 0
         lgi.status.liveProbes = 0; lgi.status.changes = 0; lgi.status.raysLastFrame = 0
+        lgi.status.solves = 0; lgi.status.censuses = 0
+        lgi.solveOwed = true; lgi.censusOwed = true
+        lgi.censusFlag.reset()
+        if let b = lgi.scratchProbes { memset(b.contents(), 0, b.length) }
     }
 
     /// What changed, for `liveGINoteChange`: it decides which of a probe's two memories is cut short.
-    public enum LiveGIChange: Sendable { case scene, lights, sun }
+    public enum LiveGIChange: Sendable { case scene, lights, sun, rebuilt }
 
     /// The lighting or the scene changed: the probes forget quickly for the next sweeps. The renderer
     /// calls this itself for its lights, its sun and a TLAS sync; a host calls it for anything else
     /// that changes what a room's surfaces send back (a material, a wall colour).
     public func liveGINoteChange(_ kind: LiveGIChange = .scene) {
+        lgi.solveOwed = true
+        if kind == .rebuilt { lgi.censusOwed = true }
         switch kind {
-        case .scene:
+        case .scene, .rebuilt:
             lgi.sweepsSinceScene = 0
             // Walls may have moved: every probe's room is asked again, from the top of the list.
-            lgi.census = true; lgi.liveCount = 0; lgi.cursor = 0
+            if !lgi.instant { lgi.census = true; lgi.liveCount = 0; lgi.cursor = 0 }
         case .lights: lgi.sweepsSinceLights = 0
         case .sun: lgi.sweepsSinceSun = 0
         }
@@ -260,24 +295,44 @@ extension IlluminatoramaRenderer {
     /// canvas rests after 150). Gives up after `pendingPatience` frames in a row, so a scene that
     /// never holds still cannot keep a host awake for ever.
     public var liveGIPending: Bool {
-        liveGIWanted && lgi.pendingFrames > 0 && lgi.pendingFrames < lgi.pendingPatience
+        if lgi.instant {
+            return liveGIWanted && (lgi.solveOwed || lgi.censusOwed || lgi.censusFlag.inFlight)
+                && lgi.pendingFrames < lgi.pendingPatience
+        }
+        return liveGIWanted && lgi.pendingFrames > 0 && lgi.pendingFrames < lgi.pendingPatience
     }
 
     /// Pixels read the grid this frame (it exists; it may be mid-fill or holding through an edit).
     var liveGIReadable: Bool { liveGIWanted && lgi.probes != nil && lgi.grid.dimsEnabled.w != 0 }
+    /// The grid exists (allocated for this frame), whether or not the frame may read it yet.
+    var liveGIAllocated: Bool { liveGIWanted && lgi.probes != nil }
 
     /// (Re)allocate the grid for the host's box. Called once per frame before the uniforms are packed.
     func prepareLiveGIFrame() {
-        guard liveGIWanted, let box = lgi.bounds else {
+        guard liveGIWanted, let hostBox = lgi.bounds else {
             lgi.grid.dimsEnabled.w = 0
             lgi.pendingFrames = 0
             return
         }
-        let work = lgi.syncOwed || lgi.sweepsSinceChange < lgi.catchUpSweeps
+        let work = lgi.instant ? (lgi.solveOwed || lgi.censusOwed || lgi.censusFlag.inFlight)
+            : (lgi.syncOwed || lgi.sweepsSinceChange < lgi.catchUpSweeps)
         lgi.pendingFrames = work ? min(lgi.pendingFrames + 1, lgi.pendingPatience) : 0
+        // The one-frame mode stands its lattice on the WORLD's (the box grown to whole steps), so a
+        // box that moves — an outer wall dragged — keeps every probe it still covers where it was,
+        // and re-makes the grid only when it crosses a step.
+        var box = hostBox
+        if lgi.instant {
+            // In plan only (storeys do not slide), and a step's fraction off the round numbers: walls
+            // are drawn on those, and a probe standing in a wall's own plane belongs to both its rooms.
+            let s = lgi.spacing, off = SIMD3<Float>(0.3 * s, 0, 0.3 * s)
+            let lo = ((box.min - off) / s).rounded(.down) * s + off, hi = ((box.max - off) / s).rounded(.up) * s + off
+            box.min = SIMD3(lo.x, box.min.y, lo.z)
+            box.max = SIMD3(hi.x, box.max.y, hi.z)
+        }
         let key: [Float] = [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z,
                             lgi.spacing, Float(lgi.maxProbes)]
         if key != lgi.gridKey || lgi.probes == nil {
+            let carried = liveGICarriedAnswer()
             let extent = simd_max(box.max - box.min, SIMD3<Float>(repeating: 0.01))
             var spacing = lgi.spacing
             func dims(_ s: Float) -> SIMD3<Int> {
@@ -301,9 +356,11 @@ extension IlluminatoramaRenderer {
             lgi.grid.dimsEnabled = SIMD4(UInt32(d.x), UInt32(d.y), UInt32(d.z), 0)
             lgi.status = IlluminatoramaLiveGIStatus(probeCount: count, dims: d, spacing: spacing)
             resetLiveGI()
+            if let carried { liveGIRestore(carried) }
         }
-        lgi.grid.dimsEnabled.w = lgi.probes == nil ? 0 : 1
-        lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, 0, 0)
+        // The one-frame mode is read only once it has an answer: until then the frame is lit as if the grid were off.
+        lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : 1
+        lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? 1 : 0, 0)
     }
 
     /// The lighting kernel's two live-GI bindings (buffers 14, 15) — the grid, or a dead stand-in.
@@ -323,6 +380,7 @@ extension IlluminatoramaRenderer {
     func liveGIDefersTLASSync() -> Bool {
         lgi.status.raysLastFrame = 0
         lgi.syncOwed = false
+        if lgi.instant { return liveGISolveLeavesTheTLASAlone() }
         if lgi.framesSinceSync < Int.max { lgi.framesSinceSync += 1 }
         // The FIRST build is not deferred: it is the scene's one expensive sync (every mesh's BLAS —
         // 15–30 ms on a one-room house, 45 ms on Daydream's 4000 Sunset), and waiting for the scene to
@@ -347,7 +405,7 @@ extension IlluminatoramaRenderer {
     /// light (measured there: 8 such changes in 50 orbit frames over 14 cones). Each class is sorted
     /// by where its lights are, to the millimetre, so only a light that moved, turned or changed
     /// colour is a change.
-    private func liveGILightingFingerprint() -> [Float] {
+    func liveGILightingFingerprint() -> [Float] {
         func ordered(_ rows: [[Float]]) -> [Float] {
             rows.sorted { a, b in
                 for k in 0..<min(a.count, b.count) {
@@ -362,6 +420,11 @@ extension IlluminatoramaRenderer {
         let sun = simd_normalize(rtSunDirection)
         f += [sun.x, sun.y, sun.z, rtSunColor.x, rtSunColor.y, rtSunColor.z,
               Float(pointLights.count), Float(spotLights.count), Float(areaLights.count)]
+        if lgi.instant {                                              // the sky the openings show, and the openings
+            f += [iblIntensity, ambientColor.x, ambientColor.y, ambientColor.z, Float(lgi.openings.count),
+                  Float(lgi.skyGeneration & 0xFFFFF), scotopicDesaturation]
+            for o in lgi.openings { f += [o.center.x, o.center.y, o.center.z, o.ex.x, o.ex.z, o.ey.y, o.apertureOpacity] }
+        }
         f += ordered(pointLights.map { l in [l.position.x, l.position.y, l.position.z, l.radius, l.color.x, l.color.y, l.color.z] })
         f += ordered(spotLights.map { l in
             [l.position.x, l.position.y, l.position.z, l.direction.x, l.direction.y, l.direction.z, l.outerCone, l.radius,
@@ -377,7 +440,7 @@ extension IlluminatoramaRenderer {
     /// Has the lighting moved since the probes last forgot? 2 % (or 2 cm) is a change; a flicker under
     /// that is not, and keeps accumulating against the same reference until it is. The first six
     /// numbers are the sun's.
-    private func liveGINoteLightingChanges() {
+    func liveGINoteLightingChanges() {
         let now = liveGILightingFingerprint()
         let was = lgi.lightingSeen
         var sun = false, lights = now.count != was.count
@@ -440,6 +503,7 @@ extension IlluminatoramaRenderer {
 
     /// Re-trace this frame's slice of the grid. After `updateRTAccel`; no-op without a live TLAS.
     func encodeLiveGIUpdate(_ cb: MTLCommandBuffer) {
+        if lgi.instant { encodeLiveGISolve(cb); return }
         guard liveGIReadable, rts.rtTLASActive, let tlas = rts.rtTLAS, let probes = lgi.probes, let sunParts = lgi.sunParts,
               let instData = rts.rtInstanceDataBuffer, let objN = rts.rtObjNormalBuffer else { return }
         if lgi.tracePipeline == nil || lgi.resolvePipeline == nil || lgi.pickPipeline == nil {

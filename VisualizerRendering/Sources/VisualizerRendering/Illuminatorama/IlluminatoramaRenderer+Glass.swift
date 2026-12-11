@@ -67,6 +67,11 @@ final class GlassState {
     /// The compute path (DH-1625, `IlluminatoramaRenderer+GlassCompute.swift`): the lever, the nearest-surface
     /// raster's pipeline + depth state, and its targets (world position + instance, normal, depth copy).
     var computeEnabled = true
+    /// DH-1837 — false keeps the fitted room fill at this pass's hits on the path lane. OFF as landed: it
+    /// changes what every export shows through a pane, and that picture is the host's to switch on.
+    var radianceCacheRead = false
+    /// DH-1837 — false re-shades every hit, visible on screen or not. OFF as landed, with the above.
+    var hitsFromScreen = false
     var surfacePipeline: MTLRenderPipelineState?
     var surfaceDepthState: MTLDepthStencilState?
     var surfacePos: MTLTexture?
@@ -81,18 +86,19 @@ final class GlassState {
 public struct IlluminatoramaGlassStats: Sendable, CustomStringConvertible {
     public let fragments, frontDiscards, refractionPaths, refractionSteps, refractionGlassHits,
                refractionTIR, refractionShaded, refractionSky, refractionBudget,
-               reflectionRays, reflectionShaded, screenSpaceReplaced: UInt32
+               reflectionRays, reflectionShaded, screenSpaceReplaced, hitsFromScreen, hitsFromCache: UInt32
     init(_ w: [UInt32]) {
         func v(_ i: Int) -> UInt32 { i < w.count ? w[i] : 0 }
         fragments = v(1); frontDiscards = v(2); refractionPaths = v(3); refractionSteps = v(4)
         refractionGlassHits = v(5); refractionTIR = v(6); refractionShaded = v(7); refractionSky = v(8)
         refractionBudget = v(9); reflectionRays = v(10); reflectionShaded = v(11); screenSpaceReplaced = v(12)
+        hitsFromScreen = v(13); hitsFromCache = v(14)
     }
     public var description: String {
         "fragments \(fragments) · front-discard \(frontDiscards) · refr paths \(refractionPaths) steps \(refractionSteps) "
             + "(glass hits \(refractionGlassHits), TIR \(refractionTIR)) → shaded \(refractionShaded) sky \(refractionSky) "
             + "budget-out \(refractionBudget) · refl rays \(reflectionRays) shaded \(reflectionShaded) "
-            + "· screen-space replaced \(screenSpaceReplaced)"
+            + "· screen-space replaced \(screenSpaceReplaced) · hits from screen \(hitsFromScreen), from cache \(hitsFromCache)"
     }
 }
 
@@ -104,6 +110,20 @@ extension IlluminatoramaRenderer {
     public var glassStatsEnabled: Bool {
         get { gls.statsEnabled }
         set { gls.statsEnabled = newValue }
+    }
+
+    /// On the path lane, a surface seen in or through a pane takes its light from the radiance cache the
+    /// path pass built (DH-1837) instead of the fitted room fill. Default off (see `radianceCacheRead`).
+    public var rtGlassReadsRadianceCache: Bool {
+        get { gls.radianceCacheRead }
+        set { gls.radianceCacheRead = newValue }
+    }
+
+    /// On the path lane, a surface seen in or through a pane that is ALSO visible on screen takes its pixel
+    /// of the frame instead of being shaded a second time (DH-1837). Default off (see `hitsFromScreen`).
+    public var rtGlassHitsFromScreen: Bool {
+        get { gls.hitsFromScreen }
+        set { gls.hitsFromScreen = newValue }
     }
 
     /// The census of the LAST glass pass that ran with `glassStatsEnabled` — read it after a blocking
@@ -446,6 +466,8 @@ extension IlluminatoramaRenderer {
         u.pointLightCount = (rtShade && glassHitLocalLightsEnabled) ? UInt32(pointLights.count) : 0
         u.spotLightCount = (rtShade && glassHitLocalLightsEnabled) ? UInt32(spotLights.count) : 0
         u.interiorMask = (rtShade && glassHitInteriorFillEnabled) ? interiorLayerMask : 0
+        u.radCacheCell = (rtShade && gls.radianceCacheRead && rts.rcKeysBuffer != nil && rts.rcDataBuffer != nil)
+            ? rts.rcReadCell : 0
         u.interiorIBLUp = max(0, interiorIBLUp)
         u.interiorIBLSide = max(0, interiorIBLSide)
         u.interiorAmbient = max(0, interiorAmbient)
@@ -497,6 +519,12 @@ extension IlluminatoramaRenderer {
         let defocusK = max(1, min(4, rtGlassDefocusTraceFactor))
         let defocusOn = useRT && defocusK > 1 && dofEnabled && dofCoCCoefficient > 0
             && !camera.isOrthographic && ensureGlassDefocusTargets(k: defocusK)
+        // DH-1837 — the compute path only (it can read the scene's depth; the fragment pass has it attached),
+        // and on a frame the path lane lit the composite: then the pixel IS the traced answer.
+        let computePath = useRT && !defocusOn && gls.computeEnabled
+        u.viewProjection = fu.viewProjection
+        u.invViewProjection = fu.invViewProjection
+        u.hitFromScreen = (computePath && gls.hitsFromScreen && ssTransmissionOn && rts.pathLaneThisFrame) ? 1 : 0
         var lowU = u
         if defocusOn {
             let k = Float(defocusK)
@@ -540,9 +568,12 @@ extension IlluminatoramaRenderer {
 
         let statsBinding = glassStatsBinding()   // reset once per pass, shared by both draw passes
         // RT glass runs on a compute pass unless the defocus trace (fragment-only) is on — DH-1625.
-        if useRT && !defocusOn && gls.computeEnabled,
-           encodeGlassCompute(cb, groups: groups, offsets: offsets, cacheOn: cacheOn, statsBinding: statsBinding) {
-            return
+        if computePath {
+            if encodeGlassCompute(cb, groups: groups, offsets: offsets, cacheOn: cacheOn, statsBinding: statsBinding) { return }
+            if u.hitFromScreen != 0 {   // the fragment pass below has no scene depth to read
+                u.hitFromScreen = 0
+                memcpy(glassRTUniformBuffer.contents(), &u, MemoryLayout<IlluminatoramaGlassRTUniforms>.stride)
+            }
         }
         /// One glass draw pass's state, bindings and draws. `lowRes` = the defocus trace's
         /// reduced-resolution pass: its uniforms go in by value, and the low-res result is not

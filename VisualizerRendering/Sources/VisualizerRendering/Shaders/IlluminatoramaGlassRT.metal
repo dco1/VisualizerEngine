@@ -7,6 +7,7 @@
 #include "IlluminatoramaSecondary.h"
 using namespace metal;
 using namespace raytracing;
+#include "IlluminatoramaRadianceCache.h"
 
 // ── ILLUMINATORAMA AAA RAY-TRACED GLASS (#60) ────────────────────────────────
 //
@@ -122,7 +123,13 @@ struct GlassRTUniforms {
     float4 nightMoonDir;        // xyz = unit direction toward the moon
     float4 nightSunDir;         // xyz = unit direction toward the (below-horizon) sun
     float  nightPixAngle;       // angular size of one output pixel (radians)
-    float  _nightPad0; float _nightPad1; float _nightPad2;
+    // Daydream DH-1837 — the path lane's radiance cache at this pass's opaque hits: its cell size (m)
+    // on a frame the cache may be read, else 0 (⇒ the fitted room fill, exactly as before).
+    float  radCacheCell;
+    // Daydream DH-1837 — > 0.5: an opaque hit that is the surface already visible at some pixel takes that
+    // pixel of the pre-glass composite (`viewProjection` / `invViewProjection` + the scene depth find it).
+    float  hitFromScreen;
+    float _nightPad2;
     // ── Interior irradiance bands (mirror of FrameUniforms.interiorIrr*) ─────
     // The room seen THROUGH a pane must agree with the room beside it: without
     // these, the deferred pass fixes the lawn-green ceiling and the same ceiling
@@ -153,6 +160,9 @@ struct GlassRTUniforms {
     float4 defocusLens;
     // xyz = the camera's unit view axis (the DOF measures depth along it).
     float4 cameraForward;
+    // DH-1837 — this frame's (jittered) view-projection and its inverse, as the G-buffer was drawn with.
+    float4x4 viewProjection;
+    float4x4 invViewProjection;
 };
 
 // ── Defocus trace: shade the pane at the resolution the lens resolves ─────────
@@ -461,6 +471,13 @@ struct GlassRTState {
     /// Per-frame work census (Daydream DH-1625), `GlassStat` slots. Written only by the `kGlassStats`
     /// variant (the host's `glassStatsEnabled`); a bound dummy otherwise, never touched.
     device atomic_uint*          stats;
+    /// The path lane's radiance cache (IlluminatoramaRadianceCache.h); dummies unless `u.radCacheCell` > 0.
+    device atomic_uint*          rcKeys;
+    device atomic_float*         rcData;
+    /// The pixel this pane fragment is drawn at (pixel centres), for `u.hitFromScreen`.
+    float2                       panePixel;
+    /// The camera's distance to this pane fragment on a path THROUGH the pane; 0 on a reflected one.
+    float                        paneDist;
 };
 
 /// The census variant (`IlluminatoramaRenderer.glassStatsFunctionConstantIndex`). Undefined or false ⇒ every
@@ -483,6 +500,8 @@ enum GlassStat : uint {
     kGlassStatRefrBudget = 9u,     // paths that ran out of bounces
     kGlassStatReflRays = 10u,      // reflection rays
     kGlassStatReflShaded = 11u,    // …that shaded an opaque hit
+    kGlassStatHitFromScreen = 13u, // opaque hits (either lobe) taken from the pre-glass composite (DH-1837)
+    kGlassStatHitFromCache = 14u,  // …and from the path lane's radiance cache
     kGlassStatSSReplaced = 12u,    // fragments whose traced refraction screen space replaced in full (w = 1)
     kGlassStatCount = 16u
 };
@@ -530,6 +549,8 @@ static float3 shadeOpaqueHit(thread intersector<triangle_data, instancing>& isec
                              texture2d<float, access::sample> surfAtlas,
                              texturecube<float, access::sample> irrCube,
                              texture2d_array<float, access::sample> albedoAtlas,
+                             texture2d<float, access::sample> backdrop,
+                             texture2d<float, access::sample> sceneDepth,
                              thread uint& seed,
                              intersection_result<triangle_data, instancing> res)
 {
@@ -540,6 +561,82 @@ static float3 shadeOpaqueHit(thread intersector<triangle_data, instancing>& isec
     h.P = hitP; h.N = hitN; h.bary = bary;
     h.instanceID = iid; h.primitiveID = prim;
     h.muO = saturate(-dot(hitN, rd));                  // DH-1301
+    // Daydream DH-1837 — THE SURFACE IS ALREADY ON SCREEN. A flat pane moves the view by a fraction of a
+    // pixel, so what a ray through it lands on is, nearly always, the surface the frame already shows at
+    // some pixel — lit there by the full pipeline (on the path lane: traced, filtered, textured, with its
+    // contact shadows and the air in front of it). Find that pixel, and when the scene's depth there IS
+    // this point, take it. That is the same picture as the wall beside the pane by construction, at any
+    // angle of view, where a re-shade is a second, poorer account of it. A hit that is off screen or
+    // hidden behind something (most of what a pane REFLECTS) carries on below.
+    //   Where to look: the hit's own projection; then the pane's own pixel (the pixel straight behind
+    //   the glass shows the same surface a few millimetres along); then the four pixels around the
+    //   projection. A hit past the frame's far clip is the sky the frame shows there (a far lawn's last
+    //   rows, which the frame does not draw, made a second horizon line).
+    //   How close is close: 3 % of the distance (+ 3 cm), plus two pixels' own length along a surface
+    //   seen at a slant — never more than a quarter of the distance, so never a different wall.
+    if (u.hitFromScreen > 0.5) {
+        float2 size = float2(sceneDepth.get_width(), sceneDepth.get_height());
+        float3 toHit = hitP - u.cameraWorldPos;
+        float dist = length(toHit);
+        float slant = max(abs(dot(hitN, toHit / max(dist, 1e-4))), 0.02);
+        float tol = min(0.03 + 0.03 * dist + 2.0 * dist * u.nightPixAngle / slant, 0.03 + 0.25 * dist);
+        float4 clip = u.viewProjection * float4(hitP, 1.0);
+        float2 uv0 = clip.w > 1e-4 ? float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5) : float2(-1.0);
+        for (uint k = 0u; k < 6u; ++k) {
+            float2 uv = uv0;
+            if (k == 1u) uv = st.panePixel / size;
+            else if (k >= 2u) uv = uv0 + (float2(k == 2u ? 1.5 : (k == 3u ? -1.5 : 0.0), k == 4u ? 1.5 : (k == 5u ? -1.5 : 0.0)) / size);
+            if (any(uv <= 0.002) || any(uv >= 0.998)) continue;
+            float d = sceneDepth.read(uint2(uv * size)).r;
+            float4 w = u.invViewProjection * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+            float3 seen = w.xyz / w.w;
+            float seenDist = distance(seen, u.cameraWorldPos);
+            // …or the frame draws nothing that far (the hit is past its far clip, and it shows sky there)…
+            bool pastFar = k != 1u && d >= 0.99999 && dist >= 0.9 * seenDist;
+            if (distance(seen, hitP) < tol || pastFar) {
+                constexpr sampler scrSmp(filter::linear, address::clamp_to_edge);
+                glassStat(st, kGlassStatHitFromScreen);
+                return backdrop.sample(scrSmp, uv, level(0.0)).rgb;
+            }
+        }
+        // THROUGH the pane only: a thick pane seen at a slant shifts the view by its own 2–3 mm, so beside
+        // a window frame the ray clears the frame and lands on ground the frame HIDES from the camera — a
+        // rim, a few pixels wide, that was re-shaded without the air in front of it (a green line down the
+        // pane's edge). The same surface shows a few pixels along; take the nearest pixel that is it.
+        if (st.paneDist > 0.0 && all(uv0 > 0.002) && all(uv0 < 0.998)) {
+            for (uint ring = 1u; ring <= 3u; ++ring) {
+                for (uint a = 0u; a < 8u; ++a) {
+                    float ang = float(a) * 0.7853982;
+                    float2 uv = uv0 + float2(cos(ang), sin(ang)) * (3.0 * float(ring)) / size;
+                    if (any(uv <= 0.002) || any(uv >= 0.998)) continue;
+                    float d = sceneDepth.read(uint2(uv * size)).r;
+                    float4 w = u.invViewProjection * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+                    if (distance(w.xyz / w.w, hitP) < tol) {
+                        constexpr sampler scrSmp(filter::linear, address::clamp_to_edge);
+                        glassStat(st, kGlassStatHitFromScreen);
+                        return backdrop.sample(scrSmp, uv, level(0.0)).rgb;
+                    }
+                }
+            }
+        }
+    }
+    // Daydream DH-1837 — on the PATH lane a surface seen in or through a pane is lit the way a directly
+    // seen one is: by the traced light — for a hit the screen could not answer (above). The radiance cache holds the light leaving this patch, averaged
+    // over many paths; read it and put the texture's own detail back over the cell's mean — what the
+    // path kernel's reflection does at its hits. With the fitted room fill instead, a room in a pane's
+    // reflection came out several times brighter than the room itself (measured: a far wall +0.29 st
+    // through a head-on pane, all of it the reflected near room; +1.6 st where the view was traced).
+    // A lamp's own surface, or a cell with no samples yet, keeps the re-shade below.
+    if (u.radCacheCell > 0.0 && all(secondaryEmission(iid, st.sec.insts) <= 0.0)) {
+        float3 Lo;
+        float2 jitter = float2(rnd(seed), rnd(seed));
+        if (rcLeaving(st.rcKeys, st.rcData, hitP, hitN, u.radCacheCell, jitter, Lo)) {
+            float3 mean = st.sec.insts[iid].albedoTriBase.xyz;
+            float3 detail = clamp(secondaryAlbedo(h, p, st.sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
+            glassStat(st, kGlassStatHitFromCache);
+            return Lo * detail;
+        }
+    }
     // DH-0622 — a surface-cache card supplies only the hit's multi-bounce indirect term; the
     // hit is shaded by the one secondary shader either way. A non-resident card (budget
     // streaming zeroed its rect) takes the fill estimate of the same light instead.
@@ -586,6 +683,8 @@ static float3 traceRefractionPath(
     texture2d<float, access::sample> surfAtlas,
     texturecube<float, access::sample> irrCube,
     texture2d_array<float, access::sample> albedoAtlas,
+    texture2d<float, access::sample> backdrop,
+    texture2d<float, access::sample> sceneDepth,
     thread uint& seed,
     thread float3& outAbsorb,
     thread float3& outExitDir,
@@ -691,7 +790,7 @@ static float3 traceRefractionPath(
         glassStat(st, kGlassStatRefrShaded);
         float3 rad = shadeOpaqueHit(isect, accel, iid, res.primitive_id,
                                     res.triangle_barycentric_coord, hitP, r.direction,
-                                    u, st, surfAtlas, irrCube, albedoAtlas, seed, res);
+                                    u, st, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed, res);
         outAbsorb = throughput;
         outExitDir = normalize(r.direction);
         return throughput * rad;
@@ -714,6 +813,8 @@ static float3 traceReflection(
     texture2d<float, access::sample> surfAtlas,
     texturecube<float, access::sample> irrCube,
     texture2d_array<float, access::sample> albedoAtlas,
+    texture2d<float, access::sample> backdrop,
+    texture2d<float, access::sample> sceneDepth,
     thread uint& seed)
 {
     float eps = max(u.rayTMin, 1e-3);
@@ -740,7 +841,7 @@ static float3 traceReflection(
     glassStat(st, kGlassStatReflShaded);
     return shadeOpaqueHit(isect, accel, res.instance_id, res.primitive_id,
                           res.triangle_barycentric_coord, hitP, r.direction,
-                          u, st, surfAtlas, irrCube, albedoAtlas, seed, res);
+                          u, st, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed, res);
 }
 
 /// What one glass pixel needs from the raster: the nearest pane's surface point (DH-1625). The fragment
@@ -778,11 +879,14 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
     const device float*              spotProfiles,  // DH-0540 — the spot-profile rows
     const device float*              cloudShadow,   // DH-1462 — cloud sun transmittance (dummy when off)
     device atomic_uint*              glassStats,   // DH-1625 — work census (kGlassStats variant only)
+    device atomic_uint*              rcKeys,       // DH-1837 — the path lane's radiance cache (dummies when off)
+    device atomic_float*             rcData,
     texture2d<float, access::sample> sky,
     texture2d<float, access::sample> surfAtlas,
     texture2d<float, access::sample> backdrop,
     texturecube<float, access::sample> irrCube,
-    texture2d_array<float, access::sample> albedoAtlas)
+    texture2d_array<float, access::sample> albedoAtlas,
+    texture2d<float, access::sample> sceneDepth)   // DH-1837 — the scene's depth (compute path; `backdrop` again where `u.hitFromScreen` is 0)
 {
     GlassInstance gi = instances[in.instanceID];
     float ior        = max(1.0, gi.tintIor.w);
@@ -809,6 +913,11 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
     st.soupTriBase = soupTriBase; st.surfCardRect = surfCardRect; st.surfCards = surfCards;
     st.cornerN = cornerN;
     st.stats = glassStats;
+    st.rcKeys = rcKeys; st.rcData = rcData;
+    st.panePixel = in.pixel;
+    st.paneDist = length(u.cameraWorldPos - in.worldPos);
+    GlassRTState reflSt = st;                  // a reflected path is not behind the pane's own pixel
+    reflSt.panePixel = float2(-1.0); reflSt.paneDist = 0.0;
     glassStat(st, kGlassStatFragments);
 
     intersector<triangle_data, instancing> isect;
@@ -925,7 +1034,7 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
         }
         float3 pathAbsorb, pathExit;
         float3 c = traceRefractionPath(isect, accel, P, V, N, iorS, tint, density,
-                                       roughness, u, st, sky, surfAtlas, irrCube, albedoAtlas, seed,
+                                       roughness, u, st, sky, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed,
                                        pathAbsorb, pathExit, stratum);
         if (dispersive) acc[s] = c[s];
         else acc += c;
@@ -1008,7 +1117,7 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
         uint nRefl = secondaryConeSamples(roughness, kGlassConeK, 2.0, 3u);
         float3 acc = float3(0.0);
         for (uint s = 0u; s < nRefl; ++s) {
-            acc += traceReflection(isect, accel, P, N, R, roughness, u, st, sky, surfAtlas, irrCube, albedoAtlas, seed);
+            acc += traceReflection(isect, accel, P, N, R, roughness, u, reflSt, sky, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed);
         }
         refl = acc / float(nRefl);
     }
@@ -1044,6 +1153,8 @@ fragment float4 illumi_glass_rt_fs(
     const device float*              spotProfiles [[buffer(18)]],  // DH-0540 — the spot-profile rows
     const device float*              cloudShadow [[buffer(19)]],   // DH-1462 — cloud sun transmittance (dummy when off)
     device atomic_uint*              glassStats  [[buffer(21)]],   // DH-1625 — work census (kGlassStats variant only)
+    device atomic_uint*              rcKeys      [[buffer(22)]],   // DH-1837 — radiance cache keys (dummy when off)
+    device atomic_float*             rcData      [[buffer(23)]],   //           … and rgb + count
     texture2d<float, access::sample> sky         [[texture(0)]],
     texture2d<float, access::sample> surfAtlas   [[texture(1)]],
     texture2d<float, access::sample> backdrop    [[texture(2)]],
@@ -1070,7 +1181,7 @@ fragment float4 illumi_glass_rt_fs(
     GlassPixelIn pin;
     pin.worldPos = in.worldPos; pin.worldNormal = in.worldNormal;
     pin.instanceID = in.instanceID; pin.pixel = in.clipPos.xy;
-    float4 c = glassShadePixel(pin, true, u, instances, accel, insts, objNormal, glassData, triCard, triUVa, triUVc, soupTriBase, surfCardRect, surfCards, objUV, albedoUVScale, pointLights, spotLights, cornerN, areaLights, spotProfiles, cloudShadow, glassStats, sky, surfAtlas, backdrop, irrCube, albedoAtlas);
+    float4 c = glassShadePixel(pin, true, u, instances, accel, insts, objNormal, glassData, triCard, triUVa, triUVc, soupTriBase, surfCardRect, surfCards, objUV, albedoUVScale, pointLights, spotLights, cornerN, areaLights, spotProfiles, cloudShadow, glassStats, rcKeys, rcData, sky, surfAtlas, backdrop, irrCube, albedoAtlas, backdrop);
     if (c.a < 0.0) { discard_fragment(); return float4(0.0); }
     return c;
 }
@@ -1120,6 +1231,8 @@ kernel void illumi_glass_rt_cs(
     const device float*              spotProfiles [[buffer(18)]],  // DH-0540 — the spot-profile rows
     const device float*              cloudShadow [[buffer(19)]],   // DH-1462 — cloud sun transmittance (dummy when off)
     device atomic_uint*              glassStats  [[buffer(21)]],   // DH-1625 — work census (kGlassStats variant only)
+    device atomic_uint*              rcKeys      [[buffer(22)]],   // DH-1837 — radiance cache keys (dummy when off)
+    device atomic_float*             rcData      [[buffer(23)]],   //           … and rgb + count
     texture2d<float, access::sample> sky         [[texture(0)]],
     texture2d<float, access::sample> surfAtlas   [[texture(1)]],
     texture2d<float, access::sample> backdrop    [[texture(2)]],
@@ -1127,7 +1240,8 @@ kernel void illumi_glass_rt_cs(
     texture2d_array<float, access::sample> albedoAtlas [[texture(4)]],
     texture2d<float, access::read>   surfPos     [[texture(6)]],
     texture2d<float, access::read>   surfNormal  [[texture(7)]],
-    texture2d<float, access::write>  hdrOut      [[texture(8)]])
+    texture2d<float, access::write>  hdrOut      [[texture(8)]],
+    texture2d<float, access::sample> sceneDepth  [[texture(9)]])   // DH-1837 — the opaque scene's depth
 {
     if (gid.x >= hdrOut.get_width() || gid.y >= hdrOut.get_height()) return;
     float4 pi = surfPos.read(gid);
@@ -1137,7 +1251,7 @@ kernel void illumi_glass_rt_cs(
     pin.worldNormal = surfNormal.read(gid).xyz;
     pin.instanceID = uint(pi.w + 0.5) - 1u;
     pin.pixel = float2(gid) + 0.5;
-    float4 c = glassShadePixel(pin, false, u, instances, accel, insts, objNormal, glassData, triCard, triUVa, triUVc, soupTriBase, surfCardRect, surfCards, objUV, albedoUVScale, pointLights, spotLights, cornerN, areaLights, spotProfiles, cloudShadow, glassStats, sky, surfAtlas, backdrop, irrCube, albedoAtlas);
+    float4 c = glassShadePixel(pin, false, u, instances, accel, insts, objNormal, glassData, triCard, triUVa, triUVc, soupTriBase, surfCardRect, surfCards, objUV, albedoUVScale, pointLights, spotLights, cornerN, areaLights, spotProfiles, cloudShadow, glassStats, rcKeys, rcData, sky, surfAtlas, backdrop, irrCube, albedoAtlas, sceneDepth);
     if (c.a < 0.0) return;
     hdrOut.write(float4(c.rgb, 1.0), gid);   // the RT path returns alpha 1: it replaces what was there
 }

@@ -587,3 +587,534 @@ kernel void illumi_live_gi_resolve(
     o.dirZ = float4(mix(rz, old.dirZ.xyz - oldSun.dirZ.xyz, keepR) + s.dirZ.xyz, min(ns + 1.0, sunMemory));
     probes[idx] = o;
 }
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════════════
+// THE ONE-FRAME SOLVE (Daydream DH-1842) — the whole grid, complete, in the frame something changed.
+//
+// The update above spreads its rays over frames and averages them over time: the bounce ARRIVES. This
+// solves the same field with no memory at all, so the picture a change leaves is there on the next frame
+// and never moves again. What makes that affordable is that nothing is left to chance:
+//
+//   • WHAT A PROBE HOLDS is everything that reaches its point except the sun and the lamps seen directly
+//     (the deferred pass lights a pixel with those, shadowed, itself): the sky and the sunlit yard through
+//     every opening, the glow of emissive surfaces, and every bounce of all of it and of the sun and the
+//     lamps. The window apertures the deferred pass used to add are therefore NOT added there any more
+//     where a probe answers — a window's light is traced here, to the sky it actually shows.
+//   • THE SPHERE RAYS ARE THE SAME FOR EVERY PROBE — fixed directions, so a neighbour's error is its own
+//     and the field is smooth, not blotchy. They bring back what is low-frequency: the room's surfaces.
+//   • AN OPENING IS SAMPLED, NOT FOUND. Each probe aims a fixed lattice of rays at its four largest
+//     apertures; a sphere ray that leaves through one of those is dropped (the path lane's own partition).
+//   • THE SUN'S AND THE LAMPS' FIRST BOUNCE IS TRACED FROM THE LIGHT — rays through each opening along the
+//     sun, rays out of each lamp — to lit points every probe of that room then sums.
+//   • THE LATER BOUNCES ARE ITERATED IN THE FRAME: a sphere ray's hit is recorded once, and each pass
+//     re-reads the grid at those hits (no rays), one bounce per pass.
+
+/// Mirror of Swift `IlluminatoramaLiveGISolveUniforms` (176 bytes).
+struct LiveGISolveUniforms {
+    LiveGIGrid grid;
+    float4 sunDir;      // xyz = toward the sun; w = sky intensity
+    float4 sunColor;    // rgb; w = scotopic desaturation
+    float4 skyAmbient;  // rgb; w = max ray distance (m)
+    uint4  counts;      // x = probes on the live list, y = sphere rays per probe (16·k), z = samples per aperture side (n: n² each), w = area lights
+    uint4  lights;      // x = point lights, y = spot lights, z = rays per lamp, w = lamp rays
+    uint4  points;      // x = lit points (lamp rays + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
+    uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
+    float4 misc;        // x = diffuse roughness on, y = spare, z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps')
+};
+
+/// What a sphere ray found on a room's surface, kept for the bounce passes (32 bytes).
+struct LiveGIHit {
+    packed_float3 P;  uint bits;      // 0 ⇒ no room surface there
+    packed_float3 N;  uint albedo;    // 10·10·10 bits
+};
+constant uint kLiveGIAperturesPerProbe = 4u;
+
+static inline uint liveGIPackAlbedo(float3 a) {
+    uint3 q = uint3(saturate(a) * 1023.0 + 0.5);
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
+static inline float3 liveGIUnpackAlbedo(uint v) {
+    return float3(float(v & 1023u), float((v >> 10u) & 1023u), float((v >> 20u) & 1023u)) * (1.0 / 1023.0);
+}
+/// Sphere ray `i` of every probe: the first sixteen through their cells' centres (the census rays), the
+/// rest at fixed R2 points of their cells.
+static inline float3 liveGISolveDirection(uint i) {
+    uint s = i / kLiveGIBins;
+    float2 j = s == 0u ? float2(0.5) : fract(float2(0.5) + float(s) * float2(0.7548776662, 0.5698402910));
+    return liveGIBinDirection(i % kLiveGIBins, j);
+}
+static inline float3 liveGIProbePoint(LiveGIGrid g, uint idx) {
+    uint3 dims = g.dimsEnabled.xyz;
+    uint3 c = uint3(idx % dims.x, (idx / dims.x) % dims.y, idx / (dims.x * dims.y));
+    return g.originSpacing.xyz + float3(c) * g.originSpacing.w;
+}
+/// Is `X` in a room? Yes if the census put ANY corner of its lattice cell in one (kept in `dirY.w`).
+/// Any, not the nearest: beside a wall the nearest lattice point is often the one inside that wall,
+/// which has no room, and a room's own corners then read as the outdoors. The price is a rim one cell
+/// wide outside the house that reads as indoors (a surface there brings nothing back).
+static inline bool liveGIInARoom(const device LiveGIProbe* probes, LiveGIGrid g, float3 X) {
+    float3 c = (X - g.originSpacing.xyz) / g.originSpacing.w;
+    int3 dims = int3(g.dimsEnabled.xyz);
+    int3 i0 = int3(floor(c));
+    for (int k = 0; k < 8; ++k) {
+        int3 i = i0 + int3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+        if (any(i < int3(0)) || any(i >= dims)) continue;
+        if (as_type<uint>(probes[uint(i.x) + uint(dims.x) * (uint(i.y) + uint(dims.y) * uint(i.z))].dirY.w) != 0u) return true;
+    }
+    return false;
+}
+
+/// Distance along (o, d) to aperture `al`'s rectangle when the ray leaves its lit side through it, or −1
+/// (`pathPortalCrossing`, the path lane's).
+static inline float liveGIApertureCrossing(RTAreaLight al, float3 o, float3 d) {
+    if (al.isAperture <= 0.5) return -1.0;
+    float3 nL = cross(al.ex, al.ey);
+    float nLlen = length(nL);
+    if (nLlen < 1e-8) return -1.0;
+    nL /= nLlen;
+    float side = dot(nL, o - al.center);
+    if (al.twoSided <= 0.5 && side <= 0.0) return -1.0;
+    float denom = dot(d, nL);
+    if (abs(denom) < 1e-6) return -1.0;
+    float t = -side / denom;
+    if (t <= 1e-4) return -1.0;
+    float3 q = o + d * t - al.center;
+    float a = dot(q, al.ex) / max(dot(al.ex, al.ex), 1e-12);
+    float b = dot(q, al.ey) / max(dot(al.ey, al.ey), 1e-12);
+    return (abs(a) <= 1.0 && abs(b) <= 1.0) ? t : -1.0;
+}
+static inline SecondaryShadeParams liveGIOutdoorParams(LiveGISolveUniforms u) {
+    SecondaryShadeParams p;
+    p.sunDir = u.sunDir.xyz;            p.sunSoftnessRad = 0.0;
+    p.sunColor = u.sunColor.rgb;        p.skyIntensity = u.sunDir.w;
+    p.skyAmbient = u.skyAmbient.rgb;    p.shadowRays = 1u;
+    p.interiorMask = u.masks.x;
+    p.interiorIBLUp = 1.0; p.interiorIBLSide = 1.0; p.interiorAmbient = 1.0;
+    p.interiorIrrUp = float3(0.0);      p.interiorIrrW = 0.0;
+    p.interiorIrrSide = float3(0.0);    p._padIrrS = 0.0;
+    p.interiorIrrDown = float3(0.0);    p._padIrrD = 0.0;
+    p.interiorRoomGains = nullptr;      p.interiorRoomGainEnabled = 0.0;
+    p.diffuseRoughnessOn = u.misc.x;    p._padRoomGain1 = 0.0; p._padRoomGain2 = 0.0;
+    p.albedoAtlasEnabled = u.masks.z;   p.objUVCount = u.masks.w;
+    p.pointLightCount = u.lights.x;     p.spotLightCount = u.lights.y;
+    p.areaLightCount = 0u;              p.areaShadowRays = 0u;
+    p.occluderMask = u.masks.y;
+    p.sunShadowProven = 0u;
+    return p;
+}
+/// What a ray that has left the room brings back: the sky it reaches, or the yard surface it lands on
+/// lit by its sun and its sky (`pathOutdoorFromResult`, the path lane's).
+template <typename Isect, typename Res>
+static inline float3 liveGIOutdoor(thread Isect& isect, instance_acceleration_structure accel, thread Res& res,
+                                   float3 o, float3 d, LiveGISolveUniforms u, SecondaryScene sc,
+                                   texture2d<float, access::sample> sky,
+                                   texturecube<float, access::sample> irrCube,
+                                   texture2d_array<float, access::sample> albedoAtlas, thread uint& seed)
+{
+    if (res.type == intersection_type::triangle) {
+        SecondaryHit h;
+        h.P = o + d * res.distance;
+        h.N = hitWorldNormal(res.instance_id, res.primitive_id, sc.insts, sc.objNormal);
+        if (dot(h.N, d) > 0.0) h.N = -h.N;
+        h.bary = res.triangle_barycentric_coord;
+        h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
+        h.muO = saturate(-dot(h.N, d));
+        return shadeSecondarySurface(isect, accel, h, liveGIOutdoorParams(u), sc, irrCube, albedoAtlas, seed);
+    }
+    if (res.type != intersection_type::none) return float3(0.0);
+    constexpr sampler skySamp(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+    float3 s = sky.sample(skySamp, dirToEquirectUV(d), level(0.0)).rgb;
+    if (u.sunColor.w > 0.0) s = mix(s, float3(dot(s, float3(0.2126, 0.7152, 0.0722))), u.sunColor.w);
+    return s * u.sunDir.w;
+}
+
+/// THE CENSUS — one thread per probe of the whole grid, when the rooms themselves may have changed: which
+/// room a probe stands in (its sixteen centre rays vote), or none. Writes the masks only.
+kernel void illumi_live_gi_solve_census(
+    instance_acceleration_structure        accel         [[buffer(0)]],
+    const device RTInstanceData*           insts         [[buffer(1)]],
+    const device float4*                   objNormal     [[buffer(2)]],
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    device LiveGIProbe*                    probes        [[buffer(4)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= uint(u.misc.z)) return;
+    float3 P = liveGIProbePoint(u.grid, idx);
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.accept_any_intersection(false);
+    uint back = 0u, escaped = 0u, escapedDown = 0u, skyAbove = 0u;
+    uchar votes[32];
+    for (uint b = 0u; b < 32u; ++b) votes[b] = uchar(0);
+    for (uint i = 0u; i < kLiveGIBins; ++i) {
+        ray ry;
+        ry.origin = P; ry.direction = liveGISolveDirection(i);
+        ry.min_distance = 1e-3; ry.max_distance = u.skyAmbient.w;
+        auto res = isect.intersect(ry, accel, u.masks.y);
+        if (res.type == intersection_type::none) {
+            escaped++;
+            if (i >= kLiveGIBins / 2u) escapedDown++; else skyAbove++;
+            continue;
+        }
+        float3 N = hitWorldNormal(res.instance_id, res.primitive_id, insts, objNormal);
+        if (dot(N, ry.direction) > 0.0) { back++; continue; }
+        uint bits = secondaryLayerBits(res.instance_id, insts);
+        if (bits == 0xFFFFFFFFu || (bits & u.masks.x) == 0u) {
+            escaped++;
+            if (i >= kLiveGIBins / 2u) escapedDown++;
+            continue;
+        }
+        uint m = bits & u.masks.x;
+        while (m != 0u) { uint b = uint(ctz(m)); m &= (m - 1u); votes[b] = uchar(min(255u, uint(votes[b]) + 1u)); }
+    }
+    uint mask = 0u;
+    uint need = max(2u, kLiveGIBins / 3u);
+    if (back * 5u <= kLiveGIBins * 2u && escaped * 5u < kLiveGIBins * 3u
+        && escapedDown * 4u < kLiveGIBins && skyAbove * 4u < kLiveGIBins) {
+        for (uint b = 0u; b < 32u; ++b) if (uint(votes[b]) >= need) mask |= (1u << b);
+    }
+    LiveGIProbe p = probes[idx];
+    uint was = as_type<uint>(p.dirY.w);
+    if (mask == 0u || (was & mask) == 0u) {                           // out of a room, or into another: its light is not its own
+        p.mean = float4(0.0); p.dirX = float4(0.0); p.dirY = float4(0.0); p.dirZ = float4(0.0);
+    }
+    p.mean.w = as_type<float>(mask);
+    p.dirY.w = as_type<float>(mask);
+    probes[idx] = p;
+}
+
+/// THE LIT POINTS — one thread per ray: the lamps' (`liveGILampRay`, with nothing left to the frame),
+/// then the sun's through every aperture.
+kernel void illumi_live_gi_solve_points(
+    instance_acceleration_structure        accel         [[buffer(0)]],
+    const device RTInstanceData*           insts         [[buffer(1)]],
+    const device float4*                   objNormal     [[buffer(2)]],
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    const device float2*                   objUV         [[buffer(5)]],
+    const device float2*                   albedoUVScale [[buffer(6)]],
+    const device RTPointLight*             pointLights   [[buffer(7)]],
+    const device RTSpotLight*              spotLights    [[buffer(8)]],
+    const device RTAreaLight*              areaLights    [[buffer(9)]],
+    const device float*                    spotProfiles  [[buffer(10)]],
+    const device float*                    cloudShadow   [[buffer(11)]],
+    device LiveGILampPoint*                litPoints     [[buffer(15)]],
+    texture2d_array<float, access::sample> albedoAtlas   [[texture(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= u.points.x) return;
+    if (tid < u.lights.w) {
+        if ((uint(u.misc.w) & 8u) != 0u) { LiveGILampPoint z; z.P = float3(0.0); z.N = float3(0.0); z.power = float3(0.0); z.bits = 0u; z.luma = 0.0; z.spare = 0.0; litPoints[tid] = z; return; }
+        LiveGIUpdateUniforms lu;
+        lu.grid = u.grid;
+        lu.sunDir = float4(u.sunDir.xyz, 0.0);  lu.sunColor = float4(u.sunColor.rgb, 0.0);
+        lu.counts = uint4(u.lights.x, u.lights.y, 0u, 0u);
+        lu.update = uint4(0u);
+        lu.trace = float4(u.skyAmbient.w, 0.0, 0.0, u.misc.x);
+        lu.masks = u.masks;
+        lu.misc = uint4(0u);
+        lu.lamps = uint4(0u, 0u, u.lights.z, u.lights.w);
+        liveGILampRay(accel, insts, objNormal, lu, objUV, albedoUVScale, pointLights, spotLights, spotProfiles,
+                      litPoints, albedoAtlas, tid);
+        return;
+    }
+    LiveGILampPoint out;
+    out.P = float3(0.0); out.N = float3(0.0); out.power = float3(0.0); out.bits = 0u; out.luma = 0.0; out.spare = 0.0;
+    litPoints[tid] = out;
+    uint n = max(u.points.y, 1u), per = n * n;
+    uint s = tid - u.lights.w, ap = s / per, k = s % per;
+    if (ap >= u.counts.w || (uint(u.misc.w) & 4u) != 0u) return;
+    RTAreaLight al = areaLights[ap];
+    if (al.isAperture <= 0.5) return;
+    float3 nL = cross(al.ex, al.ey);
+    float area4 = 4.0 * length(nL);
+    if (area4 < 1e-6) return;
+    nL = normalize(nL);
+    float3 Ld = normalize(u.sunDir.xyz);
+    float into = dot(nL, -Ld);                                        // the sun travels along −Ld, into the room along nL
+    if (al.twoSided > 0.5) into = abs(into);
+    if (into <= 1e-3 || dot(u.sunColor.rgb, float3(1.0)) <= 0.0) return;
+    float2 q = (float2(float(k % n), float(k / n)) + 0.5) / float(n) * 2.0 - 1.0;
+    float3 X = al.center + al.ex * q.x + al.ey * q.y;
+
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    ray ry;
+    ry.origin = X; ry.direction = Ld; ry.min_distance = 0.05; ry.max_distance = 1e4;
+    isect.accept_any_intersection(true);
+    if (isect.intersect(ry, accel, u.masks.y).type != intersection_type::none) return;   // the sun does not reach the opening here
+    isect.accept_any_intersection(false);
+    ry.direction = -Ld; ry.min_distance = 0.02; ry.max_distance = u.skyAmbient.w;
+    auto res = isect.intersect(ry, accel, u.masks.y);
+    if (res.type != intersection_type::triangle) return;
+    uint iid = res.instance_id, prim = res.primitive_id;
+    float3 N = hitWorldNormal(iid, prim, insts, objNormal);
+    if (dot(N, Ld) <= 0.0) return;                                    // a back face
+    uint bits = secondaryLayerBits(iid, insts);
+    if (bits == 0xFFFFFFFFu || (bits & u.masks.x) == 0u) return;
+
+    SecondaryShadeParams p = liveGIOutdoorParams(u);
+    SecondaryScene sc;
+    sc.insts = insts;                   sc.objNormal = objNormal;
+    sc.objUV = objUV;                   sc.uvScale = albedoUVScale;
+    SecondaryHit hit;
+    hit.P = X - Ld * res.distance;
+    hit.N = N;
+    hit.bary = res.triangle_barycentric_coord;
+    hit.instanceID = iid; hit.primitiveID = prim;
+    hit.muO = saturate(dot(N, Ld));
+    float3 A = secondaryAlbedo(hit, p, sc, albedoAtlas);
+    float cloud = illumiCloudSunTransmittance(cloudShadow, hit.P, Ld);
+    // The flux through this piece of the opening, sent on by the surface it lands on. Not dimmed by the
+    // pane: no lane's sun is (glass is outside every sun shadow's mask), and the patch this bounces off
+    // is the one the deferred pass draws.
+    float3 power = A * (1.0 / M_PI_F) * u.sunColor.rgb * (cloud * area4 * into / float(per));
+    out.P = hit.P; out.N = N; out.power = power;
+    out.bits = bits & u.masks.x;
+    out.luma = dot(power, float3(0.2126, 0.7152, 0.0722));
+    litPoints[tid] = out;
+}
+
+/// THE APERTURES A PROBE AIMS AT — one thread per probe: its four largest, by the solid angle each shows it.
+kernel void illumi_live_gi_solve_pick(
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    const device RTAreaLight*              areaLights    [[buffer(9)]],
+    const device uint*                     liveList      [[buffer(12)]],
+    device uint*                           picks         [[buffer(16)]],
+    uint slot [[thread_position_in_grid]])
+{
+    if (slot >= u.counts.x) return;
+    float3 P = liveGIProbePoint(u.grid, liveList[slot]);
+    uint best[4]; float bw[4];
+    for (uint m = 0u; m < kLiveGIAperturesPerProbe; ++m) { best[m] = 0xFFFFFFFFu; bw[m] = 0.0; }
+    float reach2 = u.skyAmbient.w * u.skyAmbient.w;
+    for (uint i = 0u; i < u.counts.w; ++i) {
+        RTAreaLight al = areaLights[i];
+        if (al.isAperture <= 0.5) continue;
+        float3 nL = cross(al.ex, al.ey);
+        float area4 = 4.0 * length(nL);
+        if (area4 < 1e-6) continue;
+        nL = normalize(nL);
+        float3 to = al.center - P;
+        float side = -dot(nL, to);
+        if (al.twoSided <= 0.5 && side <= 0.01) continue;
+        float d2 = dot(to, to);
+        if (d2 > reach2) continue;
+        float w = area4 * max(abs(side) * rsqrt(max(d2, 1e-6)), 0.15) / max(d2, area4);
+        if (w < 2e-4) continue;                                       // under a fifty-thousandth of the sphere: the sphere rays' job
+        for (uint m = 0u; m < kLiveGIAperturesPerProbe; ++m) {
+            if (w > bw[m]) {
+                for (uint k = kLiveGIAperturesPerProbe - 1u; k > m; --k) { bw[k] = bw[k - 1u]; best[k] = best[k - 1u]; }
+                bw[m] = w; best[m] = i;
+                break;
+            }
+        }
+    }
+    for (uint m = 0u; m < kLiveGIAperturesPerProbe; ++m) picks[slot * kLiveGIAperturesPerProbe + m] = best[m];
+}
+
+/// THE RAYS — one thread per ray: a probe's sphere rays, then its aperture samples.
+kernel void illumi_live_gi_solve_trace(
+    instance_acceleration_structure        accel         [[buffer(0)]],
+    const device RTInstanceData*           insts         [[buffer(1)]],
+    const device float4*                   objNormal     [[buffer(2)]],
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    const device LiveGIProbe*              probes        [[buffer(4)]],
+    const device float2*                   objUV         [[buffer(5)]],
+    const device float2*                   albedoUVScale [[buffer(6)]],
+    const device RTPointLight*             pointLights   [[buffer(7)]],
+    const device RTSpotLight*              spotLights    [[buffer(8)]],
+    const device RTAreaLight*              areaLights    [[buffer(9)]],
+    const device float*                    spotProfiles  [[buffer(10)]],
+    const device float*                    cloudShadow   [[buffer(11)]],
+    const device uint*                     liveList      [[buffer(12)]],
+    device LiveGIRay*                      results       [[buffer(13)]],
+    const device uint*                     picks         [[buffer(16)]],
+    device LiveGIHit*                      hits          [[buffer(17)]],
+    texturecube<float, access::sample>     irrCube       [[texture(0)]],
+    texture2d_array<float, access::sample> albedoAtlas   [[texture(1)]],
+    texture2d<float, access::sample>       sky           [[texture(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint H = u.counts.y, n = max(u.counts.z, 1u), nn = n * n;
+    uint per = H + kLiveGIAperturesPerProbe * nn;
+    if (tid >= u.counts.x * per) return;
+    uint slot = tid / per, i = tid % per;
+    uint idx = liveList[slot];
+    float3 P = liveGIProbePoint(u.grid, idx);
+    uint seed = pcgHash(idx * 0x9E3779B9u ^ ((i + 1u) * 0x85EBCA6Bu));
+
+    LiveGIRay out;
+    out.rest = float3(0.0); out.sun = float3(0.0); out.bits = 0u; out.sky = 0u;
+    SecondaryScene sc;
+    sc.insts = insts;                   sc.objNormal = objNormal;
+    sc.objUV = objUV;                   sc.uvScale = albedoUVScale;
+    sc.pointLights = pointLights;       sc.spotLights = spotLights;
+    sc.areaLights = areaLights;         sc.spotProfiles = spotProfiles;
+    sc.cloudShadow = cloudShadow;
+    sc.layerInsts = nullptr;            sc.layerCount = 0u;
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.accept_any_intersection(false);
+    ray ry;
+    ry.origin = P; ry.min_distance = 1e-3;
+
+    if (i >= H) {
+        // ── an aperture sample: through the opening, to whatever is out there ──
+        uint j = i - H, m = j / nn, k = j % nn;
+        uint ap = picks[slot * kLiveGIAperturesPerProbe + m];
+        if (ap >= u.counts.w || (uint(u.misc.w) & 2u) != 0u) { results[tid] = out; return; }
+        RTAreaLight al = areaLights[ap];
+        float2 q = (float2(float(k % n), float(k / n)) + 0.5) / float(n) * 2.0 - 1.0;
+        float3 toX = al.center + al.ex * q.x + al.ey * q.y - P;
+        float dist = length(toX);
+        float3 nL = cross(al.ex, al.ey);
+        float area4 = 4.0 * length(nL);
+        float3 d = toX / max(dist, 1e-6);
+        float cosL = abs(dot(normalize(nL), d));
+        if (dist < 1e-3 || cosL < 1e-3) { results[tid] = out; return; }
+        ry.direction = d; ry.max_distance = 1e4;
+        auto res = isect.intersect(ry, accel, u.masks.y);
+        if (res.type != intersection_type::none && res.distance < dist - 2e-3) { results[tid] = out; return; }   // something in the room is in the way
+        float3 Lo = liveGIOutdoor(isect, accel, res, P, d, u, sc, sky, irrCube, albedoAtlas, seed);
+        float piece = area4 / float(nn);
+        float omega = piece * cosL / max(dist * dist, piece);          // the solid angle this piece shows the probe
+        out.rest = Lo * ((1.0 - saturate(al.apertureOpacity)) * omega * (1.0 / (4.0 * M_PI_F)));
+        out.sun = d;
+        out.bits = 1u;
+        results[tid] = out;
+        return;
+    }
+
+    // ── a sphere ray ──
+    LiveGIHit hit;
+    hit.P = float3(0.0); hit.N = float3(0.0); hit.bits = 0u; hit.albedo = 0u;
+    hits[slot * H + i] = hit;
+    float3 d = liveGISolveDirection(i);
+    ry.direction = d; ry.max_distance = u.skyAmbient.w;
+    auto res = isect.intersect(ry, accel, u.masks.y);
+    // WHERE A RAY ENDS decides what it brings back, and "outdoors" is a place, not a kind of surface:
+    //   • the sky, or a surface standing where no room is (the yard, a balcony open to the sky — whatever
+    //     its rooms are called) ⇒ the outdoors, lit by its own sun and sky;
+    //   • a surface in a room, owned by a room ⇒ recorded, for the bounce (and its glow, now);
+    //   • a surface in a room that no room owns (the lid that stands for a hidden ceiling, trim nobody
+    //     stamped) ⇒ nothing. Shaded as the outdoors, each of those poured sky into a sealed room.
+    bool missed = res.type == intersection_type::none;
+    uint iid = 0u, prim = 0u, bits = 0u;
+    float3 hitN = float3(0.0);
+    bool outdoors = missed;
+    if (!missed) {
+        iid = res.instance_id; prim = res.primitive_id;
+        hitN = hitWorldNormal(iid, prim, insts, objNormal);
+        if (dot(hitN, d) > 0.0) { out.bits = kLiveGIBackFace; results[tid] = out; return; }   // the inside of a solid
+        bits = secondaryLayerBits(iid, insts);
+        bits = bits == 0xFFFFFFFFu ? 0u : (bits & u.masks.x);
+        outdoors = !liveGIInARoom(probes, u.grid, P + d * res.distance + hitN * (0.6 * u.grid.originSpacing.w));
+        if (!outdoors && bits == 0u) { results[tid] = out; return; }
+    }
+    if (outdoors) {
+        float tHit = missed ? INFINITY : res.distance;
+        bool owned = false;                                           // an aimed-at aperture's samples cover that direction
+        for (uint m = 0u; m < kLiveGIAperturesPerProbe && !owned; ++m) {
+            uint ap = picks[slot * kLiveGIAperturesPerProbe + m];
+            if (ap >= u.counts.w) continue;
+            float tc = liveGIApertureCrossing(areaLights[ap], P, d);
+            owned = tc > 0.0 && tc < tHit;
+        }
+        out.sky = missed ? 1u : 0u;
+        if (!owned && (uint(u.misc.w) & 1u) == 0u) out.rest = liveGIOutdoor(isect, accel, res, P, d, u, sc, sky, irrCube, albedoAtlas, seed);
+        results[tid] = out;
+        return;
+    }
+    SecondaryShadeParams p = liveGIOutdoorParams(u);
+    SecondaryHit h;
+    h.P = P + d * res.distance;
+    h.N = hitN;
+    h.bary = res.triangle_barycentric_coord;
+    h.instanceID = iid; h.primitiveID = prim;
+    h.muO = saturate(-dot(hitN, d));
+    float3 A = secondaryAlbedo(h, p, sc, albedoAtlas);
+    if (p.diffuseRoughnessOn > 0.5) A *= secondaryEONRatio(A, iid, h.muO, insts);
+    hit.P = h.P; hit.N = hitN; hit.bits = bits; hit.albedo = liveGIPackAlbedo(A);
+    hits[slot * H + i] = hit;
+    if (!secondaryGlowCounted(iid, insts) && (uint(u.misc.w) & 1u) == 0u) out.rest = max(secondaryEmission(iid, insts), float3(0.0));   // a glow no lamp stands for
+    out.bits = bits;
+    results[tid] = out;
+}
+
+/// THE GATHER — one thread per probe. Pass 0: what arrives first (the openings, the glow, the lit points)
+/// and, on a census, the room. Pass ≥ 1: that, plus the grid's own light leaving every recorded hit — one
+/// more bounce per pass. Reads `probesIn`, writes `probesOut` (the host alternates them).
+kernel void illumi_live_gi_solve_gather(
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    const device LiveGIProbe*              probesIn      [[buffer(4)]],
+    const device uint*                     liveList      [[buffer(12)]],
+    const device LiveGIRay*                results       [[buffer(13)]],
+    device LiveGIProbe*                    probesOut     [[buffer(14)]],
+    const device LiveGILampPoint*          litPoints     [[buffer(15)]],
+    const device LiveGIHit*                hits          [[buffer(17)]],
+    device LiveGISunPart*                  base          [[buffer(18)]],
+    uint slot [[thread_position_in_grid]])
+{
+    if (slot >= u.counts.x) return;
+    uint H = u.counts.y, n = max(u.counts.z, 1u), nn = n * n;
+    uint per = H + kLiveGIAperturesPerProbe * nn;
+    uint idx = liveList[slot];
+    float3 P = liveGIProbePoint(u.grid, idx);
+    LiveGIProbe old = probesIn[idx];
+    uint roomed = as_type<uint>(old.dirY.w);                          // the census's answer
+    float inv = 1.0 / float(H);
+    float3 rm = float3(0.0), rx = float3(0.0), ry = float3(0.0), rz = float3(0.0);
+    uint mask;
+
+    if (u.points.w == 0u) {
+        uint back = 0u;
+        for (uint i = 0u; i < H; ++i) {
+            LiveGIRay r = results[slot * per + i];
+            if (r.bits == kLiveGIBackFace) { if (i < kLiveGIBins) back++; continue; }
+            float3 d = liveGISolveDirection(i);
+            float3 a = float3(r.rest) * inv;
+            rm += a; rx += a * d.x; ry += a * d.y; rz += a * d.z;
+        }
+        for (uint j = 0u; j < kLiveGIAperturesPerProbe * nn; ++j) {
+            LiveGIRay r = results[slot * per + H + j];
+            if (r.bits == 0u) continue;
+            float3 a = float3(r.rest), d = float3(r.sun);
+            rm += a; rx += a * d.x; ry += a * d.y; rz += a * d.z;
+        }
+        // Buried since the census (a sofa set down on it): its rays strike back faces, and it lights nothing.
+        mask = back * 5u > kLiveGIBins * 2u ? 0u : roomed;
+        float minD2 = 0.25 * u.grid.originSpacing.w * u.grid.originSpacing.w;
+        for (uint v = 0u; v < u.points.x && mask != 0u; ++v) {
+            LiveGILampPoint lp = litPoints[v];
+            if ((lp.bits & mask) == 0u) continue;
+            float w; float3 dir;
+            float3 a = liveGILampTerm(lp, P, minD2, mask, w, dir) * (1.0 / (4.0 * M_PI_F));
+            if (w <= 0.0) continue;
+            rm += a; rx += a * dir.x; ry += a * dir.y; rz += a * dir.z;
+        }
+        LiveGISunPart b;
+        b.mean = float4(rm, 0.0); b.dirX = float4(rx, 0.0); b.dirY = float4(ry, 0.0); b.dirZ = float4(rz, 0.0);
+        base[idx] = b;
+    } else {
+        mask = as_type<uint>(old.mean.w);
+        LiveGISunPart b = base[idx];
+        rm = b.mean.xyz; rx = b.dirX.xyz; ry = b.dirY.xyz; rz = b.dirZ.xyz;
+        LiveGIGrid g = u.grid;
+        g.params.y = 0.5;
+        for (uint i = 0u; i < H && mask != 0u; ++i) {
+            LiveGIHit h = hits[slot * H + i];
+            if (h.bits == 0u) continue;
+            float4 gi = liveGISample(probesIn, g, float3(h.P), float3(h.N), h.bits);
+            float3 d = liveGISolveDirection(i);
+            float3 a = liveGIUnpackAlbedo(h.albedo) * gi.rgb * (gi.a * inv);
+            rm += a; rx += a * d.x; ry += a * d.y; rz += a * d.z;
+        }
+    }
+    LiveGIProbe o;
+    if (mask == 0u) { rm = float3(0.0); rx = float3(0.0); ry = float3(0.0); rz = float3(0.0); }
+    o.mean = float4(rm, as_type<float>(mask));
+    o.dirX = float4(rx, 1024.0);                                      // solved: readable at once
+    o.dirY = float4(ry, as_type<float>(roomed));
+    o.dirZ = float4(rz, 0.0);
+    probesOut[idx] = o;
+}
