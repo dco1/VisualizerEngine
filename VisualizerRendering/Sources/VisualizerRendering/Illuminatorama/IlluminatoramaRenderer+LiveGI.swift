@@ -82,6 +82,8 @@ public struct IlluminatoramaLiveGIStatus: Equatable, Sendable {
     public var solves = 0
     /// Room censuses since the last reset (the one-frame mode).
     public var censuses = 0
+    /// Lit points the last whole-grid solve gathered from (lamps' and the sun's first hits). 0 = nothing lit.
+    public var litPoints = 0
 }
 
 @MainActor

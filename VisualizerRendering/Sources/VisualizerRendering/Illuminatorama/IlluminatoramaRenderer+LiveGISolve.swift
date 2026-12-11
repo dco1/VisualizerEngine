@@ -222,9 +222,13 @@ extension IlluminatoramaRenderer {
         let raysPerLamp = lampCount > 0 ? max(1, min(32, (lgi.maxLitPoints) / lampCount)) : 0
         let lampRays = lampCount * raysPerLamp
         let litCount = lampRays + sunRays
+        // Never smaller than ONE of the largest entry bound here (a lit point, 48 bytes): a scene with
+        // nothing lit — no lamp on, no sun through an opening — asks for zero bytes, and a kernel that
+        // declares the buffer must still be handed room for an element. A release build does not care;
+        // Metal's validation layer (every Xcode debug run) aborts the app on the first solve.
         func ensure(_ buf: inout MTLBuffer?, _ bytes: Int, _ label: String) -> MTLBuffer? {
-            if (buf?.length ?? 0) < max(bytes, 16) {
-                buf = device.makeBuffer(length: max(bytes, 16) * 5 / 4, options: .storageModePrivate)
+            if (buf?.length ?? 0) < max(bytes, 64) {
+                buf = device.makeBuffer(length: max(bytes, 64) * 5 / 4, options: .storageModePrivate)
                 buf?.label = label
             }
             return buf
@@ -306,6 +310,7 @@ extension IlluminatoramaRenderer {
             enc.setBuffer(probes, offset: 0, index: 4)
             rays += live * per + litCount * 2
             lgi.solveOwed = false
+            lgi.status.litPoints = litCount
             lgi.status.solves += 1
             lgi.status.updates += 1
         }
