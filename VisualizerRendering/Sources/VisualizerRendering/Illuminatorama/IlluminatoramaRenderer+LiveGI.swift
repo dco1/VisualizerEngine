@@ -337,22 +337,40 @@ extension IlluminatoramaRenderer {
         return true
     }
 
-    /// The lights a probe ray's hit is shaded by, flattened: positions and aims in metres, colours as they are.
+    /// The lights the grid is lit by, flattened: positions and aims in metres, colours as they are.
+    ///
+    /// **In an order of their own, not the arrays'.** A host may re-order its lights without changing
+    /// one of them — Daydream Home deals its shadow slices to the cones nearest the camera and lists the
+    /// holders first, so an orbit through a room with more cones than slices permutes `spotLights`
+    /// every few frames. Compared position by position that read as "the lights changed" on every
+    /// re-deal: the probes' memory cut short and the grid following, for a camera move that changed no
+    /// light (measured there: 8 such changes in 50 orbit frames over 14 cones). Each class is sorted
+    /// by where its lights are, to the millimetre, so only a light that moved, turned or changed
+    /// colour is a change.
     private func liveGILightingFingerprint() -> [Float] {
+        func ordered(_ rows: [[Float]]) -> [Float] {
+            rows.sorted { a, b in
+                for k in 0..<min(a.count, b.count) {
+                    let x = (a[k] * 1000).rounded(), y = (b[k] * 1000).rounded()
+                    if x != y { return x < y }
+                }
+                return false
+            }.flatMap { $0 }
+        }
         var f: [Float] = []
-        f.reserveCapacity(8 + pointLights.count * 7 + spotLights.count * 11 + areaLights.count * 15)
+        f.reserveCapacity(9 + pointLights.count * 7 + spotLights.count * 11 + areaLights.count * 15)
         let sun = simd_normalize(rtSunDirection)
         f += [sun.x, sun.y, sun.z, rtSunColor.x, rtSunColor.y, rtSunColor.z,
               Float(pointLights.count), Float(spotLights.count), Float(areaLights.count)]
-        for l in pointLights { f += [l.position.x, l.position.y, l.position.z, l.radius, l.color.x, l.color.y, l.color.z] }
-        for l in spotLights {
-            f += [l.position.x, l.position.y, l.position.z, l.direction.x, l.direction.y, l.direction.z, l.outerCone, l.radius,
-                  l.color.x, l.color.y, l.color.z]
-        }
-        for l in areaLights {
-            f += [l.center.x, l.center.y, l.center.z, l.ex.x, l.ex.y, l.ex.z, l.ey.x, l.ey.y, l.ey.z,
-                  l.color.x, l.color.y, l.color.z, l.belowColor.x, l.belowColor.y, l.belowColor.z]
-        }
+        f += ordered(pointLights.map { l in [l.position.x, l.position.y, l.position.z, l.radius, l.color.x, l.color.y, l.color.z] })
+        f += ordered(spotLights.map { l in
+            [l.position.x, l.position.y, l.position.z, l.direction.x, l.direction.y, l.direction.z, l.outerCone, l.radius,
+             l.color.x, l.color.y, l.color.z]
+        })
+        f += ordered(areaLights.map { l in
+            [l.center.x, l.center.y, l.center.z, l.ex.x, l.ex.y, l.ex.z, l.ey.x, l.ey.y, l.ey.z,
+             l.color.x, l.color.y, l.color.z, l.belowColor.x, l.belowColor.y, l.belowColor.z]
+        })
         return f
     }
 
