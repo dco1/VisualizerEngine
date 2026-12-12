@@ -612,6 +612,10 @@ public final class VolumetricCloudRenderer {
         public var cirrusFrequency: Float = 1
         /// Tint multiplied into the veil's radiance (white = the physical colour).
         public var cirrusTint: SIMD3<Float> = SIMD3<Float>(1, 1, 1)
+        /// How much the veil's fine striations are SOFTENED, 0…1 (0 = the stock hard fibres). At 1
+        /// the hairline texture is gone and the veil is broad feathered sheets — what thin cirrus
+        /// looks like from the ground at a normal lens, where single fibres do not resolve.
+        public var cirrusSoftness: Float = 0
 
         // ── Lava-lamp sky (opt-in) ───────────────────────────────────────
         /// Replace the atmosphere with a lava lamp: metaball wax rising over a glowing gradient,
@@ -1566,7 +1570,7 @@ struct SkyUniforms {
         self.cirrusC = SIMD4<Float>(params.cirrusThreads ? min(max(params.cirrusThreadsWeight, 0), 1) : 0,
                                     params.cirrusFlow, max(0.05, params.cirrusFrequency),
                                     max(0, params.cirrusThreadsCoverageGain))
-        self.cirrusTint = SIMD4<Float>(simd_max(params.cirrusTint, .zero), 0)
+        self.cirrusTint = SIMD4<Float>(simd_max(params.cirrusTint, .zero), min(max(params.cirrusSoftness, 0), 1))
         self.lavaA = SIMD4<Float>(params.lavaLamp ? min(max(params.lavaFade, 0), 1) : 0, time, max(0.2, params.lavaScale), max(0, params.lavaGlow))
         self.lavaBG = SIMD4<Float>(params.lavaBackground, max(0.001, params.lavaSpeed))
         self.lavaBlobA = SIMD4<Float>(params.lavaBlobA, 0)

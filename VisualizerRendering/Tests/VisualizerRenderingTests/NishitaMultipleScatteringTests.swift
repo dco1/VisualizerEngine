@@ -637,7 +637,10 @@ final class NishitaMultipleScatteringTests: XCTestCase {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 1, depth: 1))
             enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()  // gpu-ok: test harness
             let tailStart = bytes.count - 48
-            return Array(UnsafeRawBufferPointer(start: ub.contents() + tailStart, count: 48))
+            var tail = Array(UnsafeRawBufferPointer(start: ub.contents() + tailStart, count: 48))
+            // The w lanes carry the upper sky's mean radiance since Daydream DH-1871 (a constant 1 before).
+            for w in [12, 28, 44] { tail.replaceSubrange(w..<(w + 4), with: [0, 0, 0, 0]) }
+            return tail
         }
         // Illuminatorama's in-view kernel, the same way (camera at the origin looking along −Z).
         let proj = simd_float4x4(columns: (SIMD4(1, 0, 0, 0), SIMD4(0, 2, 0, 0), SIMD4(0, 0, 0, 1), SIMD4(0, 0, 0.1, 0)))

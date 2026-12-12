@@ -42,7 +42,11 @@ final class NishitaCloudLightingTests: XCTestCase {
         let luma = SIMD3<Float>(0.2126, 0.7152, 0.0722)
         let sun = SIMD3<Float>(u.cloudLitSun.x, u.cloudLitSun.y, u.cloudLitSun.z)
         let amb = SIMD3<Float>(u.cloudLitAmbient.x, u.cloudLitAmbient.y, u.cloudLitAmbient.z)
-        XCTAssertEqual(u.cloudLitSun.w, 1, "the prepass ran")
+        // The w lanes carry the UPPER sky's mean radiance, r g b (Daydream DH-1871; a constant 1 before):
+        // a daytime upper sky is lit and bluer than it is red.
+        let skyUp = SIMD3<Float>(u.cloudLitSun.w, u.cloudLitAmbient.w, u.cloudLitGround.w)
+        XCTAssertGreaterThan(simd_dot(skyUp, luma), 0, "the prepass ran")
+        XCTAssertGreaterThan(skyUp.z, skyUp.x, "the upper sky is blue")
         XCTAssertGreaterThan(sun.x, sun.z, "sunlight through air is warm")
         XCTAssertGreaterThan(simd_dot(sun, luma), 20 * 0.6)
         XCTAssertLessThan(simd_dot(sun, luma), 20 * 1.01)

@@ -420,7 +420,10 @@ final class NishitaAerosolTests: XCTestCase {
             return a
         }
         let tailOff = bytes.count - 48
-        let tail = Array(UnsafeRawBufferPointer(start: ub.contents() + tailOff, count: 48))
+        var tail = Array(UnsafeRawBufferPointer(start: ub.contents() + tailOff, count: 48))
+        // The three w lanes were a constant 1 in every baseline; today they carry the upper sky's
+        // mean radiance (Daydream DH-1871). Compare the lit values, not the lanes.
+        for w in [12, 28, 44] { tail.replaceSubrange(w..<(w + 4), with: [0, 0, 0, 0]) }
         return GPUOut(dome: px(dome), lut: lut, tail: tail, inView: px(view))
     }
 
