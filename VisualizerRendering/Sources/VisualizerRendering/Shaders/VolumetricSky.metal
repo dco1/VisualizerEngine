@@ -2903,6 +2903,14 @@ inline float3 burstLightEval(float3 worldPos, VSBurstLight L) {
 // The same holds for the Mie medium `M`: `volSkyRender` / `volSkyRenderMS` are instantiated with
 // the built-in constants, `volSkyRenderAerosol` / `volSkyRenderMSAerosol` with the host's aerosol
 // (`Params.atmosphereAerosol`) — four kernels, one body.
+// Write `c` to the run of n texels starting at `gid` along its row (n = 1: the texel itself).
+inline void skyWriteRun(texture2d<float, access::write> t, float4 c, uint2 gid, uint n, uint W) {
+    for (uint x = 0u; x < n; ++x) {
+        uint2 q = gid + uint2(x, 0u);
+        if (q.x < W) t.write(c, q);
+    }
+}
+
 template <bool kMS, typename M, bool kCumulus = false>
 inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                              texture3d<float, access::sample> noiseVol,
@@ -2923,10 +2931,25 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
         return;
     }
 
+    // FEWER COLUMNS TOWARD THE ZENITH (Daydream DH-1876). An equirect row at elevation e spans
+    // cos(e) of the equator's arc with the same texel count, so above 60 degrees every texel is
+    // under half the angular width of one at the horizon, and above 75.5 under a quarter: a
+    // third of a 4096-wide dome's sky texels were redundant. There the first W/n threads of a
+    // row each take a run of n texels and the rest return (COMPACTED: the GPU runs a row's
+    // threads in lockstep groups, so only whole idle groups are free). Angular resolution never
+    // drops below the horizon's own. Small domes (the IBL bake) are untouched.
+    uint runN = 1u;
+    if (kCumulus && W > 2048u && u.atmosphereParams.z <= 0.5f) {
+        float ce0 = cos((0.5f - (float(gid.y) + 0.5f) / float(H)) * 3.14159265f);
+        runN = ce0 < 0.25f ? 4u : (ce0 < 0.5f ? 2u : 1u);
+        if (gid.x >= W / runN) return;
+        gid.x *= runN;
+    }
+
     // Equirect: u in [0, 2π), v in [+π/2, -π/2] so the texture's top row maps
     // to looking straight up. SceneKit wraps an equirect background such that
     // the +X direction in world space lines up with the texture's seam (u=0).
-    float2 uv = (float2(gid) + 0.5f) / float2(W, H);
+    float2 uv = (float2(gid) + float2(0.5f * float(runN), 0.5f)) / float2(W, H);   // the centre of this texel's run
     float az = uv.x * (2.0f * 3.14159265f);
     float el = (0.5f - uv.y) * 3.14159265f;          // +π/2 at top, -π/2 at bottom
 
@@ -2988,7 +3011,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     if (ro.y < baseY) {
         // Below the deck: only upward rays can reach it.
         if (yCos < 0.01f) {
-            outTex.write(float4(mix(sky, lavaCol, lavaW), 1.0f), gid);
+            skyWriteRun(outTex, float4(mix(sky, lavaCol, lavaW), 1.0f), gid, runN, W);
             return;
         }
         tEnter = (baseY - ro.y) / yCos;
@@ -3007,7 +3030,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     } else {
         // Above the deck: only downward rays can reach it.
         if (yCos > -0.01f) {
-            outTex.write(float4(mix(sky, lavaCol, lavaW), 1.0f), gid);
+            skyWriteRun(outTex, float4(mix(sky, lavaCol, lavaW), 1.0f), gid, runN, W);
             return;
         }
         tEnter = (topY  - ro.y) / yCos;
@@ -3015,7 +3038,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     }
     tEnter = max(tEnter, 0.0f);
     if (tExit <= tEnter) {
-        outTex.write(float4(mix(sky, lavaCol, lavaW), 1.0f), gid);
+        skyWriteRun(outTex, float4(mix(sky, lavaCol, lavaW), 1.0f), gid, runN, W);
         return;
     }
 
@@ -3342,7 +3365,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     // transmittance, and none under the lava lamp), so the per-pixel stars / moon are hidden
     // behind the clouds baked into this dome. Everyone else keeps alpha 1 (byte-identical).
     float alpha = (u.nightSkyA.x > 0.5f && u.cloudExtra2.y <= 0.5f) ? effTrans * (1.0f - lavaW) : 1.0f;
-    outTex.write(float4(col, alpha), gid);
+    skyWriteRun(outTex, float4(col, alpha), gid, runN, W);
 }
 
 kernel void volSkyRender(
