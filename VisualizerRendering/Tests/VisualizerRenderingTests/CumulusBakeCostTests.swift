@@ -41,6 +41,8 @@ final class CumulusBakeCostTests: XCTestCase {
             return try device.makeComputePipelineState(function: f)  // gpu-ok: test harness
         }
         let dome = try pso("volSkyRenderCumulusMS"), light = try pso("volSkyCloudLightMS")
+        let sweep = try pso("volSkyCumulusSunOD")
+        guard let od = VolumetricCloudRenderer.makeSunODTexture(device: device) else { throw XCTSkip("no texture") }
         // The renderer uploads the uniforms and builds the atmosphere LUT into its own buffer.
         let cloud = VolumetricCloudRenderer(engine: engine, resolution: SIMD2(64, 32), iblResolution: SIMD2(32, 16))
         let p = Self.scattered()
@@ -57,9 +59,12 @@ final class CumulusBakeCostTests: XCTestCase {
             pre.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 1, depth: 1))
             pre.endEncoding()
             cb.commit(); cb.waitUntilCompleted()  // gpu-ok: test harness
-            guard let cb2 = engine.commandQueue.makeCommandBuffer(), let enc = cb2.makeComputeCommandEncoder() else { throw XCTSkip("no cb") }
+            guard let cb2 = engine.commandQueue.makeCommandBuffer() else { throw XCTSkip("no cb") }
+            // The sun optical-depth sweep is part of a bake: timed with it.
+            VolumetricCloudRenderer.encodeSunODSweep(into: cb2, pipeline: sweep, texture: od, noise: cloud.noiseTexture, uniforms: ub)
+            guard let enc = cb2.makeComputeCommandEncoder() else { throw XCTSkip("no cb") }
             enc.setComputePipelineState(dome)
-            enc.setTexture(tex, index: 0); enc.setTexture(cloud.noiseTexture, index: 1)
+            enc.setTexture(tex, index: 0); enc.setTexture(cloud.noiseTexture, index: 1); enc.setTexture(od, index: 2)
             enc.setBuffer(ub, offset: 0, index: 0); enc.setBuffer(cloud.fallbackBurstLightBuffer, offset: 0, index: 1)
             enc.setBuffer(ub, offset: VolumetricCloudRenderer.atmosphereLUTOffset, index: 2)
             let tgw = min(dome.threadExecutionWidth, W), tgh = max(1, dome.maxTotalThreadsPerThreadgroup / max(1, tgw))

@@ -898,11 +898,14 @@ public final class VolumetricCloudRenderer {
         guard let cmd = commandQueue.makeCommandBuffer() else { return false }
         cmd.label = label
         encodePendingAtmosphereLUT(into: cmd)
+        // A tiled bake sweeps the sun optical-depth cache with its FIRST strip only.
+        let od = sunODCache(for: pipeline, into: cmd, sweep: rows == nil || rows!.lowerBound == 0)
         guard let enc = cmd.makeComputeCommandEncoder() else { cmd.commit(); return false }
         enc.label = label
         enc.setComputePipelineState(pipeline)
         enc.setTexture(target, index: 0)
         enc.setTexture(noiseVolume.texture, index: 1)
+        if let od { enc.setTexture(od, index: 2) }
         enc.setBuffer(uniformsBuffer, offset: 0, index: 0)
         // Burst lights — fallback zero buffer when the host set none, so the
         // binding is always valid (count 0 → kernel never reads it).
@@ -1012,12 +1015,14 @@ public final class VolumetricCloudRenderer {
 
         guard let cmd = commandQueue.makeCommandBuffer() else { return }
         encodePendingAtmosphereLUT(into: cmd)
+        let od = sunODCache(for: pipeline, into: cmd, sweep: true)
         guard let enc = cmd.makeComputeCommandEncoder() else { cmd.commit(); return }
         cmd.label = "volSkyRender.captureNow"
         enc.label = "volSkyRender.captureNow"
         enc.setComputePipelineState(pipeline)
         enc.setTexture(outputTexture, index: 0)
         enc.setTexture(noiseVolume.texture, index: 1)
+        if let od { enc.setTexture(od, index: 2) }
         enc.setBuffer(uniformsBuffer, offset: 0, index: 0)
         enc.setBuffer(burstLights ?? fallbackLightBuffer, offset: 0, index: 1)
         if readsAtmosphereLUT(pipeline) { enc.setBuffer(uniformsBuffer, offset: Self.atmosphereLUTOffset, index: 2) }
@@ -1113,6 +1118,7 @@ public final class VolumetricCloudRenderer {
         guard let p = pipelineCache.pipelineState(name: name, device: device) else { return pipeline }
         variantPipelines[name] = p
         if ms { lutPipelines.append(ObjectIdentifier(p)) }
+        if cumulus { cumulusPipelines.append(ObjectIdentifier(p)) }
         return p
     }
     /// The row-tiled twin (`…Tile`, first row at buffer(3)) of `domePipeline(for:)`.
@@ -1127,6 +1133,7 @@ public final class VolumetricCloudRenderer {
                                                        constants: MTLFunctionConstantValues(), variantKey: "tile") else { return nil }
         variantPipelines[name] = p
         if ms { lutPipelines.append(ObjectIdentifier(p)) }
+        if cumulus { cumulusPipelines.append(ObjectIdentifier(p)) }
         return p
     }
 
@@ -1173,6 +1180,62 @@ public final class VolumetricCloudRenderer {
     private var variantPipelines: [String: MTLComputePipelineState] = [:]
     private var lutPipelines: [ObjectIdentifier] = []
     private func readsAtmosphereLUT(_ p: MTLComputePipelineState) -> Bool { lutPipelines.contains(ObjectIdentifier(p)) }
+
+    // ── Sun optical-depth cache (Daydream DH-1876) ──────────────────────────────────────────
+    // The cumulus dome kernels read, at texture(2), how much cloud lies between a point and the
+    // sun (`cumulusSunODSample` in VolumetricSky.metal) instead of marching the far part of the
+    // way for every lit sample. `volSkyCumulusSunOD` fills it, one dispatch per layer from the
+    // top down, in the command buffer of the bake that reads it.
+    private var cumulusPipelines: [ObjectIdentifier] = []
+    private var sunODTexture: MTLTexture?
+    private var sunODPipeline: MTLComputePipelineState?
+    static let sunODSize = (side: 384, layers: 32)   // kSunODHalf / kSunODVoxel in the shader follow `side`
+
+    static func makeSunODTexture(device: MTLDevice) -> MTLTexture? {
+        let d = MTLTextureDescriptor()
+        d.textureType = .type3D
+        d.pixelFormat = .r32Float
+        d.width = sunODSize.side; d.height = sunODSize.side; d.depth = sunODSize.layers
+        d.usage = [.shaderRead, .shaderWrite]; d.storageMode = .private
+        let t = device.makeTexture(descriptor: d)
+        t?.label = "volSky.sunOD"
+        return t
+    }
+
+    /// Encode the sweep that fills `texture` for the uniforms in `uniforms`.
+    static func encodeSunODSweep(into cmd: MTLCommandBuffer, pipeline: MTLComputePipelineState,
+                                 texture: MTLTexture, noise: MTLTexture, uniforms: MTLBuffer) {
+        guard let enc = cmd.makeComputeCommandEncoder() else { return }
+        enc.label = "volSky.sunOD"
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(texture, index: 0)
+        enc.setTexture(noise, index: 1)
+        enc.setBuffer(uniforms, offset: 0, index: 0)
+        let tgw = min(pipeline.threadExecutionWidth, texture.width)
+        let tgh = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(1, tgw))
+        for layer in stride(from: texture.depth - 1, through: 0, by: -1) {
+            var l = UInt32(layer)
+            enc.setBytes(&l, length: 4, index: 1)
+            enc.dispatchThreads(MTLSize(width: texture.width, height: texture.height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: tgw, height: min(tgh, texture.height), depth: 1))
+        }
+        enc.endEncoding()
+    }
+
+    /// The texture a cumulus dome kernel binds at texture(2) (nil for the other kernels), swept
+    /// into `cmd` first when `sweep`. A cumulus kernel always gets a texture: without the sweep
+    /// kernel it is the noise volume, whose red channel then stands in for the far optical depth.
+    private func sunODCache(for pipeline: MTLComputePipelineState, into cmd: MTLCommandBuffer, sweep: Bool) -> MTLTexture? {
+        guard cumulusPipelines.contains(ObjectIdentifier(pipeline)) else { return nil }
+        if sunODTexture == nil { sunODTexture = Self.makeSunODTexture(device: device) }
+        if sunODPipeline == nil { sunODPipeline = pipelineCache.pipelineState(name: "volSkyCumulusSunOD", device: device) }
+        guard let tex = sunODTexture, let p = sunODPipeline else {
+            Self.log.error("volSkyCumulusSunOD unavailable — cumulus sun shadows are wrong")
+            return noiseVolume.texture
+        }
+        if sweep { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) }
+        return tex
+    }
 
     /// Whether the uniforms in `buffer` (a `skyUniformsBuffer`) ask for multiple scattering — how
     /// Illuminatorama's in-view pass, which only ever gets the buffer, picks its kernel variant.

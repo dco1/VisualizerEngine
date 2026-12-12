@@ -473,14 +473,72 @@ inline float cumulusWeather(float2 xz, constant SkyUniforms &u,
 // ≈ 1.5 m per texel on the default 9 km body), rotated off the lattice so the tiles never line up.
 // They erode by REMAP (Schneider): a cloud's thin rim is eaten into wisps and curls, its dense
 // core keeps its mass. `hd` above 1 fades the finest octave in (a footprint the pixel resolves).
+// DOMAIN WARP (Daydream DH-1871): two low-frequency taps of the body channel push the sample
+// sideways by up to ~an eighth of the body period before anything else reads it. Unwarped, the
+// weather field and the body share one lattice, and a ground camera saw it as straight smears
+// and rows of similar puffs marching to the horizon; warped, outlines curl and no two clouds
+// share an axis. Height-independent, so a cloud's flat base stays flat.
+// Its own function (DH-1876) so a light march can take it ONCE: the offset varies over
+// kilometres, the part of a march that it takes itself spans far less, and it was two of the
+// six texture reads of every one of its taps.
+inline float2 cumulusWarp(float3 pos, constant SkyUniforms &u, texture3d<float, access::sample> noiseVol) {
+    float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
+    float sc = u.cloudSlab.z;
+    // A quarter of the body frequency: the channel's finest octave is then ~500 m, so the
+    // offset varies slowly and bends an outline without shearing it (at the body's own
+    // frequency the fine octaves sheared every cloud into taffy streaks).
+    float2 wq = (pos.xz - wind) * (sc * 0.23f);
+    float wa = noiseVol.sample(volSampler, float3(wq.x + 0.13f, 0.37f, wq.y + 0.71f)).b;
+    float wb = noiseVol.sample(volSampler, float3(wq.y + 0.59f, 0.83f, 0.29f - wq.x)).b;
+    return (float2(wa, wb) - 0.62f) * (0.5f / sc);
+}
+inline float cumulusDensityW(float3 pos, float2 warp, constant SkyUniforms &u,
+                             texture3d<float, access::sample> noiseVol, float hd);
 inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
-                              texture3d<float, access::sample> noiseVol, float hd);
+                              texture3d<float, access::sample> noiseVol, float hd) {
+    float baseY = u.cloudSlab.x, topY = u.cloudSlab.y;
+    float h = (pos.y - baseY) / max(topY - baseY, 1e-3f);
+    if (h <= 0.0f || h >= 1.0f) return 0.0f;   // outside the slab: no warp taps either
+    return cumulusDensityW(pos, cumulusWarp(pos, u, noiseVol), u, noiseVol, hd);
+}
+
+// ── SUN OPTICAL-DEPTH CACHE (Daydream DH-1876) ──────────────────────────────────────────────
+// How much cloud lies between a point and the sun, for every point of a camera-centred box of
+// the slab, computed ONCE per dome bake. A lit sample then marches only its first ~95 m itself
+// (the part that shapes the surface it sits on) and reads the rest - most of its density taps
+// - as one trilinear tap. Trilinear, so it is continuous in the sample position.
+// The box is 48 km square (125 m voxels) by the slab's height in 32 layers; it is swept from
+// the top layer down, each voxel adding one slab of cone-field density to what the voxel
+// up-sun of it already holds (`volSkyCumulusSunOD`, one dispatch per layer). What it holds
+// FADES with distance (e-fold kSunODReach), standing in for the march's finite reach: the
+// look was tuned on a march that stopped ~1.8 km out, and at a low sun the true path to the
+// slab's top is many times that.
+constant float kSunODHalf = 24000.0f;   // half the box's side, metres
+constant float kSunODVoxel = 125.0f;    // = 2 * kSunODHalf / 384
+constant float kSunODReach = 1700.0f;
+constexpr sampler sunODSampler(filter::linear, address::clamp_to_edge, coord::normalized);
+inline float2 cumulusSunODCentre(constant SkyUniforms &u) {
+    return floor(u.cameraPos.xz / kSunODVoxel + 0.5f) * kSunODVoxel;   // snapped: the box does not crawl
+}
+// Used when the sun is high enough for a top-down sweep to be a march toward it.
+inline bool cumulusSunODUsable(constant SkyUniforms &u) { return -u.sunDir.y > 0.07f; }
+// Optical depth (unscaled, as the light marches hold it before their final scale) from `q`
+// toward the sun. `edge` = 0 inside the box … 1 at its rim (there the caller marches).
+inline float cumulusSunODSample(float3 q, constant SkyUniforms &u,
+                                texture3d<float, access::sample> odVol, thread float &edge) {
+    float baseY = u.cloudSlab.x, thick = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
+    float2 d = (q.xz - cumulusSunODCentre(u)) / kSunODHalf;
+    edge = smoothstep(0.80f, 0.94f, max(abs(d.x), abs(d.y)));
+    float h = (q.y - baseY) / thick;
+    if (h >= 1.0f) return 0.0f;
+    return odVol.sample(sunODSampler, float3(d * 0.5f + 0.5f, h)).r;
+}
 inline float cumulusDensity(float3 pos, constant SkyUniforms &u,
                             texture3d<float, access::sample> noiseVol) {
     return cumulusDensityHD(pos, u, noiseVol, 0.0f);
 }
-inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
-                              texture3d<float, access::sample> noiseVol, float hd) {
+inline float cumulusDensityW(float3 pos, float2 warp, constant SkyUniforms &u,
+                             texture3d<float, access::sample> noiseVol, float hd) {
     float baseY = u.cloudSlab.x, topY = u.cloudSlab.y;
     float h = (pos.y - baseY) / max(topY - baseY, 1e-3f);
     if (h <= 0.0f || h >= 1.0f) return 0.0f;
@@ -490,20 +548,7 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     float3 p = float3(pos.x - wind.x, pos.y, pos.z - wind.y);
     float sc = u.cloudSlab.z;
 
-    // DOMAIN WARP (Daydream DH-1871): two low-frequency taps of the body channel push the sample
-    // sideways by up to ~an eighth of the body period before anything else reads it. Unwarped, the
-    // weather field and the body share one lattice, and a ground camera saw it as straight smears
-    // and rows of similar puffs marching to the horizon; warped, outlines curl and no two clouds
-    // share an axis. Height-independent, so a cloud's flat base stays flat.
-    {
-        // A quarter of the body frequency: the channel's finest octave is then ~500 m, so the
-        // offset varies slowly and bends an outline without shearing it (at the body's own
-        // frequency the fine octaves sheared every cloud into taffy streaks).
-        float2 wq = p.xz * (sc * 0.23f);
-        float wa = noiseVol.sample(volSampler, float3(wq.x + 0.13f, 0.37f, wq.y + 0.71f)).b;
-        float wb = noiseVol.sample(volSampler, float3(wq.y + 0.59f, 0.83f, 0.29f - wq.x)).b;
-        p.xz += (float2(wa, wb) - 0.62f) * (0.5f / sc);
-    }
+    p.xz += warp;
 
     float weather = cumulusWeather(p.xz, u, noiseVol);
     float cov = saturate(u.cloudShape.x);
@@ -2625,9 +2670,21 @@ inline float cumulusLightMarch(float3 pos, float3 L, float lightSteps,
 // like a wisp.
 inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstSeg, float growth,
                                    float hd, float jit, constant SkyUniforms &u,
-                                   texture3d<float, access::sample> noiseVol) {
+                                   texture3d<float, access::sample> noiseVol,
+                                   bool useOD, texture3d<float, access::sample> odVol) {
     float seg = firstSeg, t0 = 0.0f, od = 0.0f;
+    float2 warp = cumulusWarp(pos, u, noiseVol);   // once for the whole march (DH-1876)
+    float odCache = 0.0f, odAtCache = 0.0f, cacheW = 0.0f;
     for (int i = 0; i < steps; ++i) {
+        // From the fifth segment on (~95 m out) the rest of the way to the sun comes from the
+        // cache. Near the box's rim the march carries on and the two are blended.
+        if (useOD && i == 4) {
+            float edge;
+            odCache = cumulusSunODSample(pos + L * t0, u, odVol, edge);
+            cacheW = 1.0f - edge;
+            if (cacheW >= 1.0f) { od += odCache; break; }
+            odAtCache = od;
+        }
         // Jittered within its segment (a fresh offset per sample and per accumulated frame): with
         // the samples at FIXED distances, the geometric steps crossed a cloud boundary all at once
         // as the camera sample moved, and the shadow terminator became a hard step between two
@@ -2639,7 +2696,10 @@ inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstS
         // dissolved them). Two taps per segment past 60 m, four past 300 m, each jittered inside
         // its own slice, so the accumulated export integrates the segment and a single-sample
         // bake still reads it at a quarter of the old quantum.
-        int sub = seg > 300.0f ? 6 : (seg > 90.0f ? 3 : (seg > 20.0f ? 2 : 1));   // two taps from the 25 m segment on (was 60 m)
+        // The dome's far slices read the cone field, band-limited to ~300 m, on overlap-weighted
+        // world planes - continuous at any count - so three there do what six did (DH-1876).
+        int sub = (jit == 0.5f) ? (seg > 300.0f ? 3 : (seg > 20.0f ? 2 : 1))
+                                : (seg > 300.0f ? 6 : (seg > 90.0f ? 3 : (seg > 20.0f ? 2 : 1)));   // two taps from the 25 m segment on (was 60 m)
         float slice = seg / float(sub);
         float fhd = i < 2 ? hd : (i < 4 ? -1.0f : -2.0f);   // third tap on the soft lite field too (was the sharp full field)
         bool above = false;
@@ -2658,7 +2718,7 @@ inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstS
                 if (w <= 0.0f) continue;
                 float3 sp = pos + L * (lo + 0.5f * slice);
                 if (sp.y > u.cloudSlab.y) { above = true; break; }
-                od += cumulusDensityHD(sp, u, noiseVol, fhd) * w;
+                od += cumulusDensityW(sp, warp, u, noiseVol, fhd) * w;
             }
             if (above) break;
             t0 += seg; seg *= growth;
@@ -2667,11 +2727,12 @@ inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstS
         for (int k = 0; k < sub; ++k) {
             float3 sp = pos + L * (t0 + slice * (float(k) + fract(jit + float(i * 6 + k) * 0.6180339f)));
             if (sp.y > u.cloudSlab.y) { above = true; break; }
-            od += cumulusDensityHD(sp, u, noiseVol, fhd) * slice;
+            od += cumulusDensityW(sp, warp, u, noiseVol, fhd) * slice;
         }
         if (above) break;
         t0 += seg; seg *= growth;
     }
+    if (cacheW > 0.0f && cacheW < 1.0f) od = odAtCache + mix(od - odAtCache, odCache, cacheW);
     return od * u.cloudShape.y * 0.4f;
 }
 
@@ -2702,11 +2763,12 @@ struct CumulusLightIn {
 };
 inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, float lightSteps,
                                  bool fine, bool fineProbe, float hd, float jit, constant SkyUniforms &u,
-                                 texture3d<float, access::sample> noiseVol) {
+                                 texture3d<float, access::sample> noiseVol,
+                                 bool useOD, texture3d<float, access::sample> odVol) {
     float baseY = u.cloudSlab.x, thickness = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
     float3 c = float3(0.0f);
     if (L.sunActive) {
-        float od = fine ? cumulusLightMarchFine(pos, L.sunL, int(lightSteps), 6.0f, 2.05f, hd, jit, u, noiseVol)
+        float od = fine ? cumulusLightMarchFine(pos, L.sunL, int(lightSteps), 6.0f, 2.05f, hd, jit, u, noiseVol, useOD, odVol)
                         : cumulusLightMarch(pos, L.sunL, lightSteps, u, noiseVol);
         float lit = cumulusMS(od, L.cosT, L.gF, L.gB, L.absK, max(L.msStrength, 0.0f));
         c += L.sunIrr * lit;
@@ -2722,7 +2784,7 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
         c += L.sunIrr * (tdiff * max(-u.sunDir.y, 0.0f) * 0.30f * mix(0.30f, 1.0f, covD * covD * covD));
     }
     if (L.moonActive) {
-        float odM = fine ? cumulusLightMarchFine(pos, L.moonL, int(lightSteps), 6.0f, 2.05f, 0.0f, jit, u, noiseVol)
+        float odM = fine ? cumulusLightMarchFine(pos, L.moonL, int(lightSteps), 6.0f, 2.05f, 0.0f, jit, u, noiseVol, false, odVol)
                          : cumulusLightMarch(pos, L.moonL, lightSteps, u, noiseVol);
         float lit = (L.msStrength > 0.0f) ? cumulusMS(odM, L.cosM, L.gF, L.gB, L.absK, L.msStrength)
                                           : exp(-odM * L.absK) * L.phaseM;
@@ -2914,6 +2976,7 @@ inline void skyWriteRun(texture2d<float, access::write> t, float4 c, uint2 gid, 
 template <bool kMS, typename M, bool kCumulus = false>
 inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                              texture3d<float, access::sample> noiseVol,
+                             texture3d<float, access::sample> sunOD,   // cumulus kernels: the sun optical-depth cache; the others pass noiseVol and never read it
                              constant SkyUniforms &u,
                              device const VSBurstLight* burstLights,
                              device const float4* skyLUT,
@@ -2921,6 +2984,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     uint W = outTex.get_width();
     uint H = outTex.get_height();
     if (gid.x >= W || gid.y >= H) return;
+    const bool sunODOK = kCumulus && cumulusSunODUsable(u);
 
     // Flat studio background — bypass atmosphere/sun/clouds/stars entirely and write one
     // constant colour to every texel. Feeds BOTH the visible dome and the small IBL bake
@@ -3203,7 +3267,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                 // light value. The dome is baked only when the sky changes, so it can afford the
                 // short first segments and the subdivided tail. No jitter: a dome texel is one
                 // sample, and a hashed offset printed as grain (measured).
-                sunContrib = cumulusSampleLight(pos, li, lightSteps, true, false, domeHD, 0.5f, u, noiseVol);
+                sunContrib = cumulusSampleLight(pos, li, lightSteps, true, false, domeHD, 0.5f, u, noiseVol, sunODOK, sunOD);
             } else {
                 // Powder — darken the lit side of dense regions so the cumulus
                 // silhouette pops against the sky (Schneider).
@@ -3368,6 +3432,48 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     skyWriteRun(outTex, float4(col, alpha), gid, runN, W);
 }
 
+// One layer of the sun optical-depth cache (see cumulusSunODSample), top layer first: a voxel
+// holds the cone-field density between it and the slab's top toward the sun = what the voxel
+// one layer up, displaced toward the sun, holds (faded) + the slab between them.
+kernel void volSkyCumulusSunOD(
+    texture3d<float, access::read_write> od      [[texture(0)]],
+    texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    constant SkyUniforms &u                      [[buffer(0)]],
+    constant uint &layer                         [[buffer(1)]],
+    uint2 gid                                    [[thread_position_in_grid]]
+) {
+    uint N = od.get_width(), D = od.get_depth();
+    if (gid.x >= N || gid.y >= N || layer >= D) return;
+    float baseY = u.cloudSlab.x, thick = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
+    float dy = thick / float(D);
+    float3 L = normalize(-u.sunDir.xyz);
+    L /= max(L.y, 0.07f);   // per metre of height
+    float2 c = cumulusSunODCentre(u);
+    float3 p = float3(c.x + ((float(gid.x) + 0.5f) / float(N) * 2.0f - 1.0f) * kSunODHalf,
+                      baseY + (float(layer) + 0.5f) * dy,
+                      c.y + ((float(gid.y) + 0.5f) / float(N) * 2.0f - 1.0f) * kSunODHalf);
+    float rise = (layer + 1u < D) ? dy : 0.5f * dy;   // the top layer: from its centre to the slab's top
+    float slant = rise * length(L);
+    float above = 0.0f;
+    if (layer + 1u < D) {
+        // Bilinear read of the layer above at the point up-sun (clamped at the box's rim).
+        float3 q = p + L * rise;
+        float2 t = ((q.xz - c) / kSunODHalf * 0.5f + 0.5f) * float(N) - 0.5f;
+        float2 t0 = floor(t), fr = t - t0;
+        int2 i0 = int2(t0), hi = int2(int(N) - 1);
+        uint2 a = uint2(clamp(i0, int2(0), hi)), b = uint2(clamp(i0 + 1, int2(0), hi));
+        float v00 = od.read(uint3(a.x, a.y, layer + 1u)).r, v10 = od.read(uint3(b.x, a.y, layer + 1u)).r;
+        float v01 = od.read(uint3(a.x, b.y, layer + 1u)).r, v11 = od.read(uint3(b.x, b.y, layer + 1u)).r;
+        above = mix(mix(v00, v10, fr.x), mix(v01, v11, fr.x), fr.y) * exp(-slant / kSunODReach);
+    }
+    // A low sun makes the slab between two layers long: one tap per ~250 m of it.
+    int n = clamp(int(ceil(slant / 250.0f)), 1, 4);
+    float dens = 0.0f;
+    for (int k = 0; k < n; ++k)
+        dens += cumulusDensityHD(p + L * (rise * (float(k) + 0.5f) / float(n)), u, noiseVol, -2.0f);
+    od.write(float4(above + dens * slant / float(n), 0.0f, 0.0f, 0.0f), uint3(gid.x, gid.y, layer));
+}
+
 kernel void volSkyRender(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
@@ -3376,7 +3482,7 @@ kernel void volSkyRender(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     // Never dereferenced when kMS is false: any valid pointer stands in for the LUT.
-    volSkyRenderImpl<false>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), gid, NishitaMieBuiltin());
 }
 
@@ -3389,7 +3495,7 @@ kernel void volSkyRenderMS(
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true>(outTex, noiseVol, u, burstLights, skyLUT, gid, NishitaMieBuiltin());
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, gid, NishitaMieBuiltin());
 }
 
 // The same two with the host's aerosol as the Mie medium (`Params.atmosphereAerosol`; the renderer
@@ -3401,7 +3507,7 @@ kernel void volSkyRenderAerosol(
     device const VSBurstLight* burstLights       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<false>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), gid,
                             NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
@@ -3414,7 +3520,7 @@ kernel void volSkyRenderMSAerosol(
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true>(outTex, noiseVol, u, burstLights, skyLUT, gid,
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, gid,
                            NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -3424,43 +3530,47 @@ kernel void volSkyRenderMSAerosol(
 kernel void volSkyRenderCumulus(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), gid, NishitaMieBuiltin());
 }
 kernel void volSkyRenderCumulusMS(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, u, burstLights, skyLUT, gid,
+    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, gid,
                                                     NishitaMieBuiltin());
 }
 kernel void volSkyRenderCumulusAerosol(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), gid, NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 kernel void volSkyRenderCumulusMSAerosol(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, u, burstLights, skyLUT, gid,
+    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, gid,
                                                     NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -3478,7 +3588,7 @@ kernel void volSkyRenderTile(
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
     // Never dereferenced when kMS is false: any valid pointer stands in for the LUT.
-    volSkyRenderImpl<false>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), tgid, NishitaMieBuiltin());
 }
 
@@ -3493,7 +3603,7 @@ kernel void volSkyRenderMSTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true>(outTex, noiseVol, u, burstLights, skyLUT, tgid, NishitaMieBuiltin());
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, tgid, NishitaMieBuiltin());
 }
 
 kernel void volSkyRenderAerosolTile(
@@ -3505,7 +3615,7 @@ kernel void volSkyRenderAerosolTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<false>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), tgid,
                             NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
@@ -3520,26 +3630,28 @@ kernel void volSkyRenderMSAerosolTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true>(outTex, noiseVol, u, burstLights, skyLUT, tgid,
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, tgid,
                            NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
 kernel void volSkyRenderCumulusTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     constant uint &rowOffset                     [[buffer(3)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), tgid, NishitaMieBuiltin());
 }
 
 kernel void volSkyRenderCumulusMSTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
@@ -3547,26 +3659,28 @@ kernel void volSkyRenderCumulusMSTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, u, burstLights, skyLUT, tgid,
+    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, tgid,
                                                     NishitaMieBuiltin());
 }
 
 kernel void volSkyRenderCumulusAerosolTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     constant uint &rowOffset                     [[buffer(3)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), tgid, NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
 kernel void volSkyRenderCumulusMSAerosolTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
+    texture3d<float, access::sample> sunOD       [[texture(2)]],
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
@@ -3574,7 +3688,7 @@ kernel void volSkyRenderCumulusMSAerosolTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, u, burstLights, skyLUT, tgid,
+    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, tgid,
                                                     NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -4183,7 +4297,7 @@ inline void illumiCumulusInViewImpl(texture2d<float, access::read_write> accum,
                 }
                 empty = 0;
                 float3 L = cumulusSampleLight(pos, li, lightSteps, true, true, min(hd, 1.0f),
-                                              fract(lj + float(i) * 0.7548777f), u, noiseVol);
+                                              fract(lj + float(i) * 0.7548777f), u, noiseVol, false, noiseVol);
                 float stepTrans = exp(-density * dt * absK * 0.4f);
                 float wgt = trans * (1.0f - stepTrans);
                 hitDist += wgt * tc; hitW += wgt;
