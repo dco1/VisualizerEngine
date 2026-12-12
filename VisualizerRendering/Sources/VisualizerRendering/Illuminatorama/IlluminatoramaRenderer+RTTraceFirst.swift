@@ -67,6 +67,7 @@ extension IlluminatoramaRenderer {
         o["illumi_rt_lighting_tlas"] = rts.rtTLASPipeline?.maxTotalThreadsPerThreadgroup
         o["illumi_rt_lighting_tlas#traceFirst"] = rts.rtTLASTraceFirstPipeline?.maxTotalThreadsPerThreadgroup
         o["illumi_rt_trace_first"] = rts.rtTraceFirstPipeline?.maxTotalThreadsPerThreadgroup
+        o.merge(pathWavefrontOccupancy) { a, _ in a }
         return o
     }
 }

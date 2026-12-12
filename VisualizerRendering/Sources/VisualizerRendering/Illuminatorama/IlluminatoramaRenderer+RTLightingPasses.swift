@@ -232,12 +232,43 @@ extension IlluminatoramaRenderer {
         }
         // DH-1879 — trace-first: the path lane's first continuations, traced lean, before the path kernel reads them.
         var traceFirst: (hits: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? = nil
+        var wavefront: (pathL: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? = nil
         if pathOn, !curvesOn, !aovs.aovActiveThisFrame, u.debugSurfCacheCharts == 0 {
-            traceFirst = encodeRTTraceFirst(cb, tlas: tlas, giRays: Int(u.giRays))
-            if let t = traceFirst { pipeline = t.reader }
+            // DH-1879 step 2 — the wavefront lane walks every path before this kernel; not under the path
+            // instruments that bypass the walk (`kPathFlagDebugPrimaryLocal` 128) or need its brute-force state (8192).
+            if rtPathWavefront, (u.pathFlags & (128 | 8192)) == 0 {
+                let objUV = rts.rtObjUVBuffer ?? instData
+                let areas = secondaryAreaLightCount > 0 ? areaLightBuffer : instData
+                let rcK = rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, rcD = rcOn ? rts.rcDataBuffer : rts.rcDummyData
+                wavefront = encodeRTPathWavefront(cb, tlas: tlas, giRays: Int(u.giRays), maxBounces: Int(u.pathBounces)) { e in
+                    e.setTexture(equirectSky ?? ibls.dummySkyTexture, index: 4)
+                    e.setTexture(ibls.irradianceCube, index: 6)
+                    e.setTexture(albedoAtlas.texture, index: 7)
+                    e.setTexture(ibls.dfgLUT, index: 11)
+                    e.setBuffer(instData, offset: 0, index: 1)
+                    e.setBuffer(objN, offset: 0, index: 2)
+                    e.setBuffer(rts.rtInstUniformBuffer, offset: 0, index: 3)
+                    e.setBuffer(objUV, offset: 0, index: 15)
+                    e.setBuffer(albedoAtlas.uvScaleBuffer, offset: 0, index: 16)
+                    e.setBuffer(pointLightBuffer, offset: 0, index: 17)
+                    e.setBuffer(spotLightBuffer, offset: 0, index: 18)
+                    e.setBuffer(areas, offset: 0, index: 20)
+                    e.setBuffer(rcK, offset: 0, index: 21)
+                    e.setBuffer(rcD, offset: 0, index: 22)
+                    e.setBuffer(shd.spotProfileBuffer, offset: 0, index: 23)
+                    e.setBuffer(cloudShadowBinding, offset: 0, index: 25)
+                    e.setBuffer(currentInstanceBuffer, offset: 0, index: 26)
+                }
+                if let w = wavefront { pipeline = w.reader }
+            }
+            if wavefront == nil {
+                traceFirst = encodeRTTraceFirst(cb, tlas: tlas, giRays: Int(u.giRays))
+                if let t = traceFirst { pipeline = t.reader }
+            }
         }
         guard let enc = timedComputeEncoder(cb, "rtLightingTLAS") else { return }
         if let t = traceFirst { enc.setBuffer(t.hits, offset: 0, index: 29); enc.setBuffer(t.origins, offset: 0, index: 30) }
+        if let w = wavefront { enc.setBuffer(w.pathL, offset: 0, index: 29); enc.setBuffer(w.origins, offset: 0, index: 30) }
         enc.setBuffer(rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, offset: 0, index: 21)
         enc.setBuffer(rcOn ? rts.rcDataBuffer : rts.rcDummyData, offset: 0, index: 22)
         enc.label = "Illuminatorama.rt.tlas"

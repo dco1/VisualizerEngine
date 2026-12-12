@@ -1,0 +1,160 @@
+import Foundation
+import Metal
+
+/// **Daydream DH-1879 step 2 — the wavefront path lane.** Step 1 (`+RTTraceFirst`) proved the lever: on Apple7
+/// (no ray-tracing hardware, the BVH walked in software) a ray traced inside the path kernel — 384 threads per
+/// threadgroup, its shading state live across every intersect — costs ~2× the same ray in a lean kernel. This
+/// moves EVERY continuation and every NEE shadow ray of the export's GI paths into lean kernels:
+///
+///     per tile of `rtPathWavefrontTilePaths` paths:
+///       init                                   one thread per pixel (origin, gates, room, fresh state)
+///       × (maxBounces + 2):  shade → args → trace (indirect) → shadow (indirect)
+///
+/// `shade` runs the SAME open / close halves of a path vertex the megakernel runs (IlluminatoramaRTInstanced.metal
+/// § "THE PATH WALK AS A STATE MACHINE"), so it is one estimator; the lighting kernel's `kRTPathWavefront` variant
+/// then reads each pixel's path radiance instead of walking. The `PathWavefront` gate holds the picture.
+extension IlluminatoramaRenderer {
+
+    /// Function-constant index of `kRTPathWavefront` in IlluminatoramaRTInstanced.metal.
+    static let pathWavefrontFunctionConstantIndex = 33
+    /// `PathWF` (the shader `static_assert`s the same number).
+    static let pathWFStride = 376
+    /// Threads per threadgroup of the indirect trace dispatches (the args kernel divides by it).
+    static let pathWFTraceGroup = 256
+
+    final class PathWavefrontResources {
+        var initPipeline: MTLComputePipelineState?
+        var shadePipeline: MTLComputePipelineState?
+        var argsPipeline: MTLComputePipelineState?
+        var tracePipeline: MTLComputePipelineState?
+        var shadowPipeline: MTLComputePipelineState?
+        var readerPipeline: MTLComputePipelineState?
+        var state: MTLBuffer?, shadowRays: MTLBuffer?, vis: MTLBuffer?, contHit: MTLBuffer?
+        var contQueue: MTLBuffer?, shadowQueue: MTLBuffer?, counters: MTLBuffer?, args: MTLBuffer?
+        var pathL: MTLBuffer?, origins: MTLBuffer?
+        var tilePaths = 0
+    }
+
+    /// Walks this frame's GI paths as a wavefront and returns the per-path radiance, the snapped origins and the
+    /// lighting-kernel variant that reads them; nil ⇒ the megakernel walks the paths as always. `bindScene` binds
+    /// the scene resources the path shading reads, at the lighting kernel's indices. Must run after the frame's
+    /// `RTInstUniforms` are written.
+    func encodeRTPathWavefront(_ cb: MTLCommandBuffer, tlas: MTLAccelerationStructure, giRays: Int, maxBounces: Int,
+                               bindScene: (MTLComputeCommandEncoder) -> Void)
+        -> (pathL: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? {
+        guard rtPathWavefront, giRays > 0, maxBounces > 0 else { return nil }
+        let r = rts.wf ?? PathWavefrontResources()
+        rts.wf = r
+        let cache = engine.pipelineCache
+        if r.initPipeline == nil {
+            // The shade kernel reads the path code's function constants (`kRTAOVEnabled`, …): specialise every
+            // wavefront kernel with none set — a function with constants can't be made without values.
+            let none = MTLFunctionConstantValues()
+            func make(_ n: String) -> MTLComputePipelineState? {
+                cache.pipelineState(name: n, device: device, constants: none, variantKey: "base")
+            }
+            r.initPipeline = make("illumi_path_wf_init")
+            r.shadePipeline = make("illumi_path_wf_shade")
+            r.argsPipeline = make("illumi_path_wf_args")
+            r.tracePipeline = make("illumi_path_wf_trace")
+            r.shadowPipeline = make("illumi_path_wf_shadow")
+            let cv = MTLFunctionConstantValues()
+            var on = true
+            cv.setConstantValue(&on, type: .bool, index: Self.pathWavefrontFunctionConstantIndex)
+            r.readerPipeline = cache.pipelineState(name: "illumi_rt_lighting_tlas", device: device,
+                                                   constants: cv, variantKey: "pathWavefront")
+        }
+        guard let initP = r.initPipeline, let shadeP = r.shadePipeline, let argsP = r.argsPipeline,
+              let traceP = r.tracePipeline, let shadowP = r.shadowPipeline, let reader = r.readerPipeline else { return nil }
+
+        // A tile is whole pixels (all of a pixel's GI rays in one tile).
+        let pixels = width * height
+        let tilePixels = max(1, min(pixels, max(1, rtPathWavefrontTilePaths) / giRays))
+        let tilePaths = tilePixels * giRays
+        func ensure(_ b: inout MTLBuffer?, _ length: Int, _ label: String) {
+            if (b?.length ?? 0) < length {
+                b = device.makeBuffer(length: max(16, length), options: .storageModePrivate)
+                b?.label = "Illuminatorama.rt.wf.\(label)"
+            }
+        }
+        ensure(&r.state, tilePaths * Self.pathWFStride, "state")
+        ensure(&r.shadowRays, tilePaths * 64, "shadowRays")
+        ensure(&r.vis, tilePaths * 8, "vis")
+        ensure(&r.contHit, tilePaths * Self.rtPreHitStride, "contHit")
+        ensure(&r.contQueue, tilePaths * 4, "contQueue")
+        ensure(&r.shadowQueue, tilePaths * 8, "shadowQueue")
+        ensure(&r.counters, 16, "counters")
+        ensure(&r.args, 64, "args")
+        ensure(&r.pathL, pixels * giRays * 16, "pathL")
+        ensure(&r.origins, pixels * 16, "origins")
+        guard let state = r.state, let shadowRays = r.shadowRays, let vis = r.vis, let contHit = r.contHit,
+              let contQueue = r.contQueue, let shadowQueue = r.shadowQueue, let counters = r.counters,
+              let args = r.args, let pathL = r.pathL, let origins = r.origins else { return nil }
+        if r.tilePaths == 0, let blit = cb.makeBlitCommandEncoder() {   // counters start at zero; `args` resets them
+            blit.fill(buffer: counters, range: 0..<counters.length, value: 0)
+            blit.endEncoding()
+        }
+        r.tilePaths = tilePaths
+
+        guard let enc = timedComputeEncoder(cb, "rtPathWavefront") else { return nil }
+        enc.label = "Illuminatorama.rt.pathWavefront"
+        bindScene(enc)
+        enc.setAccelerationStructure(tlas, bufferIndex: 0)
+        enc.setTexture(gbs.depthTexture, index: 0)
+        enc.setTexture(gbs.gbufferNormalRgh, index: 1)
+        enc.setBuffer(state, offset: 0, index: 4)
+        enc.setBuffer(shadowRays, offset: 0, index: 5)
+        enc.setBuffer(vis, offset: 0, index: 6)
+        enc.setBuffer(contHit, offset: 0, index: 7)
+        enc.setBuffer(contQueue, offset: 0, index: 8)
+        enc.setBuffer(shadowQueue, offset: 0, index: 9)
+        enc.setBuffer(counters, offset: 0, index: 10)
+        enc.setBuffer(pathL, offset: 0, index: 11)
+        enc.setBuffer(args, offset: 0, index: 13)
+        var tg = UInt32(Self.pathWFTraceGroup)
+        enc.setBytes(&tg, length: 4, index: 14)
+        enc.setBuffer(origins, offset: 0, index: 30)
+        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
+        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+
+        func linear(_ p: MTLComputePipelineState, _ n: Int) {
+            enc.setComputePipelineState(p)
+            let w = min(p.maxTotalThreadsPerThreadgroup, 256)
+            enc.dispatchThreadgroups(MTLSize(width: (n + w - 1) / w, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
+        }
+        let traceTG = MTLSize(width: Self.pathWFTraceGroup, height: 1, depth: 1)
+        var base = 0
+        while base < pixels {
+            let count = min(tilePixels, pixels - base)
+            var tile = (UInt32(base), UInt32(count), UInt32(count * giRays), UInt32(0))
+            enc.setBytes(&tile, length: 16, index: 12)
+            linear(initP, count)
+            for _ in 0..<(maxBounces + 2) {
+                linear(shadeP, count * giRays)
+                enc.setComputePipelineState(argsP)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                enc.setComputePipelineState(traceP)
+                enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 0, threadsPerThreadgroup: traceTG)
+                enc.setComputePipelineState(shadowP)
+                enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 12, threadsPerThreadgroup: traceTG)
+            }
+            base += count
+        }
+        enc.endEncoding()
+        return (pathL, origins, reader)
+    }
+
+    /// DH-1879 step 2 — the wavefront kernels' occupancy (threads per threadgroup), for the census.
+    var pathWavefrontOccupancy: [String: Int] {
+        guard let r = rts.wf else { return [:] }
+        var o: [String: Int] = [:]
+        o["illumi_path_wf_shade"] = r.shadePipeline?.maxTotalThreadsPerThreadgroup
+        o["illumi_path_wf_trace"] = r.tracePipeline?.maxTotalThreadsPerThreadgroup
+        o["illumi_path_wf_shadow"] = r.shadowPipeline?.maxTotalThreadsPerThreadgroup
+        o["illumi_path_wf_init"] = r.initPipeline?.maxTotalThreadsPerThreadgroup
+        o["illumi_rt_lighting_tlas#pathWavefront"] = r.readerPipeline?.maxTotalThreadsPerThreadgroup
+        return o
+    }
+}

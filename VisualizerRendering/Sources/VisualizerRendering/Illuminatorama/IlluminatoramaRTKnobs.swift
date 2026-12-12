@@ -165,6 +165,12 @@ final class RTKnobs {
     /// the GPU's full occupancy instead of the path kernel's 384 threads. Same picture by construction
     /// (`PathTraceFirst` gate). Off by default until measured; `VIZ_ILLUMI_TRACE_FIRST=1` turns it on.
     var rtPathTraceFirst: Bool = getenv("VIZ_ILLUMI_TRACE_FIRST").map { String(cString: $0) == "1" } ?? false
+    /// Daydream DH-1879 step 2 — the WAVEFRONT path lane: every GI path walked by `illumi_path_wf_*` (the shading in
+    /// one kernel, the continuations and NEE shadow rays queued to lean ones) before the lighting kernel, which reads
+    /// the result. Supersedes `rtPathTraceFirst` when both are on. `VIZ_ILLUMI_PATH_WAVEFRONT=1` turns it on.
+    var rtPathWavefront: Bool = getenv("VIZ_ILLUMI_PATH_WAVEFRONT").map { String(cString: $0) == "1" } ?? false
+    /// Paths per wavefront tile — the state is 376 B a path (+ 92 B of rays and records), so 262 144 ≈ 123 MB.
+    var rtPathWavefrontTilePaths: Int = 262_144
     /// **Daydream DH-1588 — the sun cascades PROVE a GI / reflection hit's shadow; the TLAS answers the rest.**
     /// The one-bounce TLAS pass traces one hard sun shadow ray at every GI and reflection hit — on a
     /// software-RT GPU ~112 ms of a ~300 ms settled refine, nearly all of it the fixed cost of one

@@ -28,6 +28,8 @@ extension IlluminatoramaRenderer {
     public var rtPathDebugFlags: UInt32 { get { kRT.rtPathDebugFlags } set { kRT.rtPathDebugFlags = newValue } _modify { yield &kRT.rtPathDebugFlags } }
     public var rtTLASAblationFlags: UInt32 { get { kRT.rtTLASAblationFlags } set { kRT.rtTLASAblationFlags = newValue } _modify { yield &kRT.rtTLASAblationFlags } }
     public var rtPathTraceFirst: Bool { get { kRT.rtPathTraceFirst } set { kRT.rtPathTraceFirst = newValue } _modify { yield &kRT.rtPathTraceFirst } }
+    public var rtPathWavefront: Bool { get { kRT.rtPathWavefront } set { kRT.rtPathWavefront = newValue } _modify { yield &kRT.rtPathWavefront } }
+    public var rtPathWavefrontTilePaths: Int { get { kRT.rtPathWavefrontTilePaths } set { kRT.rtPathWavefrontTilePaths = newValue } _modify { yield &kRT.rtPathWavefrontTilePaths } }
     public var rtHitSunCascadeCull: Bool { get { kRT.rtHitSunCascadeCull } set { kRT.rtHitSunCascadeCull = newValue } _modify { yield &kRT.rtHitSunCascadeCull } }
     public var rtHitSunCascadeMargin: Float { get { kRT.rtHitSunCascadeMargin } set { kRT.rtHitSunCascadeMargin = newValue } _modify { yield &kRT.rtHitSunCascadeMargin } }
     public var rtHitSunCascadeSlopeTexels: Float { get { kRT.rtHitSunCascadeSlopeTexels } set { kRT.rtHitSunCascadeSlopeTexels = newValue } _modify { yield &kRT.rtHitSunCascadeSlopeTexels } }

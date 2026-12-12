@@ -85,6 +85,8 @@ final class RTState {
     var rtTLASTraceFirstPipeline: MTLComputePipelineState?
     var rtPreHitBuffer: MTLBuffer?
     var rtPreOriginBuffer: MTLBuffer?
+    // DH-1879 step 2 — the wavefront path lane (IlluminatoramaRenderer+RTPathWavefront.swift).
+    var wf: IlluminatoramaRenderer.PathWavefrontResources?
 
     var rtMeshCache: [ObjectIdentifier: IlluminatoramaRenderer.RTMeshEntry] = [:]
     /// Whether any cached mesh needs the per-frame refit. Stored rather than derived so the

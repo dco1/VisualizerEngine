@@ -272,6 +272,12 @@ constant bool kRTAOVEnabled = is_function_constant_defined(kRTAOVEnabledFC) && k
 // the variant the host builds for it; undefined ⇒ this kernel is the one it always was.
 constant bool kRTTraceFirstFC [[function_constant(32)]];
 constant bool kRTTraceFirst = is_function_constant_defined(kRTTraceFirstFC) && kRTTraceFirstFC;
+// DH-1879 step 2 — the WAVEFRONT path lane: `illumi_path_wf_*` walk every GI path before this kernel runs (the
+// shading in one kernel, every ray in lean ones) and this variant reads each path's radiance (buffer 29) and the
+// snapped origin (buffer 30) instead of walking.
+constant bool kRTPathWavefrontFC [[function_constant(33)]];
+constant bool kRTPathWavefront = is_function_constant_defined(kRTPathWavefrontFC) && kRTPathWavefrontFC;
+constant bool kRTPreOrigin = kRTTraceFirst || kRTPathWavefront;
 
 /// DH-1879 — one pre-traced ray. `t` < 0 ⇒ it met nothing; otherwise exactly the closest hit's fields.
 struct RTPreHit { float t; uint inst; uint prim; float b0; float b1; };
@@ -848,6 +854,11 @@ static inline float3 pathLampSum(float3 P, float3 N, uint layerBits, SecondarySh
 /// lobe, `lobeC` the coat (scale 0 when there is none), `on` false ⇒ the plain Lambert vertex.
 struct PathStack { bool on; float3 WdA; PathGlossyLobe lobe; PathGlossyLobe lobeC; };
 
+/// DH-1879 step 2 — a NEE shadow ray the wavefront lane fires later, in a lean any-hit kernel, instead of
+/// inline (`Defer`). `on` false ⇒ no ray: the contribution needs no visibility test.
+struct PathShadowReq { float3 o; float3 d; float tmin; float tmax; bool on; };
+
+
 /// The stack's BSDF toward a LAMP (as the sphere of its size, with the lamp roughness floor) over the Lambert
 /// term's own 1/π: `c_lambert × this` is the vertex's full NEE for that lamp.
 static inline float3 pathStackLamp(PathStack st, float3 wi, float rho, float minAlpha) {
@@ -896,14 +907,18 @@ static inline float pathPickWeight(uint k, bool lamps, float3 P, float3 N, uint 
 /// a lamp returns `c·π·f(ωi)` (its Lambert term carries the `1/π`), an area emitter the point
 /// estimate `Le·window·f·cosθ·cosθ_L·A/d²` at the point already drawn for its shadow ray (its
 /// Lambert term is the LTC form factor, an integral the lobe has no closed form for).
-template <typename Isect>
+template <bool Defer, typename Isect>
 static inline float3 pathSampleLocalLights(thread Isect& isect, instance_acceleration_structure accel,
                                            float3 P, float3 N, float3 Pofs, uint layerBits,
                                            bool lamps, bool lampVisibility, uint areaCount,
                                            SecondaryShadeParams p, SecondaryScene sec,
                                            constant RTInstUniforms& u, uint sampleIndex, uint lightSalt,
-                                           uint2 gid, bool spec, PathStack st)
+                                           uint2 gid, bool spec, PathStack st,
+                                           // DH-1879 step 2 — `Defer`: the shadow ray is RETURNED here (the
+                                           // contribution assumes it unblocked) instead of traced.
+                                           thread PathShadowReq& req)
 {
+    req.on = false;
     uint nP = lamps ? p.pointLightCount : 0u;
     uint nS = lamps ? p.spotLightCount : 0u;
     uint n = nP + nS + areaCount;
@@ -1001,12 +1016,16 @@ static inline float3 pathSampleLocalLights(thread Isect& isect, instance_acceler
         float3 d = target - o;
         float len = length(d);
         if (len > gap + 1e-3) {
+            if (Defer) {
+                req.o = o; req.d = d / len; req.tmin = 2e-3; req.tmax = len - gap; req.on = true;
+            } else {
             isect.accept_any_intersection(true);
             ray sr; sr.origin = o; sr.direction = d / len;
             sr.min_distance = 2e-3; sr.max_distance = len - gap;
             bool blocked = isect.intersect(sr, accel, p.occluderMask).type != intersection_type::none;
             isect.accept_any_intersection(false);
             if (blocked) return float3(0.0);
+            }
         }
     }
     return c / pj;
@@ -1096,6 +1115,593 @@ static inline float3 pathSkyOrOutdoor(thread Isect& isect, instance_acceleration
     return sky * u.skyIntensity;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// DH-1879 step 2 — THE PATH WALK AS A STATE MACHINE.
+//
+// One path vertex is two halves either side of its continuation ray:
+//   `pathVertexOpen`  — the vertex's NEE (sun, local lights, one window aperture) and the continuation's
+//                        direction; returns false when the path ends there (the last bounce, a glossy sample
+//                        below the horizon).
+//   `pathVertexClose` — what the continuation found: portal MIS, sky, emission, the hit's lobe pick, the
+//                        radiance cache, roulette; returns false when the path ends.
+// The megakernel (`illumiPathTraceIncoming`) runs them back to back with the ray traced inline. The WAVEFRONT
+// lane (`illumi_path_wf_*`, below the megakernel) stores the state between them and traces the continuation
+// and the NEE shadow rays (`Defer`) in lean kernels that run at the GPU's full occupancy. Same functions, so
+// the two lanes are one estimator; the only differences are the order a vertex's terms are summed in and
+// which random-number stream the outdoor hit shading draws from.
+struct PathCtx {
+    uint portalCount;
+    bool rcWrite, rcRead; float rcCell;
+    SecondaryShadeParams pFull, pOut, pVert;
+    float  tMin; float3 Ld;
+    uint   maxB;
+    bool   lightSampling, lampShadows, lampNear, glossy, diffRoughOn, sunOn;
+    float3 nearLevers;
+    float  glossyMinR, lampMinAlpha, sunOmega, sunChord;
+};
+
+static inline PathCtx pathCtx(constant RTInstUniforms& u, SecondaryShadeParams pFull) {
+    PathCtx c;
+    c.portalCount = uint(max(0.0, u.interiorRoomGainMeta.y));
+    // DH-1344 — radiance cache: per recorded vertex, its cell, the throughput arriving at it (before its
+    // albedo) and the radiance gathered before it, so its own suffix estimate can be written at the end.
+    c.rcWrite = u.radCacheCell > 0.0; c.rcRead = u.radCacheCell < 0.0;
+    c.rcCell = abs(u.radCacheCell);
+    c.pFull = pFull;
+    // Outdoor radiance seen THROUGH an aperture: full radiance of whatever is out there, with
+    // no area lights of its own (they are this lane's apertures, not outdoor sources).
+    c.pOut = pFull;
+    c.pOut.areaLightCount = 0u;
+    // A path vertex's own direct terms: sun + local lights, never the fitted fills.
+    c.pVert = pFull;
+    c.pVert.skyIntensity = 0.0; c.pVert.skyAmbient = float3(0.0); c.pVert.areaLightCount = 0u;
+    c.tMin = max(u.rayTMin, 1e-3);
+    c.Ld = normalize(u.sunDir);
+    c.maxB = min(u.pathBounces, 32u);
+    // DH-1011 — light sampling (see the lane's header comment and `kPathFlag*`).
+    c.lightSampling = (u.pathFlags & kPathFlagLightSampling) != 0u;
+    c.lampShadows   = (u.pathFlags & kPathFlagLocalShadows) != 0u;
+    // DH-1293 — the lamps' near-field levers (see `RTInstUniforms.pathLampMinDist`); DH-1295 —
+    // `.z`: each lamp's own physical size (`kPathFlagLampBulbs`). All off ⇒ the shared fill below.
+    c.nearLevers = float3(u.pathLampMinDist, u.pathLampSourceRadius,
+                          (u.pathFlags & kPathFlagLampBulbs) != 0u ? 1.0 : 0.0);
+    c.lampNear = c.nearLevers.x != 0.0 || c.nearLevers.y > 0.0 || c.nearLevers.z > 0.0;
+    // DH-1308 — GLOSSY VERTICES (the vertex-BSDF block in IlluminatoramaBSDF.h). A vertex past the
+    // primary samples ONE lobe of its layered stack (coat / specular / diffuse, picked ∝ albedo):
+    // `specV` ⇒ this vertex samples `lobe` (GGX) — its NEE terms are weighted by f(ωi) and MIS'd
+    // against the lobe's VNDF density, its continuation is a VNDF sample. The PRIMARY (v = 0) stays
+    // the diffuse integral it always was: this lane returns the primary's diffuse incoming, and the
+    // primary's specular is the RT reflection pass's. Needs light sampling (the partition would drop
+    // every glossy continuation through a window) and the DFG LUT (the lobe's albedo is the LUT's);
+    // the host sets the bit only with both. It does NOT need the deferred pass's layered switch
+    // (`kPathFlagLayeredMultiscatter`): the vertex stack is self-contained, and the app ships with
+    // that switch off (DH-1331).
+    c.glossy = (u.pathFlags & kPathFlagGlossyVertices) != 0u && c.lightSampling;
+    // DH-1301 — a vertex whose row carries a diffuse roughness reflects with the EON lobe's directional
+    // albedo toward where the path came from (`secondaryEONRatio`; IlluminatoramaDiffuseRoughness.h).
+    c.diffRoughOn = (u.pathFlags & kPathFlagDiffuseRoughness) != 0u;
+    c.glossyMinR = max(0.045, u.pathGlossyMinRoughness);
+    c.lampMinAlpha = u.pathGlossyLampMinRoughness * u.pathGlossyLampMinRoughness;
+    // The sun as a light of finite size for the lobe's MIS: a cone of half-angle θ (the same cone the
+    // NEE ray is drawn from, uniform in solid angle) of solid angle 4π·sin²(θ/2), chord 2·sin(θ/2).
+    float sunHalf = sin(0.5 * u.sunSoftnessRad);
+    c.sunOmega = max(4.0 * M_PI_F * sunHalf * sunHalf, 1e-12);
+    c.sunChord = 2.0 * sunHalf;
+    c.sunOn = any(u.sunColor > 0.0) && (u.pathFlags & kPathFlagDebugNoSun) == 0u;
+    return c;
+}
+
+struct PathState {
+    float3 L, T, P, N;
+    uint   layerBits;   // the vertex's light layers (the local-light / room mask)
+    uint   v;           // the vertex being walked (0 = the primary)
+    bool   specV;
+    bool   lobeCoat;    // `lobe` is the stack's COAT lobe (else its specular one) — the wavefront's packing reads it
+    bool   bruteV; float3 bruteWdA;                 // the brute-force instrument (8192)
+    PathGlossyLobe lobe, lobeC;
+    // DH-1363 inc. 2b — the vertex's whole stack for its NEE (`st.on` at a vertex with material data), the
+    // continuation's lobe pick probabilities (diffuse, spec, coat) for the MIS mixture density, and `Tnee`: the
+    // throughput that ARRIVED at the vertex — the NEE's throughput, without the continuation's lobe weight.
+    PathStack st;
+    float3 pick;
+    float3 Tnee;
+    float3 Lenv;        // DH-1304 — the AOV variant's `environment` share
+    uint   rcN;
+    uint   rcSlot[kRCMaxVerts]; float3 rcT[kRCMaxVerts]; float3 rcL[kRCMaxVerts];
+    // Carried from a vertex's open half to its close half: the continuation, its VNDF density (spec
+    // vertices), and the vertex's summed aperture weight (the portal crossing's MIS).
+    float3 dir; float pdfSpec; float wSum;
+};
+
+static inline void pathInit(thread PathState& s, float3 P0, float3 N0, uint primaryLayerBits) {
+    s.L = float3(0.0); s.T = float3(1.0);
+    s.P = P0; s.N = N0;
+    s.layerBits = primaryLayerBits;
+    s.v = 0u;
+    s.specV = false; s.lobeCoat = false; s.bruteV = false; s.bruteWdA = float3(0.0);
+    s.lobe = pathGlossyLobe(N0, N0, float3(0.04), 1.0, float3(0.0), float4(1.0, 0.0, 1.0, 0.0));
+    s.lobeC = s.lobe;
+    s.st.on = false; s.st.WdA = float3(0.0); s.st.lobe = s.lobe; s.st.lobeC = s.lobe;
+    s.pick = float3(1.0, 0.0, 0.0);
+    s.Tnee = s.T;
+    s.Lenv = float3(0.0);
+    s.rcN = 0u;
+    s.dir = N0; s.pdfSpec = 0.0; s.wSum = 0.0;
+}
+
+/// The open half of vertex `s.v`: its NEE, then the continuation's direction into `s.dir`. With `Defer`, the
+/// sun's and the picked local light's shadow rays come back in `sunReq` / `locReq` with their contributions
+/// (`sunC` / `locC`, already × the arriving throughput) to add once the ray is proven unblocked; without, they
+/// are traced here and nothing comes back.
+template <bool Defer, typename Isect>
+static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, instance_acceleration_structure accel,
+                                  PathCtx c, uint sampleIndex, uint2 gid,
+                                  constant RTInstUniforms& u, SecondaryScene sec,
+                                  texture2d<float, access::sample> skyEquirect,
+                                  texturecube<float, access::sample> irrCube,
+                                  texture2d_array<float, access::sample> albedoAtlas,
+                                  thread uint& seed,
+                                  thread PathShadowReq& sunReq, thread float3& sunC,
+                                  thread PathShadowReq& locReq, thread float3& locC)
+{
+    uint v = s.v;
+    uint dimSalt = 0x50415448u + v * kPathDimsPerVertex;   // 'PATH'
+    uint lightSalt = 0x4C495445u + v * kPathLightDimsPerVertex;   // 'LITE' (DH-1011)
+    float3 P = s.P, N = s.N;
+    uint layerBits = s.layerBits;
+    float tMin = c.tMin;
+    float3 Ld = c.Ld;
+    uint portalCount = c.portalCount;
+    float3 Pofs = P + N * tMin;
+    float3 Lv = float3(0.0);
+    float3 LvBrute = float3(0.0);            // DH-1308 instrument (8192): window NEE with the whole stack
+    sunReq.on = false; locReq.on = false; sunC = float3(0.0); locC = float3(0.0);
+    // ── NEE: sun + local lights (secondary vertices) ──
+    if (v > 0u) {
+        float nl = saturate(dot(N, Ld));
+        if (nl > 0.0 && any(u.sunColor > 0.0) && (u.pathFlags & kPathFlagDebugNoSun) == 0u) {
+            float2 sq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 3u));
+            ray sr; sr.origin = Pofs;
+            sr.direction = coneSample(Ld, u.sunSoftnessRad, sq.x, sq.y);
+            sr.min_distance = tMin; sr.max_distance = 1e4;
+            bool blocked = false;
+            if (Defer) {
+                sunReq.o = sr.origin; sunReq.d = sr.direction; sunReq.tmin = tMin; sunReq.tmax = 1e4; sunReq.on = true;
+            } else {
+                isect.accept_any_intersection(true);
+                blocked = isect.intersect(sr, accel, u.transportRayMask).type != intersection_type::none;
+                isect.accept_any_intersection(false);
+            }
+            if (!blocked) {
+                float cT = illumiCloudSunTransmittance(sec.cloudShadow, P, Ld);   // DH-1462
+                float3 add;
+                if (!s.st.on) {
+                    add = u.sunColor * cT * nl * (1.0 / M_PI_F);
+                } else {
+                    // DH-1363 inc. 2b — the whole stack's sun: the diffuse share at full weight (its
+                    // continuation never credits a sun hit), the glossy lobes toward the sun's DISC with
+                    // the lamp roughness floor, power-heuristic against the continuation's chance of finding
+                    // the cone (the mixture density, `sunHit` in the close half is the other half).
+                    float ps, pc;
+                    float3 fS = pathGlossyEvalSource(s.st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, c.lampMinAlpha, ps)
+                              + pathGlossyEvalSource(s.st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, c.lampMinAlpha, pc);
+                    float rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;    // p_B / p_L
+                    float nlS = saturate(dot(N, sr.direction));
+                    add = u.sunColor * cT * nlS * (s.st.WdA * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
+                }
+                if (Defer) sunC = add; else Lv += add;
+            }
+        }
+        if ((u.pathFlags & kPathFlagDebugNoLocal) != 0u) {
+            // instrument: no local lights at path vertices
+        } else if (!c.lightSampling) {
+            // Unshadowed (the shared fill), so the layer mask is what keeps a lamp in its room.
+            Lv += c.lampNear ? pathLampSum(P, N, layerBits, c.pVert, sec, c.nearLevers)
+                             : secondaryLocalLightFill(P, N, layerBits, c.pVert, sec);
+            // Area EMITTERS (light strips, skylight lenses) — the apertures are sampled below.
+            if (portalCount > 0u) {
+                SecondaryShadeParams pA = c.pVert; pA.areaLightCount = portalCount;
+                Lv += secondaryAreaLightFill(isect, accel, P, N, layerBits, pA, sec, seed, true);
+            }
+        } else {
+            // DH-1011 — the lamps stay the deterministic unshadowed sum unless they are to be
+            // shadowed; the emitters (and then the lamps) are ONE pick + ONE ray.
+            if (!c.lampShadows) Lv += s.st.on ? pathLampSumGlossy(P, N, layerBits, c.pVert, sec, c.nearLevers, s.st, u.pathGlossyLampSize, c.lampMinAlpha)
+                                    : c.lampNear ? pathLampSum(P, N, layerBits, c.pVert, sec, c.nearLevers)
+                                                 : secondaryLocalLightFill(P, N, layerBits, c.pVert, sec);
+            float3 cl = pathSampleLocalLights<Defer>(isect, accel, P, N, Pofs, layerBits, c.lampShadows, true,
+                                                     portalCount, c.pVert, sec, u, sampleIndex, lightSalt, gid, s.st.on, s.st,
+                                                     locReq);
+            if (Defer && locReq.on) locC = cl; else Lv += cl;
+        }
+    }
+
+    // ── NEE: one window aperture ──
+    // Weights are evaluated ONCE per vertex (an LTC form factor each) and reused by the pick;
+    // a scene with more apertures than the cache re-evaluates for the pick.
+    float wCache[kPathPortalCache];
+    float wSum = 0.0;
+    if ((u.pathFlags & kPathFlagDebugNoApertures) == 0u)
+    for (uint i = 0u; i < portalCount; ++i) {
+        float w = pathPortalWeightAt(sec.areaLights[i], P, N, layerBits, c.lightSampling);
+        if (i < kPathPortalCache) wCache[i] = w;
+        wSum += w;
+    }
+    s.wSum = wSum;
+    if (wSum > 0.0) {
+        float2 sel = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
+        // NOTE (DH-1891): this scalar shadows the vertex's lobe-pick probabilities (`s.pick`), and the stack
+        // MIS below passes IT — splatted to a float3 — as the mixture's pick weights. Kept bit-for-bit here
+        // (this commit is a refactor); the fix changes the picture and is its own ticket.
+        float pick = sel.x * wSum, acc = 0.0, pj = 0.0;
+        uint j = portalCount;
+        for (uint i = 0u; i < portalCount; ++i) {
+            float w = (i < kPathPortalCache) ? wCache[i] : pathPortalWeightAt(sec.areaLights[i], P, N, layerBits, c.lightSampling);
+            acc += w;
+            if (w > 0.0 && (pick < acc || i + 1u == portalCount)) { j = i; pj = w / wSum; break; }
+        }
+        if (j < portalCount && pj > 0.0) {
+            RTAreaLight al = sec.areaLights[j];
+            float2 pq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 1u));
+            float3 X = al.center + al.ex * (pq.x * 2.0 - 1.0) + al.ey * (pq.y * 2.0 - 1.0);
+            float3 toX = X - Pofs;
+            float dist = length(toX);
+            float3 d = toX / max(dist, 1e-6);
+            float cosR = dot(N, d);
+            float3 nL = cross(al.ex, al.ey);
+            float area4 = 4.0 * length(nL);                     // |2ex × 2ey|
+            float cosL = abs(dot(normalize(nL), d));
+            if (cosR > 0.0 && cosL > 1e-4 && dist > 1e-4) {
+                float hitDist;
+                float3 Lo = pathSkyOrOutdoor(isect, accel, Pofs, d, tMin, u, c.pOut, sec,
+                                             skyEquirect, irrCube, albedoAtlas, seed, hitDist);
+                if (hitDist > dist - 2e-3) {
+                    // The aperture's OPACITY (1 − pane transmittance): 0 ⇒ an open hole.
+                    float tPane = 1.0 - saturate(al.apertureOpacity);
+                    float pdfW = dist * dist / (area4 * cosL);          // area → solid angle
+                    if (s.st.on) {
+                        // DH-1363 inc. 2b — the whole stack's view of the window, MIS'd against the
+                        // continuation's MIXTURE density (the crossing below uses the same density).
+                        float pMix;
+                        float3 fT = pathStackEval(s.st, N, d, float3(pick), pMix);      // π·f_total (see DH-1891)
+                        float pL = pj * pdfW;
+                        float misW = (pL * pL) / max(pL * pL + pMix * pMix, 1e-30);
+                        Lv += Lo * tPane * cosR * misW * fT / (M_PI_F * pL);
+                    } else {
+                    // DH-1011 — power-heuristic weight against the continuation's density.
+                    float misW = 1.0;
+                    if (c.lightSampling) {
+                        float pL = pj * pdfW, pB = cosR * (1.0 / M_PI_F);   // both per steradian
+                        misW = (pL * pL) / max(pL * pL + pB * pB, 1e-30);
+                    }
+                    if (s.bruteV) {   // instrument: the whole stack against the window (pB = cosθ/π above)
+                        float pd0, pd1;
+                        float3 fT = s.bruteWdA + M_PI_F * (pathGlossyEval(s.lobe, d, pd0) + pathGlossyEval(s.lobeC, d, pd1));
+                        LvBrute += Lo * tPane * cosR * misW * fT / (M_PI_F * pj * pdfW);
+                    } else
+                    Lv += Lo * tPane * cosR * misW / (M_PI_F * pj * pdfW);
+                    }
+                }
+            }
+        }
+    }
+    if (s.bruteV) Lv = Lv * s.bruteWdA + LvBrute;   // instrument: sun/lamps the diffuse share only
+    float3 Tw = s.st.on ? s.Tnee : s.T;             // DH-1363 inc. 2b — the stack's NEE rides the arriving throughput
+    s.L += Tw * Lv;
+    if (Defer) {
+        float3 bw = s.bruteV ? s.bruteWdA : float3(1.0);
+        sunC *= Tw * bw; locC *= Tw * bw;
+    }
+    if (kRTAOVEnabled && v == 0u) s.Lenv += Tw * Lv;   // DH-1304 — at the primary, `Lv` is the window aperture alone
+    if (v == c.maxB) return false;
+
+    // ── Continuation (cosine) ──
+    float2 bq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 0u));
+    float3 dir;
+    float pdfSpec = 0.0;                     // DH-1308 — the VNDF density of `dir` (spec vertices)
+    if (s.bruteV) {
+        dir = illumiCosineHemisphereAxisSafe(N, bq);
+        float pd0, pd1;
+        s.T *= s.bruteWdA + M_PI_F * (pathGlossyEval(s.lobe, dir, pd0) + pathGlossyEval(s.lobeC, dir, pd1));
+    } else if (!s.specV) {
+        dir = illumiCosineHemisphereAxisSafe(N, bq);
+    } else {
+        float3 w = pathGlossySample(s.lobe, bq, dir, pdfSpec);
+        if (pdfSpec <= 0.0 || all(w <= 0.0)) return false;     // reflected below the horizon: no light
+        s.T *= w;                                          // f·cosθ / pdf
+    }
+    s.dir = dir; s.pdfSpec = pdfSpec;
+    return true;
+}
+
+/// The close half of vertex `s.v`: `res` is what its continuation (`s.dir` from P + N·tMin) found.
+template <typename Isect>
+static inline bool pathVertexClose(thread PathState& s, PathRes res,
+                                   thread Isect& isect, instance_acceleration_structure accel,
+                                   PathCtx c, uint sampleIndex, uint2 gid,
+                                   constant RTInstUniforms& u, SecondaryScene sec,
+                                   texture2d<float, access::sample> skyEquirect,
+                                   texturecube<float, access::sample> irrCube,
+                                   texture2d_array<float, access::sample> albedoAtlas,
+                                   thread uint& seed,
+                                   device atomic_uint* rcKeys, device atomic_float* rcData,
+                                   texture2d<half, access::sample> dfgLUT)
+{
+    uint v = s.v;
+    uint dimSalt = 0x50415448u + v * kPathDimsPerVertex;   // 'PATH'
+    float3 P = s.P, N = s.N;
+    uint layerBits = s.layerBits;
+    uint portalCount = c.portalCount;
+    float3 Pofs = P + N * c.tMin;
+    float3 dir = s.dir;
+    float pdfSpec = s.pdfSpec;
+    bool specV = s.specV;
+    // DH-1308 — the sun's cone found by a GLOSSY continuation that escapes to the sky: the other
+    // half of the sun's MIS (NEE above). Unshadowed by construction (the ray escaped); like the
+    // NEE ray, a pane does not attenuate it.
+    float3 sunHit = float3(0.0);
+    if (specV && c.sunOn && length(dir - c.Ld) <= c.sunChord && dot(N, c.Ld) > 0.0) {
+        float rB = pdfSpec * c.sunOmega;                   // p_B / p_L
+        if (s.st.on) {                                     // DH-1363 inc. 2b — the mixture density, as the NEE's weight
+            float ps, pc;
+            pathGlossyEval(s.st.lobe, dir, ps); pathGlossyEval(s.st.lobeC, dir, pc);
+            rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;
+        }
+        sunHit = (u.sunColor / c.sunOmega) * (rB * rB / (1.0 + rB * rB));
+    }
+    float tHit = (res.type != intersection_type::none) ? res.distance : INFINITY;
+    if (c.lightSampling) {
+        // DH-1011 — a continuation that leaves through a portal is the OTHER strategy for the
+        // aperture integral: keep it, MIS-weighted against the aperture sample's density for
+        // this direction, then end the path there exactly as the aperture sample does.
+        uint kc = portalCount; float tcMin = tHit;
+        for (uint i = 0u; i < portalCount; ++i) {
+            float tc = pathPortalCrossing(sec.areaLights[i], Pofs, dir);
+            if (tc > 0.0 && tc < tcMin) { tcMin = tc; kc = i; }
+        }
+        if (kc < portalCount && (u.pathFlags & kPathFlagDebugNoApertures) != 0u) return false;
+        if (kc < portalCount) {
+            RTAreaLight al = sec.areaLights[kc];
+            // The open half's weight for this portal (the same function of the same vertex; recomputed — only
+            // the crossing portal's is needed, and the open half's cache lives in its own frame).
+            float wk = pathPortalWeightAt(al, P, N, layerBits, c.lightSampling);
+            float wSum = s.wSum;
+            float pL = 0.0;
+            float3 nL = cross(al.ex, al.ey);
+            float area4 = 4.0 * length(nL);
+            float cosL = abs(dot(normalize(nL), dir));
+            if (wSum > 0.0 && wk > 0.0 && cosL > 1e-4 && area4 > 0.0)
+                pL = (wk / wSum) * (tcMin * tcMin) / (area4 * cosL);
+            float pB = specV ? pdfSpec : max(dot(N, dir), 0.0) * (1.0 / M_PI_F);
+            if (s.st.on) { float pMix; pathStackEval(s.st, N, dir, s.pick, pMix); pB = pMix; }   // DH-1363 inc. 2b
+            float misW = (pB * pB) / max(pB * pB + pL * pL, 1e-30);
+            float tPane = 1.0 - saturate(al.apertureOpacity);
+            float3 Lo = pathOutdoorFromResult(isect, accel, res, Pofs, dir, u, c.pOut, sec,
+                                              skyEquirect, irrCube, albedoAtlas, seed);
+            s.L += s.T * Lo * tPane * misW;
+            if (kRTAOVEnabled && v == 0u) s.Lenv += s.T * Lo * tPane * misW;   // DH-1304 — the outdoors through a window, from the primary
+            if (specV && res.type == intersection_type::none) s.L += s.T * sunHit;   // DH-1308
+            return false;
+        }
+    } else {
+        bool throughPortal = false;
+        for (uint i = 0u; i < portalCount && !throughPortal; ++i) {
+            float tc = pathPortalCrossing(sec.areaLights[i], Pofs, dir);
+            throughPortal = tc > 0.0 && tc < tHit;
+        }
+        if (throughPortal) return false;      // the aperture estimator owns that direction
+    }
+    if (res.type == intersection_type::none) {
+        constexpr sampler skySamp(filter::linear, address::repeat);
+        float3 sky = skyEquirect.sample(skySamp, dirToEquirectUV(dir)).rgb;
+        if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(pathLuma(sky)), u.scotopicDesaturation);
+        s.L += s.T * sky * u.skyIntensity;
+        if (kRTAOVEnabled && v == 0u) s.Lenv += s.T * sky * u.skyIntensity;   // DH-1304 — the sky the primary's own segment found
+        if (specV) s.L += s.T * sunHit;                      // DH-1308
+        return false;
+    }
+    if (res.type != intersection_type::triangle) return false;   // curves: opaque, unlit (rare)
+    SecondaryHit h;
+    h.P = Pofs + dir * res.distance;
+    h.N = hitWorldNormal(res.instance_id, res.primitive_id, sec.insts, sec.objNormal);
+    if (dot(h.N, dir) > 0.0) h.N = -h.N;
+    h.bary = res.triangle_barycentric_coord;
+    h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
+    h.muO = saturate(-dot(h.N, dir));
+    if ((u.pathFlags & kPathFlagDebugNoEmissionHits) == 0u
+        && (specV || !secondaryGlowCounted(h.instanceID, sec.insts))) s.L += s.T * secondaryEmission(h.instanceID, sec.insts);
+    // DH-1308 — the hit's LOBE, picked before the radiance cache is consulted: the cache holds the
+    // light a surface sends back DIFFUSELY (view-independent), so only a diffuse pick may read or
+    // write it. Picks ∝ the layer albedos (coat Ec, specular (1−Ec)·envSpec, diffuse (1−Ec)(1−m)
+    // (1−envSpec)·A); the pick's weight `lobeW` divides by its probability. A row without material
+    // data (glass, a curve, a host that never packs) stays the legacy Lambert vertex.
+    float3 Ahit = float3(0.0);
+    float3 lobeW = float3(1.0);              // diffuse: × Ahit as well; spec: 1 / its pick probability
+    float3 rrAlb = float3(1.0);              // the picked lobe's albedo — the roulette's estimate
+    bool specNext = false, bruteNext = false, coatNext = false;
+    float3 bruteWdANext = float3(0.0);
+    PathGlossyLobe nextLobe = s.lobe, nextLobeC = s.lobeC;
+    PathStack stNext; stNext.on = false; stNext.WdA = float3(0.0); stNext.lobe = s.lobe; stNext.lobeC = s.lobe;
+    float3 pickNext = float3(1.0, 0.0, 0.0);
+    if (c.glossy) {
+        Ahit = saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
+        float2 mr = secondaryMaterial(h.instanceID, sec.insts);
+        if (mr.x >= 0.0) {
+            constexpr sampler lutSmp(filter::linear, address::clamp_to_edge);
+            float3 wo = -dir;
+            float NdotVh = saturate(dot(h.N, wo));
+            float m = mr.x, rB = max(c.glossyMinR, mr.y);
+            float4 lutB = float4(dfgLUT.sample(lutSmp, float2(NdotVh, rB)));
+            // DH-1300 — the hit's own dielectric F0 (its layer record, by TLAS id = raster slot); DH-1298 —
+            // under its coat, the relative IOR, and the coat's own F0, colour and darkening below.
+            MaterialLayers mlHit = illumiMaterialLayersAt(sec.layerInsts, h.instanceID, sec.layerCount);
+            float2 ccHit = secondaryCoat(h.instanceID, sec.insts);
+            float3 F0 = mix(ccHit.x > 0.0 ? illumiDielectricF0UnderCoat(mlHit, ccHit.x) : illumiDielectricF0(mlHit),
+                            Ahit, m);
+            float3 Es = saturate(layeredEnvSpecular(F0, lutB.xy));
+            float2 cc = secondaryCoat(h.instanceID, sec.insts);
+            float ccS = max(cc.x, 0.0), rC = max(c.glossyMinR, cc.y), Ec = 0.0;
+            float4 lutC = lutB;
+            if (ccS > 0.0) {
+                lutC = float4(dfgLUT.sample(lutSmp, float2(NdotVh, rC)));
+                Ec = saturate(ccS * layeredEnvSpecular(float3(illumiCoatF0(mlHit)), lutC.xy).x);
+            }
+            // DH-1298 — everything under the coat takes its colour; the diffuse its darkening.
+            float3 under = (1.0 - Ec) * (ccS > 0.0 ? mix(float3(1.0), illumiCoatColor(mlHit), saturate(ccS)) : float3(1.0));
+            float3 Wd = under * (1.0 - m) * (1.0 - Es) * illumiCoatDarkening(mlHit, Ahit, ccS);
+            // DH-1301 — the diffuse share's EON factor, folded into its layer weight so the pick, the
+            // stack's NEE (`WdA`), the lobe weight and the radiance cache (which keeps Lambert A·E/π)
+            // all see it. Exactly 1 for a row without a diffuse roughness.
+            if (c.diffRoughOn) Wd *= secondaryEONRatio(Ahit, h.instanceID, h.muO, sec.insts);
+            float wD = pathLuma(Wd * Ahit), wS = pathLuma(under * Es), wC = Ec;
+            // INSTRUMENT (`kPathFlagDebugGlossyDiffuseOnly`): never pick a glossy lobe — the vertex is
+            // the layered model's diffuse share alone, so a frame reads (1 − Es)·A against the Lambert A.
+            if ((u.pathFlags & kPathFlagDebugGlossyDiffuseOnly) != 0u) { wS = 0.0; wC = 0.0; }
+            float wT = wD + wS + wC;
+            if (wT <= 0.0) return false;                // a black metal: nothing leaves this hit
+            // DH-1363 inc. 2b — the next vertex's NEE sees the whole stack; the pick below is the continuation's.
+            stNext.on = (u.pathFlags & kPathFlagDebugGlossyBrute) == 0u;
+            stNext.WdA = Wd * Ahit;
+            stNext.lobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
+            stNext.lobeC = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
+            pickNext = float3(wD, wS, wC) / wT;
+            float xi = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x474C4F53u + v)).x * wT;   // 'GLOS'
+            if ((u.pathFlags & kPathFlagDebugGlossyBrute) != 0u) {
+                bruteNext = true;
+                nextLobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
+                nextLobeC = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
+                bruteWdANext = Wd * Ahit;
+                lobeW = float3(1.0); rrAlb = Wd * Ahit + under * Es + Ec;
+            } else if (xi < wS && wS > 0.0) {
+                specNext = true;
+                nextLobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
+                lobeW = float3(wT / wS); rrAlb = under * Es;
+            } else if (xi < wS + wC && wC > 0.0) {
+                specNext = true; coatNext = true;
+                nextLobe = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
+                lobeW = float3(wT / wC); rrAlb = float3(Ec);
+            } else {
+                if (wD <= 0.0) return false;
+                lobeW = Wd * (wT / wD);
+            }
+        }
+    }
+    // Signack S5 (DH-1461 / DH-1361) — a THIN SHEET (a leaf, a sheer, a paper shade): the instance's
+    // transmission ratio rides `nrm2.w` (IlluminatoramaLeafOptics.h). One more lobe, picked ∝ its
+    // albedo against the reflecting stack: TRANSMIT ⇒ the path crosses to the far side (the next
+    // vertex's frame is −N, so its NEE sees the sun / sky / windows BEHIND the sheet and its
+    // continuation leaves from there), weight τ/pT; REFLECT ⇒ the stack above, weight 1/(1 − pT).
+    // τ is capped by 1 − A so a bright sheet never returns more than it receives. A sheet vertex
+    // neither reads nor writes the radiance cache (its cell would mix both faces' light).
+    bool thinV = false, thinT = false;
+    float3 thinW = float3(1.0);
+    if ((u.pathFlags & kPathFlagThinTransmission) != 0u) {
+        float ratio = thinSheetRatioFromLane(sec.insts[h.instanceID].nrm2.w);
+        if (ratio > 0.0) {
+            thinV = true;
+            float3 Ath = c.glossy ? Ahit : saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
+            float3 tau = min(thinSheetTransmittance(Ath, ratio), max(1.0 - Ath, 0.0));
+            float pT = pathLuma(tau) / max(pathLuma(tau) + pathLuma(Ath), 1e-6);
+            float xi = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x5448494Eu + v)).y;   // 'THIN'
+            if (pT > 0.0 && xi < pT) {
+                thinT = true; thinW = tau / pT;
+                specNext = false; bruteNext = false;
+            } else {
+                thinW = float3(1.0 / max(1.0 - pT, 1e-4));
+            }
+        }
+    }
+    // DH-1344 — the radiance cache at this vertex (vertex index v + 1), BEFORE its albedo and its Russian
+    // roulette: the cached mean is the vertex's whole outgoing radiance, roulette included, so a read after
+    // the roulette (with the throughput from before its 1/q) came out q× dark — 0.17 st, at any cell size.
+    // DH-1308 — with glossy vertices a cell holds the LAMBERT radiance A·E/π of the diffuse picks only,
+    // and a diffuse pick reads it × its own layer weight / pick probability (`lobeW`).
+    // DH-1301 — the LAMBERT vertex's EON factor (a glossy vertex folds its own into `Wd` above). Applied
+    // with the throughput the cache is read and recorded with, so a cell keeps the Lambert A·E/π.
+    float3 Alam = float3(0.0), eonL = float3(1.0);
+    if (!c.glossy && !thinT) {
+        Alam = saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
+        if (c.diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
+    }
+    if (c.rcRead && !specNext && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * c.rcCell)) {
+        uint sl = rcFind(rcKeys, rcKey(h.P, h.N, c.rcCell), false);
+        if (sl != 0xFFFFFFFFu) {
+            float cnt = atomic_load_explicit(&rcData[sl * 4u + 3u], memory_order_relaxed);
+            if (cnt >= float(kRCMinCount)) {
+                float3 Tr = c.glossy ? s.T * lobeW : s.T * eonL;
+                s.L += Tr * float3(atomic_load_explicit(&rcData[sl * 4u + 0u], memory_order_relaxed),
+                                   atomic_load_explicit(&rcData[sl * 4u + 1u], memory_order_relaxed),
+                                   atomic_load_explicit(&rcData[sl * 4u + 2u], memory_order_relaxed)) / cnt;
+                return false;
+            }
+        }
+    }
+    if (c.rcWrite && !specNext && !thinV && s.rcN < kRCMaxVerts) {    // record it, to write its suffix at the end
+        s.rcSlot[s.rcN] = rcFind(rcKeys, rcKey(h.P, h.N, c.rcCell), true);
+        s.rcT[s.rcN] = c.glossy ? s.T * lobeW : s.T * eonL; s.rcL[s.rcN] = s.L;
+        ++s.rcN;
+    }
+    if (thinV && !thinT) s.T *= thinW;             // Signack S5 — the reflect branch's 1/(1 − pT)
+    s.Tnee = s.T;                                   // DH-1363 inc. 2b — what arrived at this vertex
+    if (thinT) {
+        // Signack S5 — crossed the sheet: a Lambert vertex on its far face.
+        s.T *= thinW;
+        s.specV = false; s.bruteV = false; s.st.on = false; s.pick = float3(1.0, 0.0, 0.0);
+    } else if (c.glossy) {
+        s.T *= (specNext || bruteNext) ? lobeW : lobeW * Ahit;
+        s.specV = specNext; s.lobe = nextLobe; s.lobeCoat = coatNext;
+        s.bruteV = bruteNext; s.lobeC = nextLobeC; s.bruteWdA = bruteWdANext;
+        s.st = stNext; s.pick = pickNext;
+    } else {
+    s.T *= Alam * eonL;                             // DH-1301 — eonL is exactly 1 without a diffuse roughness
+    }
+    s.P = h.P; s.N = thinT ? -h.N : h.N;
+    s.layerBits = secondaryLayerBits(h.instanceID, sec.insts);
+    if (v >= 1u) {
+        // DH-1308 — a glossy pick's T is still 1/p (its lobe weight lands with the continuation), so
+        // the roulette judges it by the lobe's albedo instead; 1 for every other vertex (unchanged).
+        float3 Tq = (specNext || bruteNext) ? s.T * rrAlb : s.T;
+        float q = clamp(max(Tq.r, max(Tq.g, Tq.b)), 0.05, 0.95);
+        float2 rr = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
+        if (rr.y >= q) return false;
+        s.T /= q; s.Tnee /= q;
+    }
+    s.v = v + 1u;
+    return true;
+}
+
+/// The path's end: every recorded vertex's radiance-cache write, then the clamp.
+static inline float3 pathFinish(thread PathState& s, device atomic_float* rcData, PathCtx c,
+                                constant RTInstUniforms& u, thread float3& LenvOut)
+{
+    float3 L = s.L;
+    float3 Lenv = s.Lenv;
+    // DH-1344 — write every recorded vertex's own suffix estimate (the radiance it sent back along the path).
+    if (c.rcWrite) {
+        for (uint k = 0u; k < s.rcN; ++k) {
+            uint sl = s.rcSlot[k];
+            if (sl == 0xFFFFFFFFu) continue;
+            float3 t = s.rcT[k];
+            if (any(t <= 1e-6)) continue;
+            float3 Lo = max(float3(0.0), (L - s.rcL[k]) / t);
+            atomic_fetch_add_explicit(&rcData[sl * 4u + 0u], Lo.r, memory_order_relaxed);
+            atomic_fetch_add_explicit(&rcData[sl * 4u + 1u], Lo.g, memory_order_relaxed);
+            atomic_fetch_add_explicit(&rcData[sl * 4u + 2u], Lo.b, memory_order_relaxed);
+            atomic_fetch_add_explicit(&rcData[sl * 4u + 3u], 1.0, memory_order_relaxed);
+        }
+    }
+    if (u.pathClamp > 0.0) {
+        float l = pathLuma(L);
+        if (l > u.pathClamp) { L *= u.pathClamp / l; if (kRTAOVEnabled) Lenv *= u.pathClamp / l; }
+    }
+    if (kRTAOVEnabled) LenvOut = Lenv;
+    return L;
+}
+
+// The MEGAKERNEL's walk — kept as its own loop (not `pathVertexOpen` / `pathVertexClose` back to back): built on
+// the shared halves it measured ~5 % slower per export frame (ABAB on 4000 Sunset VIVO, DH-1879 step 2), so the
+// shipped lane keeps this body and the wavefront lane runs the halves. The `PathWavefront` gate holds the two
+// to one picture; a change to either walk goes into both.
 template <typename Isect>
 static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_acceleration_structure accel,
                                              float3 P0, float3 N0, uint primaryLayerBits,
@@ -1183,9 +1789,11 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
     if ((u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) {
         // INSTRUMENT: the primary's own local-light NEE and nothing else — the traced lamp
         // visibility, readable against the deferred pass's shadow-mapped lamps (DH-1011).
-        return pathSampleLocalLights(isect, accel, P0, N0, P0 + N0 * tMin, layerBits, true, lampShadows,
-                                     0u, pVert, sec, u, sampleIndex, 0x4C495445u, gid, false, st);
+        PathShadowReq noReq;
+        return pathSampleLocalLights<false>(isect, accel, P0, N0, P0 + N0 * tMin, layerBits, true, lampShadows,
+                                     0u, pVert, sec, u, sampleIndex, 0x4C495445u, gid, false, st, noReq);
     }
+    PathShadowReq noReq;
     for (uint v = 0u; v <= maxB; ++v) {
         uint dimSalt = 0x50415448u + v * kPathDimsPerVertex;   // 'PATH'
         uint lightSalt = 0x4C495445u + v * kPathLightDimsPerVertex;   // 'LITE' (DH-1011)
@@ -1238,8 +1846,8 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 if (!lampShadows) Lv += st.on ? pathLampSumGlossy(P, N, layerBits, pVert, sec, nearLevers, st, u.pathGlossyLampSize, lampMinAlpha)
                                       : lampNear ? pathLampSum(P, N, layerBits, pVert, sec, nearLevers)
                                                  : secondaryLocalLightFill(P, N, layerBits, pVert, sec);
-                Lv += pathSampleLocalLights(isect, accel, P, N, Pofs, layerBits, lampShadows, true,
-                                            portalCount, pVert, sec, u, sampleIndex, lightSalt, gid, st.on, st);
+                Lv += pathSampleLocalLights<false>(isect, accel, P, N, Pofs, layerBits, lampShadows, true,
+                                            portalCount, pVert, sec, u, sampleIndex, lightSalt, gid, st.on, st, noReq);
             }
         }
 
@@ -1667,8 +2275,10 @@ kernel void illumi_rt_lighting_tlas(
     constant AOVUniforms&                 aovU        [[buffer(24), function_constant(kRTAOVEnabled)]],
     // DH-1879 — the path lane's first continuations, `giRays` per pixel, from `illumi_rt_trace_first`.
     const device RTPreHit*                preHits     [[buffer(29), function_constant(kRTTraceFirst)]],
+    // DH-1879 step 2 — the wavefront lane's per-path radiance (`giRays` per pixel, rgb).
+    const device float4*                  wfPathL     [[buffer(29), function_constant(kRTPathWavefront)]],
     // …and every surface pixel's snapped ray origin, so the snap probe runs once per pixel, in the lean kernel.
-    const device float4*                  preOrigin   [[buffer(30), function_constant(kRTTraceFirst)]],
+    const device float4*                  preOrigin   [[buffer(30), function_constant(kRTPreOrigin)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
@@ -1683,7 +2293,7 @@ kernel void illumi_rt_lighting_tlas(
     half4 nrH = gNormalRgh.read(gid);
     half4 amH = gAlbedoMet.read(gid);
     float3 N = octDecode(float2(nrH.rg));
-    float3 P = kRTTraceFirst ? preOrigin[gid.y * u.width + gid.x].xyz   // DH-1879 — snapped by `illumi_rt_trace_first`
+    float3 P = kRTPreOrigin ? preOrigin[gid.y * u.width + gid.x].xyz    // DH-1879 — snapped by `illumi_rt_trace_first` / `illumi_path_wf_init`
              : illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
                                           u.cameraWorldPos, ndc, depth, u.invViewProjection,
                                           u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
@@ -1841,7 +2451,7 @@ kernel void illumi_rt_lighting_tlas(
             // finds the drawn triangle (the chart overlay's probe). Only the aperture pick reads
             // it, and only under MIS, so a miss (all bits) costs nothing but efficiency.
             uint primaryLayer = 0xFFFFFFFFu;
-            if ((u.pathFlags & kPathFlagLightSampling) != 0u) {
+            if (!kRTPathWavefront && (u.pathFlags & kPathFlagLightSampling) != 0u) {
                 float3 toP = P - u.cameraWorldPos;
                 float dist = length(toP);
                 float3 vdir = toP / max(dist, 1e-6);
@@ -1858,6 +2468,10 @@ kernel void illumi_rt_lighting_tlas(
             uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
             bool rcStrideSkip = u.radCacheCell > 0.0 && rcStrideLog > 0u
                 && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u;
+            if (kRTPathWavefront) {
+                for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g)
+                    indirect += wfPathL[(gid.y * u.width + gid.x) * u.giRays + g].rgb;
+            } else
             for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g) {
                 float3 envPart = float3(0.0);
                 indirect += illumiPathTraceIncoming(isect, accel, Pofs - N * max(u.rayTMin, 1e-3), N, primaryLayer,
@@ -2387,6 +3001,366 @@ kernel void illumi_rt_trace_first(
         }
         preHits[base + g] = rec;
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Daydream DH-1879 step 2 — THE WAVEFRONT PATH LANE.
+//
+// The export's GI paths walked as a wavefront (Laine, Karras, Aila, "Megakernels Considered Harmful", HPG
+// 2013): per tile of paths,
+//   init                  — one thread per pixel: the snapped origin (for the lighting kernel too), the lane's
+//                           gates, the primary's room, a fresh `PathState` per GI ray;
+//   then maxB + 2 rounds of
+//     shade               — the heavy kernel: adds the shadow-tested NEE of the vertex it opened last round,
+//                           closes that vertex on its continuation's hit (`pathVertexClose`), opens the next
+//                           (`pathVertexOpen<Defer = true>`), and queues the rays; a path that ends writes its
+//                           radiance (`pathFinish`) to `wfPathL`;
+//     args                — one thread: the queue lengths → the two indirect dispatches;
+//     trace / shadow      — lean kernels (no shading state across the intersect, so the GPU keeps far more
+//                           threads in flight while the software BVH walk waits on memory): the continuations'
+//                           closest hits, the NEE rays' any-hits. Only queued rays run — a dead path costs nothing.
+// `illumi_rt_lighting_tlas` (the `kRTPathWavefront` variant) then reads each pixel's paths instead of walking.
+// Still inline in `shade`: the window aperture's ray and the outdoor shading behind a portal (each traces).
+// The state between rounds is `PathWF` (376 B per path, a tile at a time); see
+// IlluminatoramaRenderer+RTPathWavefront.swift for the host side.
+struct PathLobeP {
+    packed_float3 N;  float roughness;
+    packed_float3 wo; float alpha;
+    packed_float3 F0; float NdotV;
+    packed_float3 scale; float G1v;
+};
+
+static inline PathLobeP wfPackLobe(PathGlossyLobe b) {
+    PathLobeP p;
+    p.N = b.N; p.roughness = b.roughness;
+    p.wo = b.wo; p.alpha = b.alpha;
+    p.F0 = b.F0; p.NdotV = b.NdotV;
+    p.scale = b.scale; p.G1v = b.G1v;
+    return p;
+}
+
+static inline PathGlossyLobe wfUnpackLobe(PathLobeP p) {
+    PathGlossyLobe b;
+    b.N = float3(p.N); b.roughness = p.roughness;
+    b.wo = float3(p.wo); b.alpha = p.alpha;
+    b.F0 = float3(p.F0); b.NdotV = p.NdotV;
+    b.scale = float3(p.scale); b.G1v = p.G1v;
+    return b;
+}
+
+struct PathWF {
+    packed_float3 L;       uint  flags;
+    packed_float3 T;       uint  layerBits;
+    packed_float3 Tnee;    float pdfSpec;
+    packed_float3 P;       float wSum;
+    packed_float3 N;       uint  seed;
+    packed_float3 pick;    float pad0;
+    packed_float3 dir;     float pad1;
+    packed_float3 stWdA;   float pad2;
+    packed_float3 pendSun; float pad3;    // the opened vertex's sun NEE, × throughput, if its ray is unblocked
+    packed_float3 pendLoc; float pad4;    // …and its picked local light's
+    uint          rcSlot[4];
+    packed_float3 rcT[kRCMaxVerts];
+    packed_float3 rcL[kRCMaxVerts];
+    PathLobeP     stLobe, stLobeC;
+};
+static_assert(sizeof(PathWF) == 376, "PathWF layout: IlluminatoramaRenderer+RTPathWavefront.swift `pathWFStride`");
+
+constant uint kWFAlive    = 1u;
+constant uint kWFFresh    = 2u;    // init wrote it: the next round opens vertex 0
+constant uint kWFTraced   = 4u;    // its continuation is queued: the next round closes the vertex on the hit
+constant uint kWFSpecV    = 8u;
+constant uint kWFStOn     = 16u;
+constant uint kWFLobeCoat = 32u;
+constant uint kWFHasSun   = 64u;
+constant uint kWFHasLoc   = 128u;
+constant uint kWFRcNShift = 8u;    // 2 bits
+constant uint kWFVShift   = 16u;   // 6 bits
+
+struct PathWFTile { uint pixelBase; uint pixels; uint paths; uint pad; };
+
+static inline PathState wfUnpack(const device PathWF& w, uint flags) {
+    PathState s;
+    s.L = float3(w.L); s.T = float3(w.T); s.Tnee = float3(w.Tnee);
+    s.P = float3(w.P); s.N = float3(w.N); s.pick = float3(w.pick);
+    s.layerBits = w.layerBits;
+    s.v = (flags >> kWFVShift) & 63u;
+    s.specV = (flags & kWFSpecV) != 0u;
+    s.lobeCoat = (flags & kWFLobeCoat) != 0u;
+    s.bruteV = false; s.bruteWdA = float3(0.0);   // the brute-force instrument never takes this lane
+    s.st.on = (flags & kWFStOn) != 0u;
+    s.st.WdA = float3(w.stWdA);
+    s.st.lobe = wfUnpackLobe(w.stLobe);
+    s.st.lobeC = wfUnpackLobe(w.stLobeC);
+    // A glossy vertex's sampled lobe IS one of its stack's (`pathVertexClose` builds both from the same values).
+    s.lobe = s.lobeCoat ? s.st.lobeC : s.st.lobe;
+    s.lobeC = s.st.lobe;
+    s.Lenv = float3(0.0);
+    s.rcN = (flags >> kWFRcNShift) & 3u;
+    for (uint k = 0u; k < kRCMaxVerts; ++k) { s.rcSlot[k] = w.rcSlot[k]; s.rcT[k] = float3(w.rcT[k]); s.rcL[k] = float3(w.rcL[k]); }
+    s.dir = float3(w.dir); s.pdfSpec = w.pdfSpec; s.wSum = w.wSum;
+    return s;
+}
+
+static inline void wfPack(device PathWF& w, thread const PathState& s, uint flags, uint seed,
+                          float3 pendSun, float3 pendLoc) {
+    flags |= (s.specV ? kWFSpecV : 0u) | (s.st.on ? kWFStOn : 0u) | (s.lobeCoat ? kWFLobeCoat : 0u)
+           | ((s.rcN & 3u) << kWFRcNShift) | ((s.v & 63u) << kWFVShift);
+    w.L = s.L; w.flags = flags;
+    w.T = s.T; w.layerBits = s.layerBits;
+    w.Tnee = s.Tnee; w.pdfSpec = s.pdfSpec;
+    w.P = s.P; w.wSum = s.wSum;
+    w.N = s.N; w.seed = seed;
+    w.pick = s.pick;
+    w.dir = s.dir;
+    w.stWdA = s.st.WdA;
+    w.pendSun = pendSun; w.pendLoc = pendLoc;
+    for (uint k = 0u; k < kRCMaxVerts; ++k) { w.rcSlot[k] = s.rcSlot[k]; w.rcT[k] = s.rcT[k]; w.rcL[k] = s.rcL[k]; }
+    w.stLobe = wfPackLobe(s.st.lobe);
+    w.stLobeC = wfPackLobe(s.st.lobeC);
+}
+
+/// A SIMD group's appends to one queue as ONE atomic: returns this thread's slot (meaningless where `n` is 0).
+static inline uint wfAppend(device atomic_uint* counter, uint n) {
+    uint total = simd_sum(n);
+    uint prefix = simd_prefix_exclusive_sum(n);
+    uint base = 0u;
+    if (simd_is_first() && total > 0u) base = atomic_fetch_add_explicit(counter, total, memory_order_relaxed);
+    return simd_broadcast_first(base) + prefix;
+}
+
+kernel void illumi_path_wf_init(
+    texture2d<float, access::read>  gDepth     [[texture(0)]],
+    texture2d<half,  access::read>  gNormalRgh [[texture(1)]],
+    instance_acceleration_structure accel      [[buffer(0)]],
+    const device RTInstanceData*    insts      [[buffer(1)]],
+    constant RTInstUniforms&        u          [[buffer(3)]],
+    device PathWF*                  state      [[buffer(4)]],
+    constant PathWFTile&            tile       [[buffer(12)]],
+    device float4*                  preOrigin  [[buffer(30)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= tile.pixels) return;
+    uint base = i * u.giRays;
+    for (uint g = 0u; g < u.giRays; ++g) state[base + g].flags = 0u;
+    uint pixel = tile.pixelBase + i;
+    uint2 gid = uint2(pixel % u.width, pixel / u.width);
+    if (gid.y >= u.height) return;
+    float depth = gDepth.read(gid).r;
+    if (depth >= 0.99999) return;
+
+    float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float3 N = octDecode(float2(gNormalRgh.read(gid).rg));
+    float3 P = illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
+                                          u.cameraWorldPos, ndc, depth, u.invViewProjection,
+                                          u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
+    preOrigin[pixel] = float4(P, 0.0);   // every surface pixel: the lighting kernel's origin
+    // The lighting kernel's gates for walking this pixel's paths (it reads `wfPathL` under the same ones).
+    if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
+    uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
+    if (u.radCacheCell > 0.0 && rcStrideLog > 0u
+        && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u) return;
+
+    intersector<triangle_data, instancing> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    isect.accept_any_intersection(false);
+    // DH-1011 — the primary surface's ROOM (light-layer bits): the lighting kernel's bracketing probe.
+    uint primaryLayer = 0xFFFFFFFFu;
+    if ((u.pathFlags & kPathFlagLightSampling) != 0u) {
+        float3 toP = P - u.cameraWorldPos;
+        float dist = length(toP);
+        float3 vdir = toP / max(dist, 1e-6);
+        float bracket = min(0.05, 0.5 * dist);
+        ray pr; pr.origin = P - vdir * bracket; pr.direction = vdir;
+        pr.min_distance = 0.0; pr.max_distance = 2.0 * bracket + 1e-3;
+        auto pres = isect.intersect(pr, accel, 0x01u);
+        if (pres.type == intersection_type::triangle) primaryLayer = secondaryLayerBits(pres.instance_id, insts);
+    }
+    // The lighting kernel's `Pofs`, then the path's P0 = Pofs − N·t — the same float ops.
+    float3 PofsK = P + N * max(u.rayTMin, 1e-3);
+    float3 P0 = PofsK - N * max(u.rayTMin, 1e-3);
+    uint seed0 = pcgHash((gid.x + gid.y * u.width + u.frameSeed * 9781u) ^ 0x50415448u);
+    for (uint g = 0u; g < u.giRays; ++g) {
+        PathState s;
+        pathInit(s, P0, N, primaryLayer);
+        wfPack(state[base + g], s, kWFAlive | kWFFresh, pcgHash(seed0 + g), float3(0.0), float3(0.0));
+    }
+}
+
+kernel void illumi_path_wf_shade(
+    texture2d<float, access::sample>       skyEquirect [[texture(4)]],
+    texturecube<float, access::sample>     irrCube     [[texture(6)]],
+    texture2d_array<float, access::sample> albedoAtlas [[texture(7)]],
+    texture2d<half, access::sample>        dfgLUT      [[texture(11)]],
+    instance_acceleration_structure        accel       [[buffer(0)]],
+    const device RTInstanceData*           insts       [[buffer(1)]],
+    const device float4*                   objNormal   [[buffer(2)]],
+    constant RTInstUniforms&               u           [[buffer(3)]],
+    device PathWF*                         state       [[buffer(4)]],
+    device float4*                         shadowRays  [[buffer(5)]],   // 2 slots × (origin, tmin; dir, tmax) per path
+    const device uint*                     vis         [[buffer(6)]],   // 2 per path: 1 ⇒ unblocked
+    const device RTPreHit*                 contHit     [[buffer(7)]],
+    device uint*                           contQueue   [[buffer(8)]],
+    device uint*                           shadowQueue [[buffer(9)]],   // path·2 + slot
+    device atomic_uint*                    counters    [[buffer(10)]],  // [0] continuations, [1] shadow rays
+    device float4*                         wfPathL     [[buffer(11)]],
+    constant PathWFTile&                   tile        [[buffer(12)]],
+    const device float2*                   objUV       [[buffer(15)]],
+    const device float2*                   albedoUVScale [[buffer(16)]],
+    const device RTPointLight*             pointLights [[buffer(17)]],
+    const device RTSpotLight*              spotLights  [[buffer(18)]],
+    const device RTAreaLight*              areaLights  [[buffer(20)]],
+    device atomic_uint*                    rcKeys      [[buffer(21)]],
+    device atomic_float*                   rcData      [[buffer(22)]],
+    const device float*                    spotProfiles [[buffer(23)]],
+    const device float*                    cloudShadow [[buffer(25)]],
+    const device float4*                   layerInstances [[buffer(26)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= tile.paths) return;
+    uint flags = state[tid].flags;
+    if ((flags & kWFAlive) == 0u) return;
+    uint pathId = tile.pixelBase * u.giRays + tid;
+    uint pixel = pathId / u.giRays, g = pathId - pixel * u.giRays;
+    uint2 gid = uint2(pixel % u.width, pixel / u.width);
+    uint sampleIndex = u.giProgressiveIndex * u.giRays + g;
+
+    SecondaryScene sec;
+    sec.insts = insts;        sec.objNormal = objNormal;
+    sec.objUV = objUV;        sec.uvScale = albedoUVScale;
+    sec.pointLights = pointLights; sec.spotLights = spotLights;
+    sec.areaLights = areaLights;
+    sec.spotProfiles = spotProfiles;
+    sec.cloudShadow = cloudShadow;
+    sec.layerInsts = layerInstances;
+    sec.layerCount = (u.pathFlags & kPathFlagLayeredSpecular) != 0u ? u.layerInstanceCount : 0u;
+    SecondaryShadeParams pFull = fullRadianceParams(u);
+    if ((u.pathFlags & kRTAblateHitSunRay) != 0u) pFull.shadowRays = 0u;   // the lighting kernel's instrument, kept
+    PathCtx c = pathCtx(u, pFull);
+
+    PathState s = wfUnpack(state[tid], flags);
+    uint seed = state[tid].seed;
+    // The NEE of the vertex opened last round, now that its rays are in.
+    if ((flags & kWFHasSun) != 0u && vis[tid * 2u + 0u] != 0u) s.L += float3(state[tid].pendSun);
+    if ((flags & kWFHasLoc) != 0u && vis[tid * 2u + 1u] != 0u) s.L += float3(state[tid].pendLoc);
+
+    intersector<triangle_data, instancing> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    isect.accept_any_intersection(false);
+
+    bool open = false;
+    if ((flags & kWFFresh) != 0u) {
+        open = true;
+    } else if ((flags & kWFTraced) != 0u) {
+        open = pathVertexClose(s, pathResOf(contHit[tid]), isect, accel, c, sampleIndex, gid, u, sec,
+                               skyEquirect, irrCube, albedoAtlas, seed, rcKeys, rcData, dfgLUT);
+    }   // else: the vertex opened last round ended the path; its shadow-tested NEE is in now.
+    PathShadowReq sunReq, locReq;
+    sunReq.on = false; locReq.on = false;
+    float3 sunC = float3(0.0), locC = float3(0.0);
+    bool cont = false;
+    if (open) cont = pathVertexOpen<true>(s, isect, accel, c, sampleIndex, gid, u, sec, skyEquirect, irrCube,
+                                          albedoAtlas, seed, sunReq, sunC, locReq, locC);
+    bool wantSun = sunReq.on && any(sunC > 0.0);
+    bool wantLoc = locReq.on && any(locC > 0.0);
+    bool alive = cont || wantSun || wantLoc;
+    if (!alive) {
+        float3 none;
+        wfPathL[pathId] = float4(pathFinish(s, rcData, c, u, none), 0.0);
+        state[tid].flags = 0u;
+    }
+    uint qc = wfAppend(&counters[0], cont ? 1u : 0u);
+    uint qs = wfAppend(&counters[1], (wantSun ? 1u : 0u) + (wantLoc ? 1u : 0u));
+    if (!alive) return;
+    if (cont) contQueue[qc] = tid;
+    if (wantSun) {
+        shadowRays[tid * 4u + 0u] = float4(sunReq.o, sunReq.tmin);
+        shadowRays[tid * 4u + 1u] = float4(sunReq.d, sunReq.tmax);
+        shadowQueue[qs] = tid * 2u + 0u;
+    }
+    if (wantLoc) {
+        shadowRays[tid * 4u + 2u] = float4(locReq.o, locReq.tmin);
+        shadowRays[tid * 4u + 3u] = float4(locReq.d, locReq.tmax);
+        shadowQueue[qs + (wantSun ? 1u : 0u)] = tid * 2u + 1u;
+    }
+    wfPack(state[tid], s, kWFAlive | (cont ? kWFTraced : 0u) | (wantSun ? kWFHasSun : 0u) | (wantLoc ? kWFHasLoc : 0u),
+           seed, sunC, locC);
+}
+
+/// The queue lengths → the next two indirect dispatches (`wfArgs` [0..2] continuations, [3..5] shadow rays, in
+/// threadgroups of `tg`; [6], [7] the counts), and the counters reset for the next round.
+kernel void illumi_path_wf_args(
+    device atomic_uint* counters [[buffer(10)]],
+    device uint*        wfArgs   [[buffer(13)]],
+    constant uint&      tg       [[buffer(14)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i != 0u) return;
+    uint nc = atomic_load_explicit(&counters[0], memory_order_relaxed);
+    uint ns = atomic_load_explicit(&counters[1], memory_order_relaxed);
+    wfArgs[0] = (nc + tg - 1u) / tg; wfArgs[1] = 1u; wfArgs[2] = 1u;
+    wfArgs[3] = (ns + tg - 1u) / tg; wfArgs[4] = 1u; wfArgs[5] = 1u;
+    wfArgs[6] = nc; wfArgs[7] = ns;
+    atomic_store_explicit(&counters[0], 0u, memory_order_relaxed);
+    atomic_store_explicit(&counters[1], 0u, memory_order_relaxed);
+}
+
+/// The queued continuations' closest hits — exactly the ray `illumiPathTraceIncoming` traces inline.
+kernel void illumi_path_wf_trace(
+    instance_acceleration_structure accel     [[buffer(0)]],
+    constant RTInstUniforms&        u         [[buffer(3)]],
+    const device PathWF*            state     [[buffer(4)]],
+    device RTPreHit*                contHit   [[buffer(7)]],
+    const device uint*              contQueue [[buffer(8)]],
+    const device uint*              wfArgs    [[buffer(13)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= wfArgs[6]) return;
+    uint t = contQueue[i];
+    float tMin = max(u.rayTMin, 1e-3);
+    ray r; r.origin = float3(state[t].P) + float3(state[t].N) * tMin; r.direction = float3(state[t].dir);
+    r.min_distance = tMin; r.max_distance = 1e4;
+    intersector<triangle_data, instancing> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    isect.accept_any_intersection(false);
+    auto h = isect.intersect(r, accel, u.transportRayMask);
+    RTPreHit rec;
+    if (h.type == intersection_type::triangle) {
+        rec.t = h.distance; rec.inst = h.instance_id; rec.prim = h.primitive_id;
+        rec.b0 = h.triangle_barycentric_coord.x; rec.b1 = h.triangle_barycentric_coord.y;
+    } else {
+        rec.t = -1.0; rec.inst = 0u; rec.prim = 0u; rec.b0 = 0.0; rec.b1 = 0.0;
+    }
+    contHit[t] = rec;
+}
+
+/// The queued NEE rays' visibility (any hit). Both kinds test the transport mask (`occluderMask` is it).
+kernel void illumi_path_wf_shadow(
+    instance_acceleration_structure accel       [[buffer(0)]],
+    constant RTInstUniforms&        u           [[buffer(3)]],
+    const device float4*            shadowRays  [[buffer(5)]],
+    device uint*                    vis         [[buffer(6)]],
+    const device uint*              shadowQueue [[buffer(9)]],
+    const device uint*              wfArgs      [[buffer(13)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= wfArgs[7]) return;
+    uint e = shadowQueue[i];
+    float4 a = shadowRays[e * 2u + 0u], b = shadowRays[e * 2u + 1u];
+    ray r; r.origin = a.xyz; r.direction = b.xyz; r.min_distance = a.w; r.max_distance = b.w;
+    intersector<triangle_data, instancing> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    isect.accept_any_intersection(true);
+    vis[e] = isect.intersect(r, accel, u.transportRayMask).type == intersection_type::none ? 1u : 0u;
 }
 
 // ── RAY-TRACED AMBIENT OCCLUSION (RTAO) — photo/export lane (DH-0528) ─────────
