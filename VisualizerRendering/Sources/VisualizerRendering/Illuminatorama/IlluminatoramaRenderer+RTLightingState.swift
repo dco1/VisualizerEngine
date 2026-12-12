@@ -80,6 +80,10 @@ final class RTState {
     var rtFrameSeed: UInt32 = 0
 
     var rtTLASPipeline: MTLComputePipelineState?
+    // DH-1879 — trace-first: the lean first-continuation tracer, the path kernel's reading variant, the records.
+    var rtTraceFirstPipeline: MTLComputePipelineState?
+    var rtTLASTraceFirstPipeline: MTLComputePipelineState?
+    var rtPreHitBuffer: MTLBuffer?
 
     var rtMeshCache: [ObjectIdentifier: IlluminatoramaRenderer.RTMeshEntry] = [:]
     /// Whether any cached mesh needs the per-frame refit. Stored rather than derived so the

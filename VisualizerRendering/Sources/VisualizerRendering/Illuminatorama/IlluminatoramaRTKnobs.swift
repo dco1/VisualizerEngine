@@ -160,6 +160,11 @@ final class RTKnobs {
     /// shadow ray at GI / reflection hits · 1<<25: GI hits traced but not shaded · 1<<26: reflection
     /// hits not shaded · 1<<27: GI rays cut at 4 m. See `kRTAblate*` in IlluminatoramaRTInstanced.metal.
     var rtTLASAblationFlags: UInt32 = 0
+    /// Daydream DH-1879 — TRACE-FIRST: the path lane's first continuation is traced by a lean kernel
+    /// (`illumi_rt_trace_first`) and read back by the path kernel as a hit record, so the ray is traced at
+    /// the GPU's full occupancy instead of the path kernel's 384 threads. Same picture by construction
+    /// (`PathTraceFirst` gate). Off by default until measured; `VIZ_ILLUMI_TRACE_FIRST=1` turns it on.
+    var rtPathTraceFirst: Bool = getenv("VIZ_ILLUMI_TRACE_FIRST").map { String(cString: $0) == "1" } ?? false
     /// **Daydream DH-1588 — the sun cascades PROVE a GI / reflection hit's shadow; the TLAS answers the rest.**
     /// The one-bounce TLAS pass traces one hard sun shadow ray at every GI and reflection hit — on a
     /// software-RT GPU ~112 ms of a ~300 ms settled refine, nearly all of it the fixed cost of one

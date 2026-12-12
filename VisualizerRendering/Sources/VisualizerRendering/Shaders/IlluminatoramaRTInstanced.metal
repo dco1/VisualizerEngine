@@ -263,6 +263,43 @@ constant bool kRTCurvesEnabled = is_function_constant_defined(kRTCurvesEnabledFC
 // the one it always was. Composes with `kRTCurvesEnabled` (four variants at most).
 constant bool kRTAOVEnabledFC [[function_constant(31)]];
 constant bool kRTAOVEnabled = is_function_constant_defined(kRTAOVEnabledFC) && kRTAOVEnabledFC;
+// Daydream DH-1879 — TRACE-FIRST. On an Apple7 GPU (no RT hardware) the intersector walks the BVH in
+// software, and how fast it walks is set by how many threads stay resident to hide its fetches. This
+// kernel's state compiles to 384 threads per threadgroup against 768–1024 for a lean trace, and a bench
+// at that occupancy traced the same rays ~2× slower (docs/research/engine-2026-12). So the path lane's
+// FIRST continuation — the one ray per GI sample whose origin and direction are fixed before any shading —
+// is traced by `illumi_rt_trace_first` (lean) and read back here as a hit record. Defined and true only in
+// the variant the host builds for it; undefined ⇒ this kernel is the one it always was.
+constant bool kRTTraceFirstFC [[function_constant(32)]];
+constant bool kRTTraceFirst = is_function_constant_defined(kRTTraceFirstFC) && kRTTraceFirstFC;
+
+/// DH-1879 — one pre-traced ray. `t` < 0 ⇒ it met nothing; otherwise exactly the closest hit's fields.
+struct RTPreHit { float t; uint inst; uint prim; float b0; float b1; };
+
+/// DH-1879 — the fields of an intersection result the path lane reads, so a pre-traced hit and an inline
+/// trace are the same value downstream.
+struct PathRes {
+    intersection_type type;
+    float distance;
+    uint instance_id;
+    uint primitive_id;
+    float2 triangle_barycentric_coord;
+};
+template <typename R>
+static inline PathRes pathResOf(thread const R& r) {
+    PathRes o;
+    o.type = r.type; o.distance = r.distance;
+    o.instance_id = r.instance_id; o.primitive_id = r.primitive_id;
+    o.triangle_barycentric_coord = r.type == intersection_type::triangle ? r.triangle_barycentric_coord : float2(0.0);
+    return o;
+}
+static inline PathRes pathResOf(RTPreHit h) {
+    PathRes o;
+    o.type = h.t < 0.0 ? intersection_type::none : intersection_type::triangle;
+    o.distance = h.t; o.instance_id = h.inst; o.primitive_id = h.prim;
+    o.triangle_barycentric_coord = float2(h.b0, h.b1);
+    return o;
+}
 
 /// DH-1304 — add this frame's share of one term into its running mean (the deferred pass wrote
 /// the mean's deferred share with the same weight this frame, so `+= v·w` keeps the mean exact).
@@ -1075,7 +1112,9 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                                              // primary WITHOUT a bounce off geometry (the sky its first segment
                                              // found, a window aperture sampled from the primary): `environment`.
                                              // The rest is `indirect`. Written only in the AOV variant.
-                                             thread float3& LenvOut)
+                                             thread float3& LenvOut,
+                                             // DH-1879 — the first continuation, pre-traced (trace-first variant); null ⇒ trace it here.
+                                             const device RTPreHit* preHit)
 {
     uint portalCount = uint(max(0.0, u.interiorRoomGainMeta.y));
     float3 Lenv = float3(0.0);
@@ -1303,8 +1342,14 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             sunHit = (u.sunColor / sunOmega) * (rB * rB / (1.0 + rB * rB));
         }
         isect.accept_any_intersection(false);
-        ray r; r.origin = Pofs; r.direction = dir; r.min_distance = tMin; r.max_distance = 1e4;
-        auto res = isect.intersect(r, accel, u.transportRayMask);
+        PathRes res;
+        if (kRTTraceFirst && v == 0u && preHit != nullptr) {
+            res = pathResOf(*preHit);   // DH-1879 — the same ray, traced by `illumi_rt_trace_first`
+        } else {
+            ray r; r.origin = Pofs; r.direction = dir; r.min_distance = tMin; r.max_distance = 1e4;
+            auto ir = isect.intersect(r, accel, u.transportRayMask);
+            res = pathResOf(ir);
+        }
         float tHit = (res.type != intersection_type::none) ? res.distance : INFINITY;
         if (lightSampling) {
             // DH-1011 — a continuation that leaves through a portal is the OTHER strategy for the
@@ -1620,6 +1665,8 @@ kernel void illumi_rt_lighting_tlas(
     // frame) and its frame parameters. Exist only in the `kRTAOVEnabled` variants.
     texture2d_array<float, access::read_write> aovOut   [[texture(13), function_constant(kRTAOVEnabled)]],
     constant AOVUniforms&                 aovU        [[buffer(24), function_constant(kRTAOVEnabled)]],
+    // DH-1879 — the path lane's first continuations, `giRays` per pixel, from `illumi_rt_trace_first`.
+    const device RTPreHit*                preHits     [[buffer(29), function_constant(kRTTraceFirst)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
@@ -1813,7 +1860,8 @@ kernel void illumi_rt_lighting_tlas(
                 indirect += illumiPathTraceIncoming(isect, accel, Pofs - N * max(u.rayTMin, 1e-3), N, primaryLayer,
                                                     u.giProgressiveIndex * u.giRays + g, gid, u, sec,
                                                     secFull, skyEquirect, irrCube, albedoAtlas, seed, rcKeys, rcData,
-                                                    dfgLUT, envPart);
+                                                    dfgLUT, envPart,
+                                                    kRTTraceFirst ? preHits + ((gid.y * u.width + gid.x) * u.giRays + g) : nullptr);
                 if (kRTAOVEnabled) indirectEnv += envPart;
             }
         } else
@@ -2185,7 +2233,7 @@ kernel void illumi_rt_lighting_tlas(
                 float3 envPart = float3(0.0);
                 cacheIrr = illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits, u.giProgressiveIndex * rrays + i,
                                                    gid + uint2(7919u, 3571u), u, sec, secFull, skyEquirect, irrCube,
-                                                   albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart)
+                                                   albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr)
                          + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
                 isect.accept_any_intersection(false);
                 pHit.areaLightCount = 0u;
@@ -2272,6 +2320,67 @@ kernel void illumi_rt_lighting_tlas(
         aovAdd(aovOut, kAOVSpecular,    specDelta, w, gid);
         aovAdd(aovOut, kAOVHandoff,     -diffSkyReplaced, w, gid);
         aovAdd(aovOut, kAOVBeauty,      direct + indirect + specDelta - diffSkyReplaced, w, gid);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Daydream DH-1879 — TRACE-FIRST: the path lane's first continuation, traced lean.
+//
+// Builds EXACTLY the ray `illumiPathTraceIncoming` builds at its primary vertex (same snapped origin,
+// same offset arithmetic, same Owen-Sobol sample, same mask and range) for each of the pixel's `giRays`
+// samples, and records the closest hit. Holds almost no state across the trace, so it compiles to the
+// GPU's full occupancy; `illumi_rt_lighting_tlas` (the `kRTTraceFirst` variant) reads the record in place
+// of tracing. Pixels the path lane never walks (sky, a strided cache-build tile, GI off) write nothing —
+// the reader never looks at them. The `PathTraceFirst` gate holds the two lanes to the same picture.
+kernel void illumi_rt_trace_first(
+    texture2d<float, access::read>  gDepth     [[texture(0)]],
+    texture2d<half,  access::read>  gNormalRgh [[texture(1)]],
+    instance_acceleration_structure accel      [[buffer(0)]],
+    constant RTInstUniforms&        u          [[buffer(3)]],
+    device RTPreHit*                preHits    [[buffer(29)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
+    if ((u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) return;
+    float depth = gDepth.read(gid).r;
+    if (depth >= 0.99999) return;
+    uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
+    if (u.radCacheCell > 0.0 && rcStrideLog > 0u
+        && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u) return;
+
+    float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float3 N = octDecode(float2(gNormalRgh.read(gid).rg));
+    float3 P = illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
+                                          u.cameraWorldPos, ndc, depth, u.invViewProjection,
+                                          u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
+    // The kernel's `Pofs`, then the path's P0 = Pofs − N·t and its own Pofs = P0 + N·t — the same float ops.
+    float tMin = max(u.rayTMin, 1e-3);
+    float3 PofsK = P + N * max(u.rayTMin, 1e-3);
+    float3 P0 = PofsK - N * max(u.rayTMin, 1e-3);
+    float3 o = P0 + N * tMin;
+
+    intersector<triangle_data, instancing> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    isect.accept_any_intersection(false);
+    uint base = (gid.y * u.width + gid.x) * u.giRays;
+    for (uint g = 0u; g < u.giRays; ++g) {
+        uint sampleIndex = u.giProgressiveIndex * u.giRays + g;
+        float2 bq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x50415448u));   // v = 0: dimSalt + 0
+        ray r; r.origin = o; r.direction = illumiCosineHemisphereAxisSafe(N, bq);
+        r.min_distance = tMin; r.max_distance = 1e4;
+        auto h = isect.intersect(r, accel, u.transportRayMask);
+        RTPreHit rec;
+        if (h.type == intersection_type::triangle) {
+            rec.t = h.distance; rec.inst = h.instance_id; rec.prim = h.primitive_id;
+            rec.b0 = h.triangle_barycentric_coord.x; rec.b1 = h.triangle_barycentric_coord.y;
+        } else {
+            rec.t = -1.0; rec.inst = 0u; rec.prim = 0u; rec.b0 = 0.0; rec.b1 = 0.0;
+        }
+        preHits[base + g] = rec;
     }
 }
 

@@ -19,7 +19,7 @@ extension IlluminatoramaRenderer {
         let curvesOn = rts.rtCurveInstanceCount > 0
             && rts.rtCurveSetDataBuffer != nil && rts.rtCurvePoolPoints != nil
             && rts.rtCurvePoolRadii != nil && rts.rtCurvePoolSegments != nil
-        let pipeline: MTLComputePipelineState
+        var pipeline: MTLComputePipelineState
         if aovs.aovActiveThisFrame, let ap = rtTLASAOVVariant(curves: curvesOn) {
             pipeline = ap   // DH-1304 — the capture variant (the same kernel, its tags live)
         } else if curvesOn {
@@ -230,7 +230,15 @@ extension IlluminatoramaRenderer {
             rts.rcDummyKeys = device.makeBuffer(length: 16, options: .storageModePrivate)
             rts.rcDummyData = device.makeBuffer(length: 16, options: .storageModePrivate)
         }
+        // DH-1879 — trace-first: the path lane's first continuations, traced lean, before the path kernel reads them.
+        var preHits: MTLBuffer? = nil
+        if pathOn, !curvesOn, !aovs.aovActiveThisFrame, u.debugSurfCacheCharts == 0,
+           let (pre, reader) = encodeRTTraceFirst(cb, tlas: tlas, giRays: Int(u.giRays)) {
+            pipeline = reader
+            preHits = pre
+        }
         guard let enc = timedComputeEncoder(cb, "rtLightingTLAS") else { return }
+        if let preHits { enc.setBuffer(preHits, offset: 0, index: 29) }
         enc.setBuffer(rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, offset: 0, index: 21)
         enc.setBuffer(rcOn ? rts.rcDataBuffer : rts.rcDummyData, offset: 0, index: 22)
         enc.label = "Illuminatorama.rt.tlas"
