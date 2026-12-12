@@ -537,7 +537,31 @@ inline float cumulusDensity(float3 pos, constant SkyUniforms &u,
                             texture3d<float, access::sample> noiseVol) {
     return cumulusDensityHD(pos, u, noiseVol, 0.0f);
 }
+// The fields of a density sample that depend on its COLUMN only (x, z - not height): the weather
+// map and the convective cell (DH-1876). With the warp they are five of a sample's texture
+// reads, and a stack of samples in one column - the sky-fill probes above and below a lit
+// sample - shares them.
+inline float2 cumulusColumn(float3 pos, float2 warp, constant SkyUniforms &u,
+                            texture3d<float, access::sample> noiseVol) {
+    float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
+    float2 pxz = pos.xz - wind + warp;
+    float sc = u.cloudSlab.z;
+    float weather = cumulusWeather(pxz, u, noiseVol);
+    float2 cq = float2(pxz.x * 0.80f + pxz.y * 0.60f, pxz.y * 0.80f - pxz.x * 0.60f) * (sc * 0.36f)
+              + float2(0.17f, 0.53f);
+    float cell = saturate((noiseVol.sample(volSampler, float3(cq.x, 0.41f, cq.y)).a - 0.2f) * 1.8f);
+    return float2(weather, cell);
+}
+inline float cumulusDensityC(float3 pos, float2 warp, float2 column, constant SkyUniforms &u,
+                             texture3d<float, access::sample> noiseVol, float hd);
 inline float cumulusDensityW(float3 pos, float2 warp, constant SkyUniforms &u,
+                             texture3d<float, access::sample> noiseVol, float hd) {
+    float baseY = u.cloudSlab.x, topY = u.cloudSlab.y;
+    float h = (pos.y - baseY) / max(topY - baseY, 1e-3f);
+    if (h <= 0.0f || h >= 1.0f) return 0.0f;
+    return cumulusDensityC(pos, warp, cumulusColumn(pos, warp, u, noiseVol), u, noiseVol, hd);
+}
+inline float cumulusDensityC(float3 pos, float2 warp, float2 column, constant SkyUniforms &u,
                              texture3d<float, access::sample> noiseVol, float hd) {
     float baseY = u.cloudSlab.x, topY = u.cloudSlab.y;
     float h = (pos.y - baseY) / max(topY - baseY, 1e-3f);
@@ -550,21 +574,8 @@ inline float cumulusDensityW(float3 pos, float2 warp, constant SkyUniforms &u,
 
     p.xz += warp;
 
-    float weather = cumulusWeather(p.xz, u, noiseVol);
+    float weather = column.x, cell = column.y;
     float cov = saturate(u.cloudShape.x);
-    // CONVECTIVE CELLS (Daydream DH-1871): a height-independent slice of the Worley channel
-    // (high at a cell's centre, low on its walls) at ~0.36x the body frequency. Cumulus are
-    // columns of rising air with clear sinking air between them; without this the thresholded
-    // body alone drew one sprawling amoeba per weather patch. The cell raises coverage and the
-    // crown at its centre and opens gaps on its walls: separate puffs, each with its own dome.
-    float2 cq = float2(p.x * 0.80f + p.z * 0.60f, p.z * 0.80f - p.x * 0.60f) * (sc * 0.36f)
-              + float2(0.17f, 0.53f);
-    float cell = saturate((noiseVol.sample(volSampler, float3(cq.x, 0.41f, cq.y)).a - 0.2f) * 1.8f);
-    // Local coverage: the weather field modulates the global amount, so cloudy and clear
-    // patches alternate across the sky. Overcast (cov → 1) saturates it everywhere.
-    // The modulation fades in over the first 15 % of coverage: unscaled, it alone lifted every
-    // weather patch above 0.55 to as much as 0.58 local coverage, so coverage 0 — a host's
-    // "Clear" — still drew scattered cumulus (Daydream DH-1664). From 0.15 up it is unchanged.
     float lc = saturate(cov + ((weather - 0.55f) * 1.0f + (cell - 0.58f) * 1.4f)
                               * (1.0f - cov * cov) * smoothstep(0.0f, 0.15f, cov));
 
@@ -2671,9 +2682,9 @@ inline float cumulusLightMarch(float3 pos, float3 L, float lightSteps,
 inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstSeg, float growth,
                                    float hd, float jit, constant SkyUniforms &u,
                                    texture3d<float, access::sample> noiseVol,
-                                   bool useOD, texture3d<float, access::sample> odVol) {
+                                   bool useOD, texture3d<float, access::sample> odVol, float2 warp, float2 column) {
+    // `warp` = cumulusWarp(pos): ONE for the whole march (DH-1876).
     float seg = firstSeg, t0 = 0.0f, od = 0.0f;
-    float2 warp = cumulusWarp(pos, u, noiseVol);   // once for the whole march (DH-1876)
     float odCache = 0.0f, odAtCache = 0.0f, cacheW = 0.0f;
     for (int i = 0; i < steps; ++i) {
         // From the fifth segment on (~95 m out) the rest of the way to the sun comes from the
@@ -2718,7 +2729,7 @@ inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstS
                 if (w <= 0.0f) continue;
                 float3 sp = pos + L * (lo + 0.5f * slice);
                 if (sp.y > u.cloudSlab.y) { above = true; break; }
-                od += cumulusDensityW(sp, warp, u, noiseVol, fhd) * w;
+                od += (useOD ? cumulusDensityC(sp, warp, column, u, noiseVol, fhd) : cumulusDensityW(sp, warp, u, noiseVol, fhd)) * w;
             }
             if (above) break;
             t0 += seg; seg *= growth;
@@ -2727,7 +2738,7 @@ inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstS
         for (int k = 0; k < sub; ++k) {
             float3 sp = pos + L * (t0 + slice * (float(k) + fract(jit + float(i * 6 + k) * 0.6180339f)));
             if (sp.y > u.cloudSlab.y) { above = true; break; }
-            od += cumulusDensityW(sp, warp, u, noiseVol, fhd) * slice;
+            od += (useOD ? cumulusDensityC(sp, warp, column, u, noiseVol, fhd) : cumulusDensityW(sp, warp, u, noiseVol, fhd)) * slice;
         }
         if (above) break;
         t0 += seg; seg *= growth;
@@ -2767,8 +2778,11 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
                                  bool useOD, texture3d<float, access::sample> odVol) {
     float baseY = u.cloudSlab.x, thickness = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
     float3 c = float3(0.0f);
+    // This sample's column, once: the light marches' warp, and the whole of the five probes'.
+    float2 warp = cumulusWarp(pos, u, noiseVol);
+    float2 column = cumulusColumn(pos, warp, u, noiseVol);
     if (L.sunActive) {
-        float od = fine ? cumulusLightMarchFine(pos, L.sunL, int(lightSteps), 6.0f, 2.05f, hd, jit, u, noiseVol, useOD, odVol)
+        float od = fine ? cumulusLightMarchFine(pos, L.sunL, int(lightSteps), 6.0f, 2.05f, hd, jit, u, noiseVol, useOD, odVol, warp, column)
                         : cumulusLightMarch(pos, L.sunL, lightSteps, u, noiseVol);
         float lit = cumulusMS(od, L.cosT, L.gF, L.gB, L.absK, max(L.msStrength, 0.0f));
         c += L.sunIrr * lit;
@@ -2784,7 +2798,7 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
         c += L.sunIrr * (tdiff * max(-u.sunDir.y, 0.0f) * 0.30f * mix(0.30f, 1.0f, covD * covD * covD));
     }
     if (L.moonActive) {
-        float odM = fine ? cumulusLightMarchFine(pos, L.moonL, int(lightSteps), 6.0f, 2.05f, 0.0f, jit, u, noiseVol, false, odVol)
+        float odM = fine ? cumulusLightMarchFine(pos, L.moonL, int(lightSteps), 6.0f, 2.05f, 0.0f, jit, u, noiseVol, false, odVol, warp, column)
                          : cumulusLightMarch(pos, L.moonL, lightSteps, u, noiseVol);
         float lit = (L.msStrength > 0.0f) ? cumulusMS(odM, L.cosM, L.gF, L.gB, L.absK, L.msStrength)
                                           : exp(-odM * L.absK) * L.phaseM;
@@ -2799,14 +2813,14 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
     // when it runs the fine light march (DH-1871) — the probe sets how grey an overcast underside
     // reads, and the dome's is the calibrated one.
     float up = fineProbe
-        ? cumulusDensityHD(pos + float3(0.0f, 0.06f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.14f * thickness)
+        ? cumulusDensityC(pos + float3(0.0f, 0.06f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.14f * thickness)
         // Three taps of the SOFT lite field (was two of the sharp full field): against the sharp
         // edge, "is there cloud 45 m / 180 m above me" flipped across a hard line, and the fill
         // it gates printed each underside as a flat dark patch with a crisp border - the live
         // dome's posterization (Daydream DH-1871; the export's jittered probe never showed it).
-        : cumulusDensityHD(pos + float3(0.0f, 0.025f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.04f * thickness)
-          + cumulusDensityHD(pos + float3(0.0f, 0.08f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.05f * thickness)
-          + cumulusDensityHD(pos + float3(0.0f, 0.16f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.05f * thickness);
+        : cumulusDensityC(pos + float3(0.0f, 0.025f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.04f * thickness)
+          + cumulusDensityC(pos + float3(0.0f, 0.08f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.05f * thickness)
+          + cumulusDensityC(pos + float3(0.0f, 0.16f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.05f * thickness);
     float vis = exp(-up * u.cloudShape.y * 0.4f * L.absK * 0.35f);
     // RELIEF IN THE SHADE (Daydream DH-1871): the probe above only looks up, and under a belly
     // the answer is "cloud" everywhere, so a whole underside took one fill value - a flat grey
@@ -2814,9 +2828,9 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
     // open air under it takes the light from below and the sides (ground, horizon sky), a fold
     // between bulges does not. The fill's floor follows it, so the shade carries the relief.
     float dn = fineProbe
-        ? cumulusDensityHD(pos - float3(0.0f, 0.05f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.10f * thickness)
-        : cumulusDensityHD(pos - float3(0.0f, 0.02f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.04f * thickness)
-          + cumulusDensityHD(pos - float3(0.0f, 0.07f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.06f * thickness);
+        ? cumulusDensityC(pos - float3(0.0f, 0.05f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.10f * thickness)
+        : cumulusDensityC(pos - float3(0.0f, 0.02f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.04f * thickness)
+          + cumulusDensityC(pos - float3(0.0f, 0.07f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.06f * thickness);
     float visDn = exp(-dn * u.cloudShape.y * 0.4f * L.absK * 0.6f);
     float fillFloor = 0.12f + 0.40f * visDn;
     // TWO-HEMISPHERE FILL (Hillaire 2016 p35-36; Bouthors 2008 p7): a crown and an exposed flank
