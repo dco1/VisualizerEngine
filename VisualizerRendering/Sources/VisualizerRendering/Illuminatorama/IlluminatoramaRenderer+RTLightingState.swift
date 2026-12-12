@@ -84,6 +84,7 @@ final class RTState {
     var rtTraceFirstPipeline: MTLComputePipelineState?
     var rtTLASTraceFirstPipeline: MTLComputePipelineState?
     var rtPreHitBuffer: MTLBuffer?
+    var rtPreOriginBuffer: MTLBuffer?
 
     var rtMeshCache: [ObjectIdentifier: IlluminatoramaRenderer.RTMeshEntry] = [:]
     /// Whether any cached mesh needs the per-frame refit. Stored rather than derived so the

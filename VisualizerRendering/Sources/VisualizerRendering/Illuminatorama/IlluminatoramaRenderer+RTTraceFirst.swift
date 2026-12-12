@@ -20,7 +20,7 @@ extension IlluminatoramaRenderer {
     /// variant that reads them; nil (⇒ trace inline as always) when the lever is off or a piece is missing.
     /// Must run after the frame's `RTInstUniforms` are written — both kernels read the same uniforms.
     func encodeRTTraceFirst(_ cb: MTLCommandBuffer, tlas: MTLAccelerationStructure,
-                            giRays: Int) -> (MTLBuffer, MTLComputePipelineState)? {
+                            giRays: Int) -> (hits: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? {
         guard rtPathTraceFirst, giRays > 0 else { return nil }
         let cache = engine.pipelineCache
         if rts.rtTraceFirstPipeline == nil {
@@ -39,7 +39,12 @@ extension IlluminatoramaRenderer {
             rts.rtPreHitBuffer = device.makeBuffer(length: need, options: .storageModePrivate)
             rts.rtPreHitBuffer?.label = "Illuminatorama.rt.preHits"
         }
-        guard let pre = rts.rtPreHitBuffer, let enc = timedComputeEncoder(cb, "rtTraceFirst") else { return nil }
+        let needO = width * height * 16
+        if (rts.rtPreOriginBuffer?.length ?? 0) < needO {
+            rts.rtPreOriginBuffer = device.makeBuffer(length: needO, options: .storageModePrivate)
+            rts.rtPreOriginBuffer?.label = "Illuminatorama.rt.preOrigins"
+        }
+        guard let pre = rts.rtPreHitBuffer, let origins = rts.rtPreOriginBuffer, let enc = timedComputeEncoder(cb, "rtTraceFirst") else { return nil }
         enc.label = "Illuminatorama.rt.traceFirst"
         enc.setComputePipelineState(tracer)
         enc.setTexture(gbs.depthTexture, index: 0)
@@ -47,11 +52,12 @@ extension IlluminatoramaRenderer {
         enc.setAccelerationStructure(tlas, bufferIndex: 0)
         enc.setBuffer(rts.rtInstUniformBuffer, offset: 0, index: 3)
         enc.setBuffer(pre, offset: 0, index: 29)
+        enc.setBuffer(origins, offset: 0, index: 30)
         for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
         for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
         dispatch(enc, pipeline: tracer, width: width, height: height)
         enc.endEncoding()
-        return (pre, reader)
+        return (pre, origins, reader)
     }
 
     /// DH-1879 — the threads per threadgroup each RT lighting pipeline compiled to (a lean trace

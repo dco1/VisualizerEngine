@@ -231,14 +231,13 @@ extension IlluminatoramaRenderer {
             rts.rcDummyData = device.makeBuffer(length: 16, options: .storageModePrivate)
         }
         // DH-1879 — trace-first: the path lane's first continuations, traced lean, before the path kernel reads them.
-        var preHits: MTLBuffer? = nil
-        if pathOn, !curvesOn, !aovs.aovActiveThisFrame, u.debugSurfCacheCharts == 0,
-           let (pre, reader) = encodeRTTraceFirst(cb, tlas: tlas, giRays: Int(u.giRays)) {
-            pipeline = reader
-            preHits = pre
+        var traceFirst: (hits: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? = nil
+        if pathOn, !curvesOn, !aovs.aovActiveThisFrame, u.debugSurfCacheCharts == 0 {
+            traceFirst = encodeRTTraceFirst(cb, tlas: tlas, giRays: Int(u.giRays))
+            if let t = traceFirst { pipeline = t.reader }
         }
         guard let enc = timedComputeEncoder(cb, "rtLightingTLAS") else { return }
-        if let preHits { enc.setBuffer(preHits, offset: 0, index: 29) }
+        if let t = traceFirst { enc.setBuffer(t.hits, offset: 0, index: 29); enc.setBuffer(t.origins, offset: 0, index: 30) }
         enc.setBuffer(rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, offset: 0, index: 21)
         enc.setBuffer(rcOn ? rts.rcDataBuffer : rts.rcDummyData, offset: 0, index: 22)
         enc.label = "Illuminatorama.rt.tlas"

@@ -1667,6 +1667,8 @@ kernel void illumi_rt_lighting_tlas(
     constant AOVUniforms&                 aovU        [[buffer(24), function_constant(kRTAOVEnabled)]],
     // DH-1879 — the path lane's first continuations, `giRays` per pixel, from `illumi_rt_trace_first`.
     const device RTPreHit*                preHits     [[buffer(29), function_constant(kRTTraceFirst)]],
+    // …and every surface pixel's snapped ray origin, so the snap probe runs once per pixel, in the lean kernel.
+    const device float4*                  preOrigin   [[buffer(30), function_constant(kRTTraceFirst)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
@@ -1681,7 +1683,8 @@ kernel void illumi_rt_lighting_tlas(
     half4 nrH = gNormalRgh.read(gid);
     half4 amH = gAlbedoMet.read(gid);
     float3 N = octDecode(float2(nrH.rg));
-    float3 P = illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
+    float3 P = kRTTraceFirst ? preOrigin[gid.y * u.width + gid.x].xyz   // DH-1879 — snapped by `illumi_rt_trace_first`
+             : illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
                                           u.cameraWorldPos, ndc, depth, u.invViewProjection,
                                           u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
     // LOAD-BEARING FLOOR, not a cosmetic clamp: the glossy-reflection cone below is
@@ -2338,16 +2341,12 @@ kernel void illumi_rt_trace_first(
     instance_acceleration_structure accel      [[buffer(0)]],
     constant RTInstUniforms&        u          [[buffer(3)]],
     device RTPreHit*                preHits    [[buffer(29)]],
+    device float4*                  preOrigin  [[buffer(30)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
-    if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
-    if ((u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) return;
     float depth = gDepth.read(gid).r;
     if (depth >= 0.99999) return;
-    uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
-    if (u.radCacheCell > 0.0 && rcStrideLog > 0u
-        && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u) return;
 
     float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
     ndc.y = -ndc.y;
@@ -2355,6 +2354,12 @@ kernel void illumi_rt_trace_first(
     float3 P = illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
                                           u.cameraWorldPos, ndc, depth, u.invViewProjection,
                                           u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
+    preOrigin[gid.y * u.width + gid.x] = float4(P, 0.0);   // every surface pixel: the path kernel's origin
+    if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
+    if ((u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) return;
+    uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
+    if (u.radCacheCell > 0.0 && rcStrideLog > 0u
+        && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u) return;
     // The kernel's `Pofs`, then the path's P0 = Pofs − N·t and its own Pofs = P0 + N·t — the same float ops.
     float tMin = max(u.rayTMin, 1e-3);
     float3 PofsK = P + N * max(u.rayTMin, 1e-3);
