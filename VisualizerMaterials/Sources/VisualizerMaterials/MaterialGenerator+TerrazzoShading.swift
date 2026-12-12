@@ -61,17 +61,17 @@ extension MaterialGenerator {
             let roughOffset = (r() - 0.5) * 0.05                      // stones polish differently
             // Veins: in marble, a chip big enough to show one often does. A vein is darker on a
             // pale stone (a grey seam) and lighter on a dark one (white calcite).
-            let veined = chip.widthMM > 7 && r() < 0.45
+            let veined = chip.widthMM > 5 && r() < 0.6
             let veinAngle = r() * .pi
             let veinCos = cos(veinAngle), veinSin = sin(veinAngle)
             let veinOffset = (r() - 0.5) * 1.0
             let veinHalf = 0.04 + 0.08 * r()                           // unit-circumradius
             let veinStrength = 0.35 + 0.3 * r()
             let veinTone = TextureAudit.luma(stone) > 0.25 ? base * 0.66 : clampBand(base * 1.9 + Vec3(0.08, 0.08, 0.08))
-            let mottleAmp = 0.09 + 0.09 * r()
+            let mottleAmp = 0.13 + 0.10 * r()
             // Marble is crystalline: a sugary per-texel sparkle of grain sizes, strongest in the
             // coarse white marbles. Seeded per chip so neighbouring chips do not share it.
-            let crystal = 0.03 + 0.04 * r()
+            let crystal = 0.04 + 0.05 * r()
 
             let rT = chip.r * Double(n)                               // circumradius, texels
             let cx = chip.x * Double(n), cy = chip.y * Double(n)

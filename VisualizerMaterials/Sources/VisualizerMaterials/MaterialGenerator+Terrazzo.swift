@@ -105,12 +105,17 @@ extension MaterialGenerator {
         public var polish: Double
         /// Redraws the whole pour.
         public var seed: UInt64
+        /// The divider strips set into the floor. Not part of the bake (`bakeParams`): they are
+        /// laid out on the room, so a renderer builds them as geometry
+        /// (`MaterialGenerator+TerrazzoDividers.swift`).
+        public var dividers: TerrazzoDividers
 
         public init(chipColors: [Vec3] = TerrazzoParams.classicPalette,
                     matrixColor: Vec3 = TerrazzoParams.classicMatrix,
                     grading: TerrazzoGrading = .venetian, coverage: Double? = nil,
                     chipScale: Double = 1, chipRounding: Double = 0.07,
-                    polish: Double = 0.7, seed: UInt64 = 1) {
+                    polish: Double = 0.7, seed: UInt64 = 1,
+                    dividers: TerrazzoDividers = .init()) {
             self.chipColors = chipColors.isEmpty ? TerrazzoParams.classicPalette : chipColors
             self.matrixColor = matrixColor
             self.grading = grading
@@ -118,6 +123,7 @@ extension MaterialGenerator {
             self.chipScale = chipScale
             self.chipRounding = chipRounding
             self.polish = polish; self.seed = seed
+            self.dividers = dividers
         }
 
         /// Tolerant decode — a document saved before a knob existed still opens, wearing that
@@ -133,7 +139,8 @@ extension MaterialGenerator {
                       chipScale: try d.decodeIfPresent(Double.self, forKey: .chipScale) ?? def.chipScale,
                       chipRounding: try d.decodeIfPresent(Double.self, forKey: .chipRounding) ?? def.chipRounding,
                       polish: try d.decodeIfPresent(Double.self, forKey: .polish) ?? def.polish,
-                      seed: try d.decodeIfPresent(UInt64.self, forKey: .seed) ?? def.seed)
+                      seed: try d.decodeIfPresent(UInt64.self, forKey: .seed) ?? def.seed,
+                      dividers: try d.decodeIfPresent(TerrazzoDividers.self, forKey: .dividers) ?? def.dividers)
         }
 
         /// The default palette, prominence-ordered — a white-marble mix with grey, warm and dark
