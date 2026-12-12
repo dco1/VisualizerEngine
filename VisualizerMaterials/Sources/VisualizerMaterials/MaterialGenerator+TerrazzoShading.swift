@@ -12,6 +12,10 @@ import Foundation
 ///    which reads as a fine grain at the texel.
 ///  * **Pinholes.** Grinding opens tiny voids in the matrix; the grout pass fills them with a
 ///    slurry that never matches the matrix exactly, leaving sparse, slightly-off flecks.
+///  * **Glass and shell.** An epoxy floor may carry recycled glass (clear, saturated colour with
+///    depth, no grain, a far higher gloss, a frosted rim where the grind cut it, the odd bubble)
+///    and mother-of-pearl flakes (pale, with iridescent growth bands). Which chips they are is
+///    drawn from its own hash, so a marble chip is painted exactly as before whatever the shares.
 ///  * **The polish.** Ground flat, the chips are flush with the matrix; marble takes a higher polish
 ///    than cement, so the chips are the glossier part. A honed (low-polish) floor leaves the softer
 ///    matrix a hair lower than the chips.
@@ -73,6 +77,29 @@ extension MaterialGenerator {
             // coarse white marbles. Seeded per chip so neighbouring chips do not share it.
             let crystal = 0.04 + 0.05 * r()
 
+            // What this chip is. Its own hash, after the marble draws above, so turning glass or
+            // shell on never changes a stone chip.
+            let kindRoll = Noise.unit(Noise.mix(chip.seed ^ 0x6A55_9E11))
+            // [0, shell) is shell (a chip too big for a flake stays stone); [shell, shell+glass) glass.
+            let kind: ChipKind = kindRoll < params.shellShare ? (chip.widthMM < 12 ? .shell : .stone)
+                : kindRoll < params.shellShare + params.glassShare ? .glass : .stone
+            var ks = chip.seed ^ 0x2F0D_44A1
+            func kr() -> Double { ks = Noise.mix(ks); return Noise.unit(ks) }
+            // Glass: the chip's colour, more saturated and deeper (light goes INTO it), lit a
+            // little more on one side than the other as the light through it refracts.
+            let gl = TextureAudit.luma(stone)
+            let glassCol = clampBand((Vec3(gl, gl, gl) + (stone - Vec3(gl, gl, gl)) * 1.35) * 0.86)
+            let glassFrost = clampBand(glassCol * 1.3 + Vec3(0.06, 0.06, 0.06))
+            let lightAngle = kr() * 2 * .pi
+            let lightCos = cos(lightAngle), lightSin = sin(lightAngle)
+            // Shell: nacre, pale with iridescent growth bands across the flake.
+            let bandAngle = kr() * .pi
+            let bandCos = cos(bandAngle), bandSin = sin(bandAngle)
+            let bandFreq = 9 + 8 * kr()
+            let nacre = Vec3(0.78, 0.76, 0.74) * (0.95 + 0.08 * kr())
+            let glassRough = 0.015 + 0.12 * honed
+            let shellRough = 0.025 + 0.12 * honed
+
             let rT = chip.r * Double(n)                               // circumradius, texels
             let cx = chip.x * Double(n), cy = chip.y * Double(n)
             let reach = Int(rT.rounded(.up)) + 2
@@ -93,8 +120,33 @@ extension MaterialGenerator {
                     let m = clamp01(sd * edgeScale + 0.5)
                     guard m > 0 else { continue }
 
-                    // The stone inside the chip, in the chip's own frame (so it turns with it).
+                    let i = ch.idx(Noise.wrap(tx, n), Noise.wrap(ty, n))
                     let mu = lx * 0.3 + 0.5, mv = ly * 0.3 + 0.5
+                    if kind == .glass {
+                        // Depth: brighter toward the lit side; a frosted rim a texel or two wide
+                        // where the grind cut the glass; the odd bubble.
+                        var col = glassCol * (1 + 0.14 * (lx * lightCos + ly * lightSin))
+                        let frost = 1 - smoothstep(0, 1.2, sd * edgeScale)
+                        col = mix(col, glassFrost, frost * 0.55)
+                        if Noise.unit(Noise.hash2(tx, ty, chip.seed ^ 0xB0B)) < 0.004 { col = clampBand(col * 1.35) }
+                        ch.albedo[i] = mix(ch.albedo[i], clampBand(col), m)
+                        ch.roughness[i] = mix(ch.roughness[i], glassRough + 0.12 * frost, m)
+                        ch.height[i] = mix(ch.height[i], 0.5 + 0.06 * honed, m)
+                        continue
+                    }
+                    if kind == .shell {
+                        let wob = (Noise.valueTiled(mu, mv, cells: 4, seed: chip.seed ^ 0x5E11) - 0.5) * 0.8
+                        let h = (lx * bandCos + ly * bandSin + wob) * bandFreq
+                        let tint = Vec3(1 + 0.07 * sin(h), 1 + 0.07 * sin(h + 2.1), 1 + 0.07 * sin(h + 4.2))
+                        let grain = (Noise.unit(Noise.hash2(tx, ty, chip.seed)) - 0.5) * 0.04
+                        let col = clampBand(nacre * tint * (1 + grain))
+                        ch.albedo[i] = mix(ch.albedo[i], col, m)
+                        ch.roughness[i] = mix(ch.roughness[i], shellRough, m)
+                        ch.height[i] = mix(ch.height[i], 0.5 + 0.06 * honed, m)
+                        continue
+                    }
+
+                    // The stone inside the chip, in the chip's own frame (so it turns with it).
                     let mottle = (Noise.valueTiled(mu, mv, cells: 3, seed: chip.seed) - 0.5) * 2 * mottleAmp
                         + (Noise.valueTiled(mu, mv, cells: 8, seed: chip.seed ^ 0x77) - 0.5) * mottleAmp * 0.6
                     let sugar = (Noise.unit(Noise.hash2(tx, ty, chip.seed)) - 0.5) * 2 * crystal
@@ -113,7 +165,6 @@ extension MaterialGenerator {
                         col = mix(col, veinTone, vm * veinStrength)
                     }
 
-                    let i = ch.idx(Noise.wrap(tx, n), Noise.wrap(ty, n))
                     ch.albedo[i] = mix(ch.albedo[i], col, m)
                     ch.roughness[i] = mix(ch.roughness[i], chipRough + roughOffset, m)
                     // Ground flush when polished; a honed floor leaves the harder stone proud.
@@ -145,3 +196,5 @@ extension MaterialGenerator {
         return ch
     }
 }
+
+private enum ChipKind { case stone, glass, shell }

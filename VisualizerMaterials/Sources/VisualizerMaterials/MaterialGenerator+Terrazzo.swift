@@ -105,6 +105,13 @@ extension MaterialGenerator {
         public var polish: Double
         /// Redraws the whole pour.
         public var seed: UInt64
+        /// Share of the chips that are GLASS rather than stone (0…1). Recycled-glass terrazzo is
+        /// an epoxy system: polished glass reads as a clear, saturated colour with depth — no
+        /// grain, no veins, a far higher gloss — and a frosted rim where the grind cut it.
+        public var glassShare: Double
+        /// Share of the chips that are mother-of-pearl shell (0…0.3) — the small iridescent
+        /// accent flakes of an epoxy floor. Only the smaller chips take it; shell is thin.
+        public var shellShare: Double
         /// The divider strips set into the floor. Not part of the bake (`bakeParams`): they are
         /// laid out on the room, so a renderer builds them as geometry
         /// (`MaterialGenerator+TerrazzoDividers.swift`).
@@ -115,6 +122,7 @@ extension MaterialGenerator {
                     grading: TerrazzoGrading = .venetian, coverage: Double? = nil,
                     chipScale: Double = 1, chipRounding: Double = 0.07,
                     polish: Double = 0.7, seed: UInt64 = 1,
+                    glassShare: Double = 0, shellShare: Double = 0,
                     dividers: TerrazzoDividers = .init()) {
             self.chipColors = chipColors.isEmpty ? TerrazzoParams.classicPalette : chipColors
             self.matrixColor = matrixColor
@@ -123,6 +131,7 @@ extension MaterialGenerator {
             self.chipScale = chipScale
             self.chipRounding = chipRounding
             self.polish = polish; self.seed = seed
+            self.glassShare = glassShare; self.shellShare = shellShare
             self.dividers = dividers
         }
 
@@ -140,6 +149,8 @@ extension MaterialGenerator {
                       chipRounding: try d.decodeIfPresent(Double.self, forKey: .chipRounding) ?? def.chipRounding,
                       polish: try d.decodeIfPresent(Double.self, forKey: .polish) ?? def.polish,
                       seed: try d.decodeIfPresent(UInt64.self, forKey: .seed) ?? def.seed,
+                      glassShare: try d.decodeIfPresent(Double.self, forKey: .glassShare) ?? def.glassShare,
+                      shellShare: try d.decodeIfPresent(Double.self, forKey: .shellShare) ?? def.shellShare,
                       dividers: try d.decodeIfPresent(TerrazzoDividers.self, forKey: .dividers) ?? def.dividers)
         }
 
@@ -174,11 +185,19 @@ extension MaterialGenerator {
                                  matrixColor: Vec3(0.70, 0.70, 0.71), grading: .standard, polish: 0.7)),
             ("Coastal", .init(chipColors: [Vec3(0.88, 0.90, 0.90), Vec3(0.36, 0.50, 0.58),
                                            Vec3(0.50, 0.62, 0.56), Vec3(0.74, 0.78, 0.74)],
-                              matrixColor: Vec3(0.82, 0.82, 0.80), grading: .venetian, polish: 0.75)),
+                              matrixColor: Vec3(0.82, 0.82, 0.80), grading: .venetian, polish: 0.75,
+                              shellShare: 0.05)),
             ("Bold", .init(chipColors: [Vec3(0.86, 0.20, 0.24), Vec3(0.18, 0.42, 0.66),
                                         Vec3(0.92, 0.78, 0.24), Vec3(0.90, 0.90, 0.88)],
                            matrixColor: Vec3(0.16, 0.17, 0.20), grading: .venetian, polish: 0.85)),
             ("Modern", .init(grading: .modern)),
+            // Recycled bottle glass in a white epoxy: clear, green, brown and blue glass with a
+            // few shell flakes — the modern epoxy floor.
+            // Clear glass leads: over a white epoxy it reads as a pale aqua, not a green.
+            ("Recycled Glass", .init(chipColors: [Vec3(0.80, 0.85, 0.83), Vec3(0.16, 0.36, 0.20),
+                                                  Vec3(0.40, 0.20, 0.08), Vec3(0.18, 0.34, 0.55)],
+                                     matrixColor: Vec3(0.80, 0.80, 0.78), grading: .standard,
+                                     polish: 0.9, glassShare: 0.9, shellShare: 0.06)),
         ]
     }
 
