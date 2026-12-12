@@ -490,6 +490,21 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     float3 p = float3(pos.x - wind.x, pos.y, pos.z - wind.y);
     float sc = u.cloudSlab.z;
 
+    // DOMAIN WARP (Daydream DH-1871): two low-frequency taps of the body channel push the sample
+    // sideways by up to ~an eighth of the body period before anything else reads it. Unwarped, the
+    // weather field and the body share one lattice, and a ground camera saw it as straight smears
+    // and rows of similar puffs marching to the horizon; warped, outlines curl and no two clouds
+    // share an axis. Height-independent, so a cloud's flat base stays flat.
+    {
+        // A quarter of the body frequency: the channel's finest octave is then ~500 m, so the
+        // offset varies slowly and bends an outline without shearing it (at the body's own
+        // frequency the fine octaves sheared every cloud into taffy streaks).
+        float2 wq = p.xz * (sc * 0.23f);
+        float wa = noiseVol.sample(volSampler, float3(wq.x + 0.13f, 0.37f, wq.y + 0.71f)).b;
+        float wb = noiseVol.sample(volSampler, float3(wq.y + 0.59f, 0.83f, 0.29f - wq.x)).b;
+        p.xz += (float2(wa, wb) - 0.62f) * (0.5f / sc);
+    }
+
     float weather = cumulusWeather(p.xz, u, noiseVol);
     float cov = saturate(u.cloudShape.x);
     // Local coverage: the weather field modulates the global amount, so cloudy and clear
@@ -507,7 +522,9 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     float grad = smoothstep(0.0f, 0.06f, h) * (1.0f - smoothstep(topH * 0.6f, topH, h));
     if (grad <= 0.0f) return 0.0f;
 
-    float body = noiseVol.sample(volSampler, float3(p.x, p.y * 2.0f, p.z) * sc).b;
+    // Vertical stretch 1.25 (was 2.0): at 2.0 every lobe was half as tall as it was wide — a
+    // deck of pancakes whose sides, seen from the ground, were smeared ledges, not domes.
+    float body = noiseVol.sample(volSampler, float3(p.x, p.y * 1.25f, p.z) * sc).b;
     body = saturate((body - 0.45f) * 2.9f);   // measured span ~0.45–0.80 → 0–1
     float base = (body * grad - (1.0f - lc)) / max(lc, 1e-3f);
     // hd ≤ −2: the CONE field — what a far light-march sample should see. A light march's long
@@ -516,7 +533,7 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     // there", so its shadow landed as a hard-edged flat tone — posterization, and the dark "eye"
     // holes. The cone field is the band-limited version a cone trace would read at that range:
     // the threshold softened into a wide ramp, no billows, no core ramp.
-    if (hd <= -2.0f) return smoothstep(-0.12f, 0.45f, base) * mix(0.55f, 1.0f, saturate(h * 2.5f));
+    if (hd <= -2.0f) return smoothstep(-0.12f, 0.45f, base) * mix(0.28f, 1.3f, smoothstep(0.0f, 0.75f, h));
     if (base <= 0.0f) return 0.0f;
 
     // Billows: the detail channel (Worley fbm — wispy near the base, inverted into round
@@ -529,7 +546,21 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
               : saturate((noiseVol.sample(volSampler, dq).a - 0.2f) * 1.8f);   // span ~0.2–0.75
     float detMod = mix(det, 1.0f - det, saturate(h * 4.0f));
     float eros = saturate(u.cloudShape.z);
-    float carved = base - detMod * eros * 0.32f;
+    // MID-SCALE BILLOWS (DH-1871): the same Worley fbm at ~1.5x the body frequency (cells of
+    // ~300 / 150 / 75 m on the default body), inverted, so it cuts CREASES between round puffs
+    // into the crown and flanks — the stacked domes of a cumulus. The fine billow above only
+    // roughened the rim of a smooth blob. Nothing near the base (a cumulus base is flat). Skipped
+    // by the lite field, which takes its mean.
+    float mid = 0.42f;
+    if (hd >= 0.0f) {
+        float3 mq = float3(p.x * 0.94f + p.z * 0.34f, p.y * 1.1f, p.z * 0.94f - p.x * 0.34f)
+                  * (sc * 1.55f) + float3(0.21f, 0.47f, 0.66f);
+        mid = 1.0f - saturate((noiseVol.sample(volSampler, mq).a - 0.2f) * 1.8f);
+    }
+    // The mid billows DISPLACE the surface both ways about their mean (0.42): creases cut in AND
+    // turrets push out, so a cloud is a pile of distinct domes, each with its own lit and shaded
+    // side, instead of one smooth blob with ripples (subtract-only at a third of this strength).
+    float carved = base - detMod * eros * 0.30f - (mid - 0.42f) * eros * 1.15f * smoothstep(0.08f, 0.35f, h);
     if (carved <= 0.0f) return 0.0f;
     if (hd > 0.0f) {
         // Rotated about Y (and tilted) so neither octave shares the body's lattice axes.
@@ -545,7 +576,7 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
         }
         // Wispy (Worley cells → threads) near the base, billowy (inverted → round lobes) above.
         hf = mix(hf, 1.0f - hf, saturate(h * 3.0f));
-        float k = hf * 0.30f * saturate(hd) * mix(0.6f, 1.0f, eros);
+        float k = hf * 0.46f * saturate(hd) * mix(0.6f, 1.0f, eros);
         carved = (carved - k) / max(1.0f - k, 1e-3f);
         if (carved <= 0.0f) return 0.0f;
     }
@@ -553,8 +584,14 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     // ramp that to a SOLID core over a soft rim, or every cloud is a thin veil.
     // A heavy deck keeps a wide ramp so its body still varies (thick and thin patches,
     // darker where the light march sees more cloud) instead of one uniform opaque sheet.
-    float d = smoothstep(0.0f, mix(0.16f, 0.8f, cov * cov * cov), carved);
-    return saturate(d) * mix(0.55f, 1.0f, saturate(h * 2.5f));
+    // (DH-1871) The ramp is WIDE at the base and NARROW at the crown: a cumulus base is thin and
+    // ragged-soft (air only just saturated), its top a hard cauliflower edge.
+    float rampW = mix(mix(0.34f, 0.09f, smoothstep(0.05f, 0.55f, h)), 0.8f, cov * cov * cov);
+    float d = smoothstep(0.0f, rampW, carved);
+    // Liquid water grows with height above the base (near-adiabatic): the base holds about a
+    // quarter of what the crown does. It was a 0.55 → 1 step done by 40 % of the way up, so a
+    // cloud was one density top to bottom — flat tone, no dense bright head over a thin grey foot.
+    return saturate(d) * mix(0.28f, 1.3f, smoothstep(0.0f, 0.75f, h));
 }
 
 // Sample cloud density at `pos` in world space. Returns post-shaped density in
@@ -2546,11 +2583,23 @@ inline float cumulusLightMarchFine(float3 pos, float3 L, int steps, float firstS
         // the samples at FIXED distances, the geometric steps crossed a cloud boundary all at once
         // as the camera sample moved, and the shadow terminator became a hard step between two
         // flat tones — posterization. Jittered and accumulated, the steps integrate to a gradient.
-        // Only the first four (short) segments: they are the ones that cross a cloud's surface
-        // and draw the terminator; jittering the long tail over hundreds of metres only adds grain.
-        float3 sp = pos + L * (t0 + seg * (i < 4 ? fract(jit + float(i) * 0.6180339f) : 0.5f));
-        if (sp.y > u.cloudSlab.y) break;
-        od += cumulusDensityHD(sp, u, noiseVol, i == 0 ? hd : (i < 3 ? 0.0f : (i < 4 ? -1.0f : -2.0f))) * seg;
+        // (Daydream DH-1871) The long tail segments are SUBDIVIDED: one tap standing in for
+        // 100-900 m of cloud made the optical depth a handful of discrete values that jumped
+        // wherever a tap entered or left a cloud — the shaded side of every cloud printed as flat
+        // tonal patches with hard borders (posterization; measured: jittering the tail alone
+        // dissolved them). Two taps per segment past 60 m, four past 300 m, each jittered inside
+        // its own slice, so the accumulated export integrates the segment and a single-sample
+        // bake still reads it at a quarter of the old quantum.
+        int sub = seg > 300.0f ? 4 : (seg > 60.0f ? 2 : 1);
+        float slice = seg / float(sub);
+        float fhd = i < 2 ? hd : (i < 3 ? 0.0f : (i < 4 ? -1.0f : -2.0f));
+        bool above = false;
+        for (int k = 0; k < sub; ++k) {
+            float3 sp = pos + L * (t0 + slice * (float(k) + fract(jit + float(i * 4 + k) * 0.6180339f)));
+            if (sp.y > u.cloudSlab.y) { above = true; break; }
+            od += cumulusDensityHD(sp, u, noiseVol, fhd) * slice;
+        }
+        if (above) break;
         t0 += seg; seg *= growth;
     }
     return od * u.cloudShape.y * 0.4f;
@@ -2567,7 +2616,7 @@ inline float cumulusMS(float od, float cosT, float gF, float gB, float absK, flo
     for (int o = 0; o < 4; ++o) {
         float ph = hg(cosT, gF * c) + 0.5f * hg(cosT, gB * c);
         lum += b * exp(-od * absK * a) * ph;
-        a *= 0.25f; b *= 0.6f * strength; c *= 0.45f;
+        a *= 0.36f; b *= 0.6f * strength; c *= 0.45f;   // 0.25 let the deep octaves through almost unshadowed: at a low sun the shaded side came out as warm as the lit one (DH-1871)
     }
     return lum + 0.1f * exp(-od * absK) * hg(cosT, 0.88f);
 }
@@ -2582,7 +2631,7 @@ struct CumulusLightIn {
     float gF, gB, absK, msStrength;
 };
 inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, float lightSteps,
-                                 bool fine, float hd, float jit, constant SkyUniforms &u,
+                                 bool fine, bool fineProbe, float hd, float jit, constant SkyUniforms &u,
                                  texture3d<float, access::sample> noiseVol) {
     float baseY = u.cloudSlab.x, thickness = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
     float3 c = float3(0.0f);
@@ -2610,7 +2659,10 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
     // cloud with one value (the flat grey interiors); the probe puts the folds between billows
     // in their own shade and leaves the exposed crowns bright.
     float hh = saturate((pos.y - baseY) / thickness);
-    float up = fine
+    // `fineProbe`: the in-view pass's single lite tap; the dome keeps its two full-field taps even
+    // when it runs the fine light march (DH-1871) — the probe sets how grey an overcast underside
+    // reads, and the dome's is the calibrated one.
+    float up = fineProbe
         ? cumulusDensityHD(pos + float3(0.0f, 0.06f * thickness, 0.0f), u, noiseVol, -1.0f) * (0.14f * thickness)
         : cumulusDensity(pos + float3(0.0f, 0.035f * thickness, 0.0f), u, noiseVol) * (0.035f * thickness)
           + cumulusDensity(pos + float3(0.0f, 0.14f * thickness, 0.0f), u, noiseVol) * (0.105f * thickness);
@@ -2952,7 +3004,11 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
     for (int i = 0; i < steps; ++i) {
         if (trans < 0.01f) break;
 
-        float dRaw = kCumulus ? cumulusDensity(pos, u, noiseVol) : cloudDensity(pos, u, noiseVol);
+        // (DH-1871) Near clouds take the first fine-detail octave in the dome too: a dome texel
+        // is ~0.18°, 6–16 m at 2–5 km, and the octave's cells are tens of metres — resolvable up
+        // close, pure aliasing far away, so it fades out with range.
+        float domeHD = 1.0f - smoothstep(2500.0f, 8000.0f, length(pos - ro));
+        float dRaw = kCumulus ? cumulusDensityHD(pos, u, noiseVol, domeHD) : cloudDensity(pos, u, noiseVol);
         float density = dRaw * densityScale;
 
         // World-anchored radial fade: bound the infinite slab to a finite disc
@@ -2987,7 +3043,12 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                 float  ambLumC  = dot(ambBase, float3(0.2126f, 0.7152f, 0.0722f));
                 li.ambCol = mix(ambBase, float3(ambLumC), ambGreyC); li.ambient = ambient;
                 li.gF = gF; li.gB = gB; li.absK = absK; li.msStrength = msStrength;
-                sunContrib = cumulusSampleLight(pos, li, lightSteps, false, 0.0f, 0.5f, u, noiseVol);
+                // The FINE light march in the dome too (DH-1871): the coarse one's first sample sat
+                // 5 % of the slab (tens of metres) in, so every surface inside that skin got one
+                // light value. The dome is baked only when the sky changes, so it can afford the
+                // short first segments and the subdivided tail. No jitter: a dome texel is one
+                // sample, and a hashed offset printed as grain (measured).
+                sunContrib = cumulusSampleLight(pos, li, lightSteps, true, false, domeHD, 0.5f, u, noiseVol);
             } else {
                 // Powder — darken the lit side of dense regions so the cumulus
                 // silhouette pops against the sky (Schneider).
@@ -3965,7 +4026,7 @@ inline void illumiCumulusInViewImpl(texture2d<float, access::read_write> accum,
                     continue;
                 }
                 empty = 0;
-                float3 L = cumulusSampleLight(pos, li, lightSteps, true, min(hd, 1.0f),
+                float3 L = cumulusSampleLight(pos, li, lightSteps, true, true, min(hd, 1.0f),
                                               fract(lj + float(i) * 0.7548777f), u, noiseVol);
                 float stepTrans = exp(-density * dt * absK * 0.4f);
                 float wgt = trans * (1.0f - stepTrans);
