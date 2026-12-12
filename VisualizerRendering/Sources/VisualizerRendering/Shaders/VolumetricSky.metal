@@ -523,6 +523,8 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     float lc = saturate(cov + ((weather - 0.55f) * 1.0f + (cell - 0.58f) * 1.4f)
                               * (1.0f - cov * cov) * smoothstep(0.0f, 0.15f, cov));
 
+    if (lc <= 0.0f) return 0.0f;   // clear column: nothing below can pass the threshold (saves the billow and body reads - DH-1876)
+
     // Cumulus profile: a fast rise off a flat base, a rounded crown whose height grows with
     // the weather (and the tower lever), so neighbouring clouds have different tops.
     float towers = saturate(u.cloudSlab.w);
@@ -543,8 +545,19 @@ inline float cumulusDensityHD(float3 pos, constant SkyUniforms &u,
     // profile alone is a plane, and every distant cloud was a flat-topped lens. Each puff now
     // tops out at its own height (up to ~±15 % of the slab), so a crown is a pile of domes.
     float hT = h + (mid - 0.42f) * 0.38f * smoothstep(0.10f, 0.35f, h);
-    float grad = smoothstep(0.0f, 0.06f, h) * (1.0f - smoothstep(topH * 0.6f, topH, hT));
-    if (grad <= 0.0f) return 0.0f;
+    // DOME PROFILE (Daydream DH-1871): the profile falls CONTINUOUSLY from the base to the crown
+    // (1 - (h/top)^2), so the threshold cuts a narrower footprint at every height: a cloud is
+    // widest at its base and tallest at its centre. It was a plateau to 60 % of the crown and a
+    // short cap - straight-sided slabs, and a field of them seen from the side was stacked plates.
+    // A deck that fills the sky keeps the plateau (it is a sheet, not a field of domes).
+    float pr = saturate(hT / max(topH, 1e-3f));
+    float dome = 1.0f - pr * pr;
+    float slab = 1.0f - smoothstep(topH * 0.6f, topH, hT);
+    float grad = smoothstep(0.0f, 0.06f, h) * mix(dome, slab, cov * cov * cov);
+    // (DH-1876) The body is at most 1, so nothing survives the threshold below unless the profile
+    // alone clears it (the cone field reaches 0.28 below it): skip the body read in the clear
+    // air between clouds and above their crowns - most of what a ray or a light tap crosses.
+    if (grad <= 1.0f - 1.28f * lc) return 0.0f;
 
     // Vertical stretch 1.25 (was 2.0): at 2.0 every lobe was half as tall as it was wide — a
     // deck of pancakes whose sides, seen from the ground, were smeared ledges, not domes.
@@ -2706,7 +2719,7 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
         // SLOWLY with the cloud above a sample (1/(1+k tau), against the direct term's exp), so it
         // is what grades a belly from its thin edge to its thick core. At 0.12 it was invisible
         // under the flat sky fill and every underside was one grey behind a bright rim.
-        c += L.sunIrr * (tdiff * max(-u.sunDir.y, 0.0f) * 0.30f * mix(0.40f, 1.0f, covD * covD * covD));
+        c += L.sunIrr * (tdiff * max(-u.sunDir.y, 0.0f) * 0.30f * mix(0.30f, 1.0f, covD * covD * covD));
     }
     if (L.moonActive) {
         float odM = fine ? cumulusLightMarchFine(pos, L.moonL, int(lightSteps), 6.0f, 2.05f, 0.0f, jit, u, noiseVol)
@@ -2761,7 +2774,7 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
         ambCol = mix(ambCol, up * (lumA / lumU), mix(0.45f, 1.0f, hh) * (1.0f - grey));
         ambCol = mix(ambCol, float3(lumA), cv * cv * cv);
     }
-    c += ambCol * L.ambient * mix(0.50f, 1.25f, hh * hh * (3.0f - 2.0f * hh)) * mix(fillFloor, 1.0f, vis);   // base 0.45 -> 0.62: bases measured 0.45x clear sky at 3 pm, real ones 0.6x+ (DH-1871)
+    c += ambCol * L.ambient * mix(0.42f, 1.25f, hh * hh * (3.0f - 2.0f * hh)) * mix(fillFloor, 1.0f, vis);   // base 0.45 -> 0.62: bases measured 0.45x clear sky at 3 pm, real ones 0.6x+ (DH-1871)
     return c;
 }
 
