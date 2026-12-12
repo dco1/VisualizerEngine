@@ -41,6 +41,9 @@ extension ForestTreeGeometry {
         ///
         /// Defaulted to the global so a call site that does not care keeps today's behaviour.
         public var foliageScale: Float = ForestTreeGeometry.foliageDensityScale
+        /// How full of fruit (or flower) the crown is, 0 none … 1 laden; 0.5 is an ordinary crop.
+        /// `nil` leaves it to the tree: its own year, and nothing on a sapling.
+        public var fruitFullness: Float? = nil
     }
 
     // ===== makeSite (lines 1485-1565) =====
@@ -222,6 +225,12 @@ extension ForestTreeGeometry {
             emitConifer(&s, world: world, look: look, conifer: c, site: site)
             return
         }
+
+        // A fruiting tree notes its twig tips as it grows: that is where its fruit hangs.
+        let firstVertex = s.positions.count
+        s.recordBearingSites = look.fruit?.placement == .hanging
+        s.bearingSites.removeAll(keepingCapacity: true)
+        defer { s.recordBearingSites = false }
 
         let ageBoost = 0.85 + site.age * 0.30
         let trunkLen = h * look.trunkHeightFrac * ageBoost
@@ -620,7 +629,7 @@ extension ForestTreeGeometry {
         // the leaf shading class (no bark shader on the fruit).
         if let fruit = look.fruit {
             emitCrownFruit(&s, crownCenter: crownWC, crownRX: crownRX, crownRY: crownRY,
-                           fruit: fruit, height: h, seed: site.seed)
+                           crownRZ: crownRZ, fruit: fruit, site: site, foliageFrom: firstVertex)
         }
     }
 }

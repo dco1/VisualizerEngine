@@ -57,7 +57,7 @@ struct TreeLeafStitch: LeafCardSink {
     }
 }
 
-// Phyllotaxis leaf cards, crown fruit, tip curvature.
+// Phyllotaxis leaf cards, tip curvature.
 extension ForestTreeGeometry {
     /// Phyllotaxis leaf placement (port of `attachLeaves`) → diamond leaf cards.
     /// Takes the whole `site` rather than a bare `detail`: it needs BOTH the LOD tier and the
@@ -560,77 +560,6 @@ extension ForestTreeGeometry {
             winding: .singleSided)
         swap(&stitch.soup, &s)
 
-    }
-
-    /// Scatter ripe citrus fruit through the crown (DH-0570 — the orange/lemon signature).
-    /// `crownCenter` is world-space (the tree's `crownWC`); `crownRX`/`crownRY` are its horizontal
-    /// / vertical radii. Each fruit nestles in the OUTER-LOWER crown so it reads as hanging among
-    /// the leaves, hung just below its attachment. Emitted as FOLIAGE (so it rides the leaf draw
-    /// group + leaf census and NEVER the bark shader), each fruit carrying its own card id so the
-    /// leaf-decimation stride removes a whole fruit rather than tearing one. No new draw instance —
-    /// it merges into the single tree soup.
-    public static func emitCrownFruit(_ s: inout Soup,
-                                       crownCenter: SIMD3<Float>, crownRX: Float, crownRY: Float,
-                                       fruit: FruitLook, height: Float, seed: UInt64) {
-        var rng = ForestRNG(seed: seed &+ 0x00F7_017F_7017_F701)   // dedicated fruit stream
-        // Keep fruit ~life-size: scale only mildly with tree height so a sapling isn't hung with
-        // boulders and an old-growth tree isn't dotted with peas.
-        let fr = fruit.radius * min(Float(1.25), max(Float(0.7), height / 6.5))
-        let prevFoliage = s.foliageMark
-        s.foliageMark = 1                       // ride the leaf shading class (no bark shader)
-        defer { s.foliageMark = prevFoliage }
-        s.debugClass = 6                        // a foliage class (cosmetic — for the hero probe)
-        defer { s.debugClass = 0 }
-        for _ in 0..<fruit.count {
-            let az = rng.unit() * 2 * Float.pi
-            let crowning = fruit.placement == .crowning
-            // Hanging fruit: downward-biased polar cos, −0.68 (low skirt) .. +0.18 (just above
-            // centre), a little inside the surface. A crowning flower cluster: the upper dome,
-            // +0.05 .. +0.95, ON the surface where the sky (and the street) can see it.
-            let cosT = crowning ? 0.05 + rng.unit() * 0.90 : -0.68 + rng.unit() * 0.86
-            let sinT = (1 - cosT * cosT).squareRoot()
-            let rad = crowning ? 0.90 + rng.unit() * 0.12 : 0.58 + rng.unit() * 0.34
-            var c = crownCenter + SIMD3<Float>(cos(az) * sinT * crownRX * rad,
-                                               cosT * crownRY * rad,
-                                               sin(az) * sinT * crownRX * rad)
-            if !crowning { c.y -= fr }           // fruit hangs just below its attachment point
-            s.nextCardID &+= 1
-            let prevCard = s.cardMark
-            s.cardMark = s.nextCardID
-            emitFruitBody(&s, center: c, radius: fr, elongate: fruit.elongate, color: fruit.color)
-            s.cardMark = prevCard
-        }
-    }
-
-    /// One fruit: a small UV sphere stretched vertically by `elongate` (1 = round orange, >1 =
-    /// ovoid lemon), with correct ellipsoid smooth normals and a flat per-vertex fruit colour.
-    /// The leaf group is registered `doubleSided`, so the sphere's winding is free — the supplied
-    /// radial normals carry the shading. ~140 tris/fruit.
-    public static func emitFruitBody(_ s: inout Soup, center: SIMD3<Float>, radius: Float,
-                                      elongate: Float, color: SIMD3<Float>) {
-        let lon = 10, lat = 7
-        func vert(_ i: Int, _ j: Int) -> (p: SIMD3<Float>, n: SIMD3<Float>) {
-            let u = Float(i) / Float(lon) * 2 * Float.pi
-            let v = Float(j) / Float(lat) * Float.pi
-            let sinV = sin(v), cosV = cos(v)
-            let nx = cos(u) * sinV, ny = cosV, nz = sin(u) * sinV
-            let p = center + SIMD3<Float>(nx * radius, ny * radius * elongate, nz * radius)
-            // Ellipsoid normal: gradient of (x/a)²+(y/b)²+(z/c)², i.e. divide each axis by its
-            // squared semi-axis, then normalise.
-            let en = safeNormalize(SIMD3<Float>(nx / radius,
-                                                ny / (radius * elongate),
-                                                nz / radius),
-                                   fallback: SIMD3<Float>(nx, ny, nz))
-            return (p, en)
-        }
-        for j in 0..<lat {
-            for i in 0..<lon {
-                let a = vert(i, j), b = vert(i + 1, j)
-                let cc = vert(i, j + 1), d = vert(i + 1, j + 1)
-                s.tri(a.p, cc.p, b.p, n0: a.n, n1: cc.n, n2: b.n, c0: color, c1: color, c2: color)
-                s.tri(b.p, cc.p, d.p, n0: b.n, n1: cc.n, n2: d.n, c0: color, c1: color, c2: color)
-            }
-        }
     }
 
     /// Flip `n` to the same hemisphere as `ref` (the leaf's two halves wind in

@@ -455,6 +455,14 @@ extension ForestTreeGeometry {
                 let tExit = (-tqb + sqrt(max(0, disc))) / (2 * tqa)
                 if tExit > 0 && tExit < twigLen { twigLen = max(0.02, tExit) }
             }
+            if s.recordBearingSites {
+                let tip = curveTipOffset(length: twigLen, curveAmount: curveAmt, curveAxis: cAxis)
+                let tan = curveTipTangent(length: twigLen, curveAmount: curveAmt, curveAxis: cAxis)
+                let w = twigWorld * SIMD4<Float>(tan.x, tan.y, tan.z, 0)
+                s.bearingSites.append(BearingSite(
+                    tip: xf(twigWorld, tip),
+                    along: safeNormalize(SIMD3<Float>(w.x, w.y, w.z), fallback: twDir)))
+            }
             emitBranchMesh(&s, world: twigWorld, length: twigLen, bottomR: twigR0,
                            topR: twigR1, collarMult: 1.0,
                            radialSegments: lod(6, site.detail),

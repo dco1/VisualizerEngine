@@ -75,16 +75,30 @@ extension ForestTreeGeometry {
         public var needleLit: SIMD3<Float>
     }
 
-    /// Descriptor for a citrus tree's crown fruit (see `TreeLook.fruit`).
+    /// Descriptor for a tree's crown fruit (see `TreeLook.fruit`). How it is hung and varied is
+    /// `ForestTreeGeometry+Fruit`; its body is `ForestTreeGeometry+FruitBody`.
     public struct FruitLook {
-        public var color: SIMD3<Float>   // linear fruit albedo
-        public var radius: Float         // fruit radius in metres (for a ~6.5 m tree)
-        public var elongate: Float       // vertical stretch: 1 = round (orange), >1 = ovoid (lemon)
-        public var count: Int            // how many fruit to scatter through the crown
-        /// Where on the crown they sit. Fruit HANGS in the outer-lower crown; a flower cluster is
-        /// CROWNING — borne on the outside of the upper crown, facing the sky.
+        public var color: SIMD3<Float>   // linear albedo, ripe
+        public var radius: Float         // equatorial radius in metres, life-size
+        public var elongate: Float       // polar ÷ equatorial: <1 flattened (orange), >1 drawn out (lemon)
+        /// How many a crown of `referenceCrownArea` carries in an average year. A bigger crown
+        /// carries more, and each tree's own year moves it (`fruitCount`).
+        public var count: Int
+        /// Where on the crown they sit. Fruit HANGS from twig tips at the leaf surface; a flower
+        /// cluster is CROWNING — borne on the outside of the upper crown, facing the sky.
         public var placement: Placement = .hanging
         public enum Placement { case hanging, crowning }
+        public var form: FruitForm = .orange
+        /// Linear albedo of a fruit that has not coloured yet.
+        public var unripe = srgbToLinear(SIMD3<Float>(0.27, 0.40, 0.09))
+        /// Linear albedo of the calyx and pedicel, and of the shoot where it leaves the twig.
+        public var stem = srgbToLinear(SIMD3<Float>(0.22, 0.31, 0.09))
+        public var shoot = srgbToLinear(SIMD3<Float>(0.30, 0.29, 0.16))
+
+        /// The crown envelope `count` is stated for, m² — a 5 m orange tree's.
+        public static let referenceCrownArea: Float = 30
+        /// The longest shoot a fruit hangs out on, metres.
+        public static let maxShoot: Float = 0.20
     }
 
     public static func look(for sp: Species) -> TreeLook {
@@ -163,8 +177,9 @@ extension ForestTreeGeometry {
                 // Smooth grey-brown citrus bark.
                 bark: srgbToLinear(SIMD3(0.36, 0.32, 0.27)), isBirch: false,
                 species: .orange, leafCurl: 0.26,
-                fruit: FruitLook(color: srgbToLinear(SIMD3(0.95, 0.42, 0.05)),
-                                 radius: 0.046, elongate: 1.0, count: 16))
+                // A sweet orange: 7–8 cm, a touch wider than tall, deep orange when ripe.
+                fruit: FruitLook(color: srgbToLinear(SIMD3(0.90, 0.41, 0.015)),
+                                 radius: 0.038, elongate: 0.94, count: 64, form: .orange))
         case .lemon:
             return TreeLook(
                 trunkHeightFrac: 0.32, flareBase: 1.28, trunkTopMult: 0.86,
@@ -178,9 +193,11 @@ extension ForestTreeGeometry {
                 leaf: srgbToLinear(SIMD3(0.16, 0.30, 0.10)),
                 bark: srgbToLinear(SIMD3(0.40, 0.36, 0.30)), isBirch: false,
                 species: .lemon, leafCurl: 0.26,
-                // Lemon fruit: paler yellow, drawn out into an ovoid (elongate > 1).
-                fruit: FruitLook(color: srgbToLinear(SIMD3(0.92, 0.80, 0.12)),
-                                 radius: 0.041, elongate: 1.38, count: 14))
+                // A lemon: 6 cm across and half as long again, shouldered and nippled, clear
+                // yellow when ripe and a yellower green than an orange before it.
+                fruit: FruitLook(color: srgbToLinear(SIMD3(0.88, 0.73, 0.05)),
+                                 radius: 0.030, elongate: 1.36, count: 56, form: .lemon,
+                                 unripe: srgbToLinear(SIMD3(0.36, 0.47, 0.10))))
         case .elderberry:
             return TreeLook(
                 // Habit: hardly any bole — several stems break almost at the ground into a wide,
@@ -204,7 +221,8 @@ extension ForestTreeGeometry {
                 // channel sitting near an x.5 step flips a byte on the way back
                 // (`testSplitBakeReproducesTheDeferredProductExactly` caught 24 of them).
                 fruit: FruitLook(color: SIMD3(217, 201, 146) / 255,
-                                 radius: 0.11, elongate: 0.34, count: 120, placement: .crowning),
+                                 radius: 0.11, elongate: 0.34, count: 120, placement: .crowning,
+                                 form: .cyme),
                 crownWidthMult: 1.35)
         case .fir:
             // A cut fir as sold for Christmas — dense, deep blue-green, tiered by its whorls.

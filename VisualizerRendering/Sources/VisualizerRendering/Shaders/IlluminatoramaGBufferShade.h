@@ -14,6 +14,7 @@
 //   IlluminatoramaGBufferGround.h   the soil-marker ground
 //   IlluminatoramaGBufferBark.h     species bark + mossy log
 //   IlluminatoramaGBufferSkins.h    vertex-alpha skins (casing, plush)
+//   IlluminatoramaGBufferCitrus.h   vertex-alpha skin: orange / lemon rind
 //   IlluminatoramaGBufferPack.h     GBufferOut + packing (class tag, emission, material, velocity)
 #pragma once
 
@@ -26,6 +27,7 @@
 #include "IlluminatoramaGBufferGround.h"
 #include "IlluminatoramaGBufferBark.h"
 #include "IlluminatoramaGBufferSkins.h"
+#include "IlluminatoramaGBufferCitrus.h"
 #include "IlluminatoramaGBufferPack.h"
 using namespace metal;
 
@@ -101,6 +103,7 @@ static inline GBufferOut illumiGBufferShade(
     illumiSurfaceGround(in, inst, n, albedo, roughness);
     illumiSurfaceBark(in, inst, n, albedo, roughness);
     illumiSurfaceSkins(in, n, roughness);
+    illumiSurfaceCitrus(in, frame.cameraWorldPos, n, albedo, roughness);
 
     return illumiGBufferPack(in, inst, frame, imap, n, albedo, metallic, roughness, matUV, duvdx, duvdy,
                              albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,

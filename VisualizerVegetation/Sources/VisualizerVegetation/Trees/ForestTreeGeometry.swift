@@ -125,6 +125,16 @@ public enum ForestTreeGeometry {
         /// and `bakeBranchWind()` writes the limb records the renderer's limb wind reads.
         public var branchWind: Bool = false
         public var limbs: [Limb] = []
+        /// The tips of the terminal twigs of the tree being grown — where its fruit can hang
+        /// (`ForestTreeGeometry+Fruit`). Recorded only for a tree that bears fruit, and it costs
+        /// no random draw, so every other tree bakes exactly as it did.
+        public var recordBearingSites = false
+        public var bearingSites: [BearingSite] = []
+        /// Every fruit hung so far, as planned — what a test measures.
+        public var fruit: [FruitInstance] = []
+        /// The card ids of fruit bodies. A fruit rides the leaf draw but is a SOLID: a bake that
+        /// tags leaves as translucent must leave these opaque.
+        public var fruitCards: Set<Int32> = []
         // ── Wood centerline skeleton for RT curve primitives (#60 item 7 2c) ─
         // When `captureCurves` is on (the real Forest build; off for AssetLab's
         // single-tree lab), `emitTrunkMesh` + `emitBranchMesh` append one strand
