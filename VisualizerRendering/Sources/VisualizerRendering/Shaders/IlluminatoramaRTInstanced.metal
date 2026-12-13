@@ -1330,15 +1330,14 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
     s.wSum = wSum;
     if (wSum > 0.0) {
         float2 sel = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
-        // NOTE (DH-1891): this scalar shadows the vertex's lobe-pick probabilities (`s.pick`), and the stack
-        // MIS below passes IT — splatted to a float3 — as the mixture's pick weights. Kept bit-for-bit here
-        // (this commit is a refactor); the fix changes the picture and is its own ticket.
-        float pick = sel.x * wSum, acc = 0.0, pj = 0.0;
+        // `pickU` (not `pick`): DH-1891 — a scalar named `pick` here shadowed the vertex's lobe-pick
+        // probabilities, so the stack MIS below weighted the window NEE against a random number.
+        float pickU = sel.x * wSum, acc = 0.0, pj = 0.0;
         uint j = portalCount;
         for (uint i = 0u; i < portalCount; ++i) {
             float w = (i < kPathPortalCache) ? wCache[i] : pathPortalWeightAt(sec.areaLights[i], P, N, layerBits, c.lightSampling);
             acc += w;
-            if (w > 0.0 && (pick < acc || i + 1u == portalCount)) { j = i; pj = w / wSum; break; }
+            if (w > 0.0 && (pickU < acc || i + 1u == portalCount)) { j = i; pj = w / wSum; break; }
         }
         if (j < portalCount && pj > 0.0) {
             RTAreaLight al = sec.areaLights[j];
@@ -1363,7 +1362,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                         // DH-1363 inc. 2b — the whole stack's view of the window, MIS'd against the
                         // continuation's MIXTURE density (the crossing below uses the same density).
                         float pMix;
-                        float3 fT = pathStackEval(s.st, N, d, float3(pick), pMix);      // π·f_total (see DH-1891)
+                        float3 fT = pathStackEval(s.st, N, d, s.pick, pMix);      // π·f_total
                         float pL = pj * pdfW;
                         float misW = (pL * pL) / max(pL * pL + pMix * pMix, 1e-30);
                         Lv += Lo * tPane * cosR * misW * fT / (M_PI_F * pL);
@@ -1864,12 +1863,12 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         }
         if (wSum > 0.0) {
             float2 sel = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
-            float pick = sel.x * wSum, acc = 0.0, pj = 0.0;
+            float pickU = sel.x * wSum, acc = 0.0, pj = 0.0;   // not `pick`: DH-1891
             uint j = portalCount;
             for (uint i = 0u; i < portalCount; ++i) {
                 float w = (i < kPathPortalCache) ? wCache[i] : pathPortalWeightAt(sec.areaLights[i], P, N, layerBits, lightSampling);
                 acc += w;
-                if (w > 0.0 && (pick < acc || i + 1u == portalCount)) { j = i; pj = w / wSum; break; }
+                if (w > 0.0 && (pickU < acc || i + 1u == portalCount)) { j = i; pj = w / wSum; break; }
             }
             if (j < portalCount && pj > 0.0) {
                 RTAreaLight al = sec.areaLights[j];
