@@ -54,7 +54,7 @@ import VisualizerCore
 @MainActor
 public final class VolumetricCloudRenderer {
 
-    private static let log = Logger(subsystem: AppLog.subsystem, category: "VolumetricCloudRenderer")
+    static let log = Logger(subsystem: AppLog.subsystem, category: "VolumetricCloudRenderer")
 
     // ── Public API ──────────────────────────────────────────────────
 
@@ -616,6 +616,19 @@ public final class VolumetricCloudRenderer {
         /// the hairline texture is gone and the veil is broad feathered sheets — what thin cirrus
         /// looks like from the ground at a normal lens, where single fibres do not resolve.
         public var cirrusSoftness: Float = 0
+        /// SCULPTED CUMULUS (Daydream DH-1893): with `cloudModel == .cumulus`, build the deck from
+        /// authored puff hierarchies baked into camera-centred distance + light volumes (Cloud Lab's
+        /// architecture) instead of thresholding noise at every sample. Off = the procedural deck.
+        public var cumulusSculpted = false
+        /// The world cell one cumulus may occupy (m); 0 = 0.36 / horizontalScale (~1.3 km for Scattered).
+        public var sculptCellMeters: Float = 0
+        /// Edge outside (m), edge inside (m), surface-detail amplitude (m), macro-billow amplitude (m).
+        public var sculptShape = SIMD4<Float>(3, 10, 22, 90)
+        /// The sculpted deck's extinction as a multiple of `density` (which is tuned for the
+        /// procedural deck's soft threshold ramp).
+        public var sculptExtinction: Float = 2.5
+        /// Cloud size scale, lit-neighbour (indirect) gain, open-sky exponent, open-air-below exponent.
+        public var sculptTune = SIMD4<Float>(1, 0.2, 2.2, 1.8)
 
         // ── Lava-lamp sky (opt-in) ───────────────────────────────────────
         /// Replace the atmosphere with a lava lamp: metaball wax rising over a glowing gradient,
@@ -768,6 +781,7 @@ public final class VolumetricCloudRenderer {
     /// in-view pass, which shares the queue). Only the host PREFIX is copied, so the prepass's
     /// results are never clobbered by the next frame's upload.
     private func upload(_ uniforms: SkyUniforms, params: Params) {
+        configureSculpt(params)
         var u = uniforms
         withUnsafeBytes(of: &u) { raw in
             uniformsBuffer.contents().copyMemory(from: raw.baseAddress!, byteCount: SkyUniforms.hostPrefixLength)
@@ -906,6 +920,7 @@ public final class VolumetricCloudRenderer {
         enc.setTexture(target, index: 0)
         enc.setTexture(noiseVolume.texture, index: 1)
         if let od { enc.setTexture(od, index: 2) }
+        if od != nil { bindSculptForDome(enc) }
         enc.setBuffer(uniformsBuffer, offset: 0, index: 0)
         // Burst lights — fallback zero buffer when the host set none, so the
         // binding is always valid (count 0 → kernel never reads it).
@@ -1023,6 +1038,7 @@ public final class VolumetricCloudRenderer {
         enc.setTexture(outputTexture, index: 0)
         enc.setTexture(noiseVolume.texture, index: 1)
         if let od { enc.setTexture(od, index: 2) }
+        if od != nil { bindSculptForDome(enc) }
         enc.setBuffer(uniformsBuffer, offset: 0, index: 0)
         enc.setBuffer(burstLights ?? fallbackLightBuffer, offset: 0, index: 1)
         if readsAtmosphereLUT(pipeline) { enc.setBuffer(uniformsBuffer, offset: Self.atmosphereLUTOffset, index: 2) }
@@ -1233,7 +1249,8 @@ public final class VolumetricCloudRenderer {
             Self.log.error("volSkyCumulusSunOD unavailable — cumulus sun shadows are wrong")
             return noiseVolume.texture
         }
-        if sweep { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) }
+        // The sculpted deck reads its own light volume, baked here instead of the sweep (DH-1893).
+        if sweep { if sculpt.enabled { encodeSculptBake(into: cmd) } else { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) } }
         return tex
     }
 
@@ -1374,7 +1391,7 @@ public final class VolumetricCloudRenderer {
     private let commandQueue: MTLCommandQueue
     let pipelineCache: SimPipelineCache
     private let pipeline: MTLComputePipelineState?
-    private let uniformsBuffer: MTLBuffer
+    let uniformsBuffer: MTLBuffer
     private let cloudLightPipeline: MTLComputePipelineState?
     /// Inputs of the last `volSkyCloudLight` dispatch (nil = never / flag off).
     private var lastCloudLightInputs: [Float]?
@@ -1387,7 +1404,9 @@ public final class VolumetricCloudRenderer {
     /// Baked 3D noise volume sampled by the kernel at every march step.
     /// Replaces the inline fbm4 + worley3 calls of the V1 kernel — the
     /// dominant speedup over the original implementation.
-    private let noiseVolume: NoiseVolume
+    let noiseVolume: NoiseVolume
+    /// The sculpted cumulus deck's volumes and bake (DH-1893, `VolumetricCloudRenderer+Sculpt.swift`).
+    let sculpt = CloudSculptState()
 
     /// In-flight cap for the dome dispatch. Without this, a saturated
     /// MTLCommandQueue blocks the main thread on `makeCommandBuffer()`
@@ -1433,7 +1452,11 @@ public final class VolumetricCloudRenderer {
         var u = uniforms
         let q = max(domeCameraQuantum, 1e-3)
         u.cameraPos = SIMD4<Float>((SIMD3<Float>(u.cameraPos.x, u.cameraPos.y, u.cameraPos.z) / q).rounded(.toNearestOrEven) * q, 0)
-        return withUnsafeBytes(of: &u) { Array($0.prefix(SkyUniforms.hostPrefixLength)) }
+        var key = withUnsafeBytes(of: &u) { Array($0.prefix(SkyUniforms.hostPrefixLength)) }
+        // The sculpted deck's own settings re-bake the dome too (DH-1893).
+        var h = sculpt.enabled ? sculpt.host : CloudSculptParamsHost()
+        withUnsafeBytes(of: &h) { key.append(contentsOf: $0) }
+        return key
     }
 
     // ── Sky radiance probes (opt-in; VolumetricCloudRenderer+RadianceProbe.swift) ──
@@ -1565,8 +1588,11 @@ struct SkyUniforms {
                                         params.cloudTopY,
                                         params.horizontalScale,
                                         params.anvil)
+        // The sculpted deck's surfaces are real edges, not a threshold ramp: it takes real
+        // cumulus extinction (DH-1893), `sculptExtinction` × the procedural deck's density.
+        let sculpted = params.cumulusSculpted && params.cloudModel == .cumulus
         self.cloudShape  = SIMD4<Float>(params.coverage,
-                                        params.density,
+                                        params.density * (sculpted ? params.sculptExtinction : 1),
                                         params.erosion,
                                         params.ambient)
         self.windTime    = SIMD4<Float>(wind.x, wind.y, params.windSpeed, time)

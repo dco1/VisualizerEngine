@@ -278,6 +278,8 @@ final class SkyKnobs {
     /// Baked noise volume + packed SkyUniforms + burst-light buffer, supplied by
     /// the scene's `VolumetricCloudRenderer` (reused, not re-packed).
     var cloudNoiseTexture: MTLTexture?
+    /// The sculpted cumulus deck's volumes (DH-1893, `VolumetricCloudRenderer.sculptBindings`); nil = procedural.
+    var cloudSculpt: CloudSculptBindings?
     var cloudSkyUniforms: MTLBuffer?
     var cloudBurstLights: MTLBuffer?
 }

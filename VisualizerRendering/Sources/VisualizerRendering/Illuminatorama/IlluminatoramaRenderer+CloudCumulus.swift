@@ -197,6 +197,7 @@ extension IlluminatoramaRenderer {
                 enc.setTexture(gbs.depthTexture, index: 2)
                 enc.setTexture(dome, index: 3)
                 enc.setBuffer(skyU, offset: 0, index: 0)
+                CloudSculptBindings.bind(cloudSculpt, to: enc, textureBase: 4, bufferIndex: 4, fallback: noise)
                 enc.setBytes(&u, length: MemoryLayout<CumulusInViewUniforms>.stride, index: 1)
                 enc.setBuffer(skyU, offset: ms ? VolumetricCloudRenderer.atmosphereLUTOffset : 0, index: 2)
                 dispatch(enc, pipeline: march, width: (AW + n - 1) / n, height: (AH + n - 1) / n)

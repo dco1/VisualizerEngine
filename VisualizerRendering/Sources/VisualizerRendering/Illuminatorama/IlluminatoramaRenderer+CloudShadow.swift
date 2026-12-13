@@ -177,6 +177,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(skyU, offset: 0, index: 1)
         enc.setBytes(&cfg, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
         enc.setTexture(noise, index: 0)
+        CloudSculptBindings.bind(cloudSculpt, to: enc, textureBase: 1, bufferIndex: 3, fallback: noise)
         dispatch(enc, pipeline: pipe, width: res, height: res)
         enc.endEncoding()
         st.current = next

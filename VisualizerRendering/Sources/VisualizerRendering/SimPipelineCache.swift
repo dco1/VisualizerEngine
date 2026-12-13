@@ -54,6 +54,21 @@ public final class SimPipelineCache {
 
     private var states: [Key: MTLComputePipelineState] = [:]
     private var libraries: [ObjectIdentifier: MTLLibrary] = [:]
+    private var overrideLibraries: [ObjectIdentifier: MTLLibrary] = [:]
+
+    /// TEST HOOK: functions found in `lib` take precedence over the package's metallib for
+    /// `device` (`swift test` ships no freshly compiled metallib — a test compiles the working
+    /// tree's shader with `MetalSourceLoader` and installs it here). Clears memoised pipelines.
+    public func installOverrideLibrary(_ lib: MTLLibrary, for device: MTLDevice) {
+        overrideLibraries[ObjectIdentifier(device)] = lib
+        states = states.filter { $0.key.device != ObjectIdentifier(device) }
+    }
+
+    /// TEST HOOK: undo `installOverrideLibrary` (the package's metallib serves `device` again).
+    public func removeOverrideLibrary(for device: MTLDevice) {
+        guard overrideLibraries.removeValue(forKey: ObjectIdentifier(device)) != nil else { return }
+        states = states.filter { $0.key.device != ObjectIdentifier(device) }
+    }
 
     /// The default Metal library shipped with this package
     /// (`device.makeDefaultLibrary(bundle: Bundle.module)`), cached per device.
@@ -90,8 +105,9 @@ public final class SimPipelineCache {
                               device: MTLDevice) -> MTLComputePipelineState? {
         let key = Key(device: ObjectIdentifier(device), name: name)
         if let s = states[key] { return s }
+        let overrideFn = overrideLibraries[ObjectIdentifier(device)]?.makeFunction(name: name)
         guard let lib = library(for: device) else { return nil }
-        guard let fn = lib.makeFunction(name: name) else {
+        guard let fn = overrideFn ?? lib.makeFunction(name: name) else {
             Self.log.error("Missing Metal function: \(name)")
             return nil
         }

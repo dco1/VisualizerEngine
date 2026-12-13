@@ -83,6 +83,7 @@ extension IlluminatoramaRenderer {
     public var fieldSinkProgress: Float { get { kSky.fieldSinkProgress } set { kSky.fieldSinkProgress = newValue } _modify { yield &kSky.fieldSinkProgress } }
     public var inViewCloudsResolutionScale: Float { get { kSky.inViewCloudsResolutionScale } set { kSky.inViewCloudsResolutionScale = newValue } _modify { yield &kSky.inViewCloudsResolutionScale } }
     public var cloudNoiseTexture: MTLTexture? { get { kSky.cloudNoiseTexture } set { kSky.cloudNoiseTexture = newValue } _modify { yield &kSky.cloudNoiseTexture } }
+    public var cloudSculpt: CloudSculptBindings? { get { kSky.cloudSculpt } set { kSky.cloudSculpt = newValue } _modify { yield &kSky.cloudSculpt } }
     public var cloudSkyUniforms: MTLBuffer? { get { kSky.cloudSkyUniforms } set { kSky.cloudSkyUniforms = newValue } _modify { yield &kSky.cloudSkyUniforms } }
     public var cloudBurstLights: MTLBuffer? { get { kSky.cloudBurstLights } set { kSky.cloudBurstLights = newValue } _modify { yield &kSky.cloudBurstLights } }
 }

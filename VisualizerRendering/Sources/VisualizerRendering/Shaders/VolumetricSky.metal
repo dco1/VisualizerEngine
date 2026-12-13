@@ -2772,11 +2772,36 @@ struct CumulusLightIn {
     float3 ambCol; float ambient;
     float gF, gB, absK, msStrength;
 };
+// The two-hemisphere sky fill of a cumulus sample, shared by the procedural and the sculpted deck
+// (DH-1893). `vis` = open sky above (0…1), `fillFloor` = the shade's floor from the open air below.
+inline float3 cumulusFill(float3 pos, thread const CumulusLightIn &L, float vis, float fillFloor,
+                          constant SkyUniforms &u) {
+    float hh = saturate((pos.y - u.cloudSlab.x) / max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f));
+    // TWO-HEMISPHERE FILL (Hillaire 2016 p35-36; Bouthors 2008 p7): a crown and an exposed flank
+    // are lit by the sky ABOVE (blue), a base by the whole surround (sky mean + ground). The
+    // fill keeps its luminance and takes the upper sky's HUE with height and exposure, so a
+    // low sun gives warm lit faces and blue-grey shade instead of one cream.
+    float3 ambCol = L.ambCol;
+    if (u.skyGrade.z > 0.5f) {
+        float3 up = float3(u.cloudLitSun.w, u.cloudLitAmbient.w, u.cloudLitGround.w);
+        float  lumA = dot(ambCol, float3(0.2126f, 0.7152f, 0.0722f));
+        float  lumU = max(dot(up, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
+        // Under a deck that covers the sky, what surrounds a cloud is other cloud, not blue sky:
+        // the fill goes neutral with coverage cubed (0.42 -> 7 %, 0.96 -> 88 %). Without it an
+        // overcast deck read slate-blue unless the host's grey lever was on (DH-1873).
+        float  cv = saturate(u.cloudShape.x);
+        float  grey = max(clamp(u.skyZenith.w, 0.0f, 1.0f), cv * cv * cv);
+        ambCol = mix(ambCol, up * (lumA / lumU), mix(0.45f, 1.0f, hh) * (1.0f - grey));
+        ambCol = mix(ambCol, float3(lumA), cv * cv * cv);
+    }
+    return ambCol * L.ambient * mix(0.42f, 1.25f, hh * hh * (3.0f - 2.0f * hh)) * mix(fillFloor, 1.0f, vis);   // base 0.45 -> 0.62: bases measured 0.45x clear sky at 3 pm, real ones 0.6x+ (DH-1871)
+}
+
 inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, float lightSteps,
                                  bool fine, bool fineProbe, float hd, float jit, constant SkyUniforms &u,
                                  texture3d<float, access::sample> noiseVol,
                                  bool useOD, texture3d<float, access::sample> odVol) {
-    float baseY = u.cloudSlab.x, thickness = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
+    float thickness = max(u.cloudSlab.y - u.cloudSlab.x, 1e-3f);
     float3 c = float3(0.0f);
     // This sample's column, once: the light marches' warp, and the whole of the five probes'.
     float2 warp = cumulusWarp(pos, u, noiseVol);
@@ -2808,7 +2833,6 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
     // the sample — a two-tap probe straight up. The height ramp alone lit every flank of a
     // cloud with one value (the flat grey interiors); the probe puts the folds between billows
     // in their own shade and leaves the exposed crowns bright.
-    float hh = saturate((pos.y - baseY) / thickness);
     // `fineProbe`: the in-view pass's single lite tap; the dome keeps its two full-field taps even
     // when it runs the fine light march (DH-1871) — the probe sets how grey an overcast underside
     // reads, and the dome's is the calibrated one.
@@ -2833,26 +2857,34 @@ inline float3 cumulusSampleLight(float3 pos, thread const CumulusLightIn &L, flo
           + cumulusDensityC(pos - float3(0.0f, 0.07f * thickness, 0.0f), warp, column, u, noiseVol, -1.0f) * (0.06f * thickness);
     float visDn = exp(-dn * u.cloudShape.y * 0.4f * L.absK * 0.6f);
     float fillFloor = 0.12f + 0.40f * visDn;
-    // TWO-HEMISPHERE FILL (Hillaire 2016 p35-36; Bouthors 2008 p7): a crown and an exposed flank
-    // are lit by the sky ABOVE (blue), a base by the whole surround (sky mean + ground). The
-    // fill keeps its luminance and takes the upper sky's HUE with height and exposure, so a
-    // low sun gives warm lit faces and blue-grey shade instead of one cream.
-    float3 ambCol = L.ambCol;
-    if (u.skyGrade.z > 0.5f) {
-        float3 up = float3(u.cloudLitSun.w, u.cloudLitAmbient.w, u.cloudLitGround.w);
-        float  lumA = dot(ambCol, float3(0.2126f, 0.7152f, 0.0722f));
-        float  lumU = max(dot(up, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
-        // Under a deck that covers the sky, what surrounds a cloud is other cloud, not blue sky:
-        // the fill goes neutral with coverage cubed (0.42 -> 7 %, 0.96 -> 88 %). Without it an
-        // overcast deck read slate-blue unless the host's grey lever was on (DH-1873).
-        float  cv = saturate(u.cloudShape.x);
-        float  grey = max(clamp(u.skyZenith.w, 0.0f, 1.0f), cv * cv * cv);
-        ambCol = mix(ambCol, up * (lumA / lumU), mix(0.45f, 1.0f, hh) * (1.0f - grey));
-        ambCol = mix(ambCol, float3(lumA), cv * cv * cv);
-    }
-    c += ambCol * L.ambient * mix(0.42f, 1.25f, hh * hh * (3.0f - 2.0f * hh)) * mix(fillFloor, 1.0f, vis);   // base 0.45 -> 0.62: bases measured 0.45x clear sky at 3 pm, real ones 0.6x+ (DH-1871)
+    return c + cumulusFill(pos, L, vis, fillFloor, u);
+}
+
+// ── Sculpted cumulus (DH-1893): baked puff field + light volumes ──────────────────────────
+#include "CloudSculpt.h"
+#include "CloudSculptBake.h"
+
+// A legacy dome kernel's stand-in (never read: the legacy body never touches the deck's sculpt).
+inline CloudSculpt sculptNone(texture3d<float, access::sample> t, constant SkyUniforms &u) {
+    CloudSculpt c; c.field0 = t; c.field1 = t; c.field2 = t; c.light0 = t; c.light1 = t; c.light2 = t;
+    c.p = reinterpret_cast<constant CloudSculptParams*>(&u);
     return c;
 }
+inline float cumulusDensityS(float3 pos, constant SkyUniforms &u, texture3d<float, access::sample> noiseVol,
+                             float hd, thread const CloudSculpt &cs) {
+    return sculptOn(cs) ? sculptDensity(pos, hd, u, noiseVol, cs) : cumulusDensityHD(pos, u, noiseVol, hd);
+}
+#define SCULPT_DOME_ARGS \
+    texture3d<float, access::sample> sf0 [[texture(3)]], texture3d<float, access::sample> sf1 [[texture(4)]], \
+    texture3d<float, access::sample> sf2 [[texture(5)]], texture3d<float, access::sample> sl0 [[texture(6)]], \
+    texture3d<float, access::sample> sl1 [[texture(7)]], texture3d<float, access::sample> sl2 [[texture(8)]], \
+    constant CloudSculptParams &sculptP [[buffer(4)]],
+#define SCULPT_INVIEW_ARGS \
+    texture3d<float, access::sample> sf0 [[texture(4)]], texture3d<float, access::sample> sf1 [[texture(5)]], \
+    texture3d<float, access::sample> sf2 [[texture(6)]], texture3d<float, access::sample> sl0 [[texture(7)]], \
+    texture3d<float, access::sample> sl1 [[texture(8)]], texture3d<float, access::sample> sl2 [[texture(9)]], \
+    constant CloudSculptParams &sculptP [[buffer(4)]],
+#define SCULPT_MAKE CloudSculpt{sf0, sf1, sf2, sl0, sl1, sl2, &sculptP}
 
 // Optical depth from a march position TOWARD a finite point light (a burst /
 // shell head), so the burst's in-scatter can be occluded by the cloud between
@@ -2991,6 +3023,7 @@ template <bool kMS, typename M, bool kCumulus = false>
 inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                              texture3d<float, access::sample> noiseVol,
                              texture3d<float, access::sample> sunOD,   // cumulus kernels: the sun optical-depth cache; the others pass noiseVol and never read it
+                             thread const CloudSculpt &cs,             // cumulus kernels: the sculpted deck (DH-1893); the others pass sculptNone
                              constant SkyUniforms &u,
                              device const VSBurstLight* burstLights,
                              device const float4* skyLUT,
@@ -3223,7 +3256,7 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
         // is ~0.18°, 6–16 m at 2–5 km, and the octave's cells are tens of metres — resolvable up
         // close, pure aliasing far away, so it fades out with range.
         float domeHD = 1.0f - smoothstep(2500.0f, 8000.0f, length(pos - ro));
-        float dRaw = kCumulus ? cumulusDensityHD(pos, u, noiseVol, domeHD) : cloudDensity(pos, u, noiseVol);
+        float dRaw = kCumulus ? cumulusDensityS(pos, u, noiseVol, domeHD, cs) : cloudDensity(pos, u, noiseVol);
         if (kCumulus) {
             // ENTRY REFINEMENT (Daydream DH-1871): the dome takes one unjittered sample train per
             // texel, so where a ray first met a cloud was quantized to the step (20-150 m) and the
@@ -3235,10 +3268,10 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                 float3 lo = pos - step, hi = pos;
                 for (int b = 0; b < 3; ++b) {
                     float3 mid = 0.5f * (lo + hi);
-                    if (cumulusDensityHD(mid, u, noiseVol, domeHD) > 0.0f) hi = mid; else lo = mid;
+                    if (cumulusDensityS(mid, u, noiseVol, domeHD, cs) > 0.0f) hi = mid; else lo = mid;
                 }
                 pos = hi + step * 0.5f;
-                dRaw = cumulusDensityHD(pos, u, noiseVol, domeHD);
+                dRaw = cumulusDensityS(pos, u, noiseVol, domeHD, cs);
             }
             wasEmpty = dRaw <= 0.0f;
         }
@@ -3281,7 +3314,8 @@ inline void volSkyRenderImpl(texture2d<float, access::write>  outTex,
                 // light value. The dome is baked only when the sky changes, so it can afford the
                 // short first segments and the subdivided tail. No jitter: a dome texel is one
                 // sample, and a hashed offset printed as grain (measured).
-                sunContrib = cumulusSampleLight(pos, li, lightSteps, true, false, domeHD, 0.5f, u, noiseVol, sunODOK, sunOD);
+                sunContrib = sculptOn(cs) ? sculptSampleLight(pos, li, domeHD, 0.5f, u, noiseVol, cs)
+                                          : cumulusSampleLight(pos, li, lightSteps, true, false, domeHD, 0.5f, u, noiseVol, sunODOK, sunOD);
             } else {
                 // Powder — darken the lit side of dense regions so the cumulus
                 // silhouette pops against the sky (Schneider).
@@ -3496,7 +3530,7 @@ kernel void volSkyRender(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     // Never dereferenced when kMS is false: any valid pointer stands in for the LUT.
-    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), gid, NishitaMieBuiltin());
 }
 
@@ -3509,7 +3543,7 @@ kernel void volSkyRenderMS(
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, gid, NishitaMieBuiltin());
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights, skyLUT, gid, NishitaMieBuiltin());
 }
 
 // The same two with the host's aerosol as the Mie medium (`Params.atmosphereAerosol`; the renderer
@@ -3521,7 +3555,7 @@ kernel void volSkyRenderAerosol(
     device const VSBurstLight* burstLights       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), gid,
                             NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
@@ -3534,7 +3568,7 @@ kernel void volSkyRenderMSAerosol(
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, gid,
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights, skyLUT, gid,
                            NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -3545,46 +3579,50 @@ kernel void volSkyRenderCumulus(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), gid, NishitaMieBuiltin());
 }
 kernel void volSkyRenderCumulusMS(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, gid,
+    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights, skyLUT, gid,
                                                     NishitaMieBuiltin());
 }
 kernel void volSkyRenderCumulusAerosol(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), gid, NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 kernel void volSkyRenderCumulusMSAerosol(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
-    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, gid,
+    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights, skyLUT, gid,
                                                     NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -3602,7 +3640,7 @@ kernel void volSkyRenderTile(
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
     // Never dereferenced when kMS is false: any valid pointer stands in for the LUT.
-    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), tgid, NishitaMieBuiltin());
 }
 
@@ -3617,7 +3655,7 @@ kernel void volSkyRenderMSTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, tgid, NishitaMieBuiltin());
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights, skyLUT, tgid, NishitaMieBuiltin());
 }
 
 kernel void volSkyRenderAerosolTile(
@@ -3629,7 +3667,7 @@ kernel void volSkyRenderAerosolTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, u, burstLights,
+    volSkyRenderImpl<false>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights,
                             reinterpret_cast<device const float4*>(burstLights), tgid,
                             NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
@@ -3644,7 +3682,7 @@ kernel void volSkyRenderMSAerosolTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, u, burstLights, skyLUT, tgid,
+    volSkyRenderImpl<true>(outTex, noiseVol, noiseVol, sculptNone(noiseVol, u), u, burstLights, skyLUT, tgid,
                            NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -3652,13 +3690,14 @@ kernel void volSkyRenderCumulusTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     constant uint &rowOffset                     [[buffer(3)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), tgid, NishitaMieBuiltin());
 }
 
@@ -3666,6 +3705,7 @@ kernel void volSkyRenderCumulusMSTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
@@ -3673,7 +3713,7 @@ kernel void volSkyRenderCumulusMSTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, tgid,
+    volSkyRenderImpl<true, NishitaMieBuiltin, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights, skyLUT, tgid,
                                                     NishitaMieBuiltin());
 }
 
@@ -3681,13 +3721,14 @@ kernel void volSkyRenderCumulusAerosolTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     constant uint &rowOffset                     [[buffer(3)]],
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights,
+    volSkyRenderImpl<false, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights,
         reinterpret_cast<device const float4*>(burstLights), tgid, NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -3695,6 +3736,7 @@ kernel void volSkyRenderCumulusMSAerosolTile(
     texture2d<float, access::write>  outTex      [[texture(0)]],
     texture3d<float, access::sample> noiseVol    [[texture(1)]],
     texture3d<float, access::sample> sunOD       [[texture(2)]],
+    SCULPT_DOME_ARGS
     constant SkyUniforms &u                      [[buffer(0)]],
     device const VSBurstLight* burstLights       [[buffer(1)]],
     device const float4* skyLUT                  [[buffer(2)]],
@@ -3702,7 +3744,7 @@ kernel void volSkyRenderCumulusMSAerosolTile(
     uint2 gid                                    [[thread_position_in_grid]]
 ) {
     const uint2 tgid = uint2(gid.x, gid.y + rowOffset);
-    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, u, burstLights, skyLUT, tgid,
+    volSkyRenderImpl<true, NishitaMieAerosol, true>(outTex, noiseVol, sunOD, SCULPT_MAKE, u, burstLights, skyLUT, tgid,
                                                     NishitaMieAerosol(u.aerosolA, u.aerosolB));
 }
 
@@ -4200,6 +4242,7 @@ inline void illumiCumulusInViewImpl(texture2d<float, access::read_write> accum,
                                     texture3d<float, access::sample>     noiseVol,
                                     depth2d<float,   access::read>       gDepth,
                                     texture2d<float, access::sample>     dome,
+                                    thread const CloudSculpt &cs,
                                     constant SkyUniforms &u,
                                     constant CumulusInViewUniforms &cv,
                                     device const float4* skyLUT,
@@ -4300,7 +4343,7 @@ inline void illumiCumulusInViewImpl(texture2d<float, access::read_write> accum,
             // Detail LOD by footprint: the ~4 m octave while a texel spans < ~6 m, the ~1.5 m one
             // while it spans < ~2 m — finer than the texel only aliases.
             float hd = detail * (saturate(2.0f - foot / 6.0f) + saturate(2.0f - foot / 2.0f)) * 0.5f;
-            float density = cumulusDensityHD(pos, u, noiseVol, hd) * densityScale;
+            float density = cumulusDensityS(pos, u, noiseVol, hd, cs) * densityScale;
             if (u.cloudField.w > 0.0f)
                 density *= 1.0f - smoothstep(u.cloudField.z, u.cloudField.w, length(pos.xz - u.cloudField.xy));
             if (density > 1e-6f) {
@@ -4310,8 +4353,9 @@ inline void illumiCumulusInViewImpl(texture2d<float, access::read_write> accum,
                     continue;
                 }
                 empty = 0;
-                float3 L = cumulusSampleLight(pos, li, lightSteps, true, true, min(hd, 1.0f),
-                                              fract(lj + float(i) * 0.7548777f), u, noiseVol, false, noiseVol);
+                float jl = fract(lj + float(i) * 0.7548777f);
+                float3 L = sculptOn(cs) ? sculptSampleLight(pos, li, min(hd, 1.0f), jl, u, noiseVol, cs)
+                                        : cumulusSampleLight(pos, li, lightSteps, true, true, min(hd, 1.0f), jl, u, noiseVol, false, noiseVol);
                 float stepTrans = exp(-density * dt * absK * 0.4f);
                 float wgt = trans * (1.0f - stepTrans);
                 hitDist += wgt * tc; hitW += wgt;
@@ -4346,8 +4390,9 @@ kernel void NAME(texture2d<float, access::read_write> accum   [[texture(0)]],   
                  constant SkyUniforms &u                      [[buffer(0)]],                   \
                  constant CumulusInViewUniforms &cv           [[buffer(1)]],                   \
                  device const float4* skyLUT                  [[buffer(2)]],                   \
+                 SCULPT_INVIEW_ARGS                                                            \
                  uint2 gid                                    [[thread_position_in_grid]]) {   \
-    illumiCumulusInViewImpl<MS>(accum, noiseVol, gDepth, dome, u, cv, skyLUT, gid, MEDIUM);      \
+    illumiCumulusInViewImpl<MS>(accum, noiseVol, gDepth, dome, SCULPT_MAKE, u, cv, skyLUT, gid, MEDIUM);      \
 }
 CUMULUS_INVIEW_KERNEL(illumi_cumulus_inview, false, NishitaMieBuiltin())
 CUMULUS_INVIEW_KERNEL(illumi_cumulus_inview_ms, true, NishitaMieBuiltin())
@@ -4490,7 +4535,12 @@ kernel void volSkyCloudShadowMap(device float* cs                       [[buffer
                                  constant SkyUniforms &u                [[buffer(1)]],
                                  constant uint4 &cfg                    [[buffer(2)]],   // x = march steps
                                  texture3d<float, access::sample> noiseVol [[texture(0)]],
+                                 texture3d<float, access::sample> sf0 [[texture(1)]], texture3d<float, access::sample> sf1 [[texture(2)]],
+                                 texture3d<float, access::sample> sf2 [[texture(3)]], texture3d<float, access::sample> sl0 [[texture(4)]],
+                                 texture3d<float, access::sample> sl1 [[texture(5)]], texture3d<float, access::sample> sl2 [[texture(6)]],
+                                 constant CloudSculptParams &sculptP    [[buffer(3)]],   // the sculpted deck (DH-1893); grid.w 0 = procedural
                                  uint2 gid                              [[thread_position_in_grid]]) {
+    const CloudSculpt deck = SCULPT_MAKE;
     uint res = uint(cs[4]);
     if (gid.x >= res || gid.y >= res) return;
     uint idx = 8u + gid.y * res + gid.x;
@@ -4511,7 +4561,7 @@ kernel void volSkyCloudShadowMap(device float* cs                       [[buffer
     float od = 0.0f;
     for (int i = 0; i < steps; ++i) {
         float3 pos = o + L * (t0 + (float(i) + 0.5f) * dt);
-        float d = cumulusDensityHD(pos, u, noiseVol, 0.0f) * densityScale;
+        float d = cumulusDensityS(pos, u, noiseVol, 0.0f, deck) * densityScale;
         if (u.cloudField.w > 0.0f)
             d *= 1.0f - smoothstep(u.cloudField.z, u.cloudField.w, length(pos.xz - u.cloudField.xy));
         od += d * dt;
