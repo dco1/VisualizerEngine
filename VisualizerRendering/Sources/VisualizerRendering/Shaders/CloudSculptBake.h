@@ -328,11 +328,12 @@ kernel void cloudSculptLight(texture3d<float, access::write> light [[texture(0)]
     float3 Ld = sp.lightDir.xyz;
     float sig = u.cloudShape.y * 0.4f * max(0.05f, u.lighting.z);
     // Toward the light: steps growing ×1.32 that read ever wider mips — a cone, band-limited.
-    // Capped at ~4 km and read at a QUARTER of the step's footprint: a cone through mips averages the
+    // Capped at 1.2 km and read at a QUARTER of the step's footprint: a cone through mips averages the
     // deck's gaps and clouds into one even fog, and the transmittance of an average is far below
-    // the average transmittance (a 28 km cone at golden hour put every cloud in shadow).
+    // the average transmittance (a 28 km cone at golden hour put every cloud in shadow; 4 km still
+    // greyed the sun-facing flanks at a 6° sun). A high sun leaves the slab inside ~2 km anyway.
     float tau = 0.0f, s = vox * 0.75f, t = vox * 0.5f;
-    for (int i = 0; i < 22 && t < 4000.0f; ++i) {
+    for (int i = 0; i < 22 && t < 1200.0f; ++i) {
         float3 q = p + Ld * (t + 0.5f * s);
         if (q.y > sp.slab.y || q.y < sp.slab.x - 1.0f) break;
         tau += sculptMassAt(q, 0.25f * s, sp, sm) * s;
