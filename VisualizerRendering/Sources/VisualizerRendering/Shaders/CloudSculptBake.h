@@ -41,6 +41,119 @@ kernel void cloudSculptSetup(device CloudSculptParams &sp [[buffer(0)]],
     sp.grid.w = 1.0f;
 }
 
+// The cell- or block-sized cumulus: bubble-stacked puffs into pc/pr (at most KM). `big` = a 2 × 2
+// block's cloud (see cloudSculptPuffs).
+struct SculptMain { float R; float H; float3 C; int m; };
+inline SculptMain sculptMainCloud(thread SculptRng &rng, float2 c0, float lc, float weather, bool big,
+                                  float S, float baseY, float thick, int KM,
+                                  constant CloudSculptParams &sp, constant SkyUniforms &u,
+                                  thread float4 *pc, thread float4 *pr) {
+    float R = 0.0f, H = 0.0f;
+    float3 C = float3(c0.x, baseY, c0.y);
+    int m = 0;
+    // Log-normal spread (a factor of ~3 between neighbours), so the field is not a row of twins.
+    // Sized so its footprint (~0.43 π R² measured: lobes, elongation, overlap) carries the local cover:
+    // the deck covers what Coverage says, and the weather decides where the big ones gather.
+    float bigF = big ? 2.3f : 1.0f;   // > 2: the same puff count spread wider covers a little less than 4×
+    R = min(S * sp.tune.x * sqrt(max(lc, 0.0f) * 0.74f) * bigF * exp2(mix(-0.55f, 0.35f, rng.next())),
+            (big ? 1.5f : 0.6f) * S);
+    float towers = saturate(u.cloudSlab.w);
+    float topF = mix(0.45f, 1.0f, saturate((weather - 0.35f) * 2.2f) * mix(0.4f, 1.0f, towers));
+    float hr = rng.next();
+    H = clamp(R * mix(0.5f, 1.9f, hr * hr), 0.35f * R, thick * topF * 0.97f);   // most flat-ish, a few tall
+    // Keep the whole cloud (~1.2 R with its lobes) within ~0.8 S of its cell centre: the field reads a 3 × 3 block.
+    float jit = max(0.0f, 0.80f * bigF * S - 1.3f * R);
+    float2 cxz = c0 + (float2(rng.next(), rng.next()) - 0.5f) * 2.0f * min(jit, 0.42f * bigF * S);
+    C = float3(cxz.x, baseY, cxz.y);
+
+    // BUBBLE STACKING (DH-1893): a cumulus is a pile of turrets of a few sizes, not one dome with
+    // warts. A flattened base layer on a disc of radius R; then medium bubbles dropped onto the
+    // pile's current top under a dome profile (they land where the pile is, so each one shows as
+    // a turret with a crease around it); then small lobes on the turrets' upper faces.
+    float2 elong = float2(1.0f, mix(0.5f, 1.0f, rng.next()));
+    float ea = rng.next() * 3.14159265f;
+    float2x2 rot = float2x2(float2(cos(ea), sin(ea)), float2(-sin(ea), cos(ea)));
+    int nBase = R > 0.25f * S ? 6 : (R > 0.15f * S ? 4 : 3);
+    for (int i = 0; i < nBase && m < KM; ++i) {
+        float ang = (float(i) + rng.next() * 0.7f) * 6.2831853f / float(nBase);
+        float rad = i == 0 ? 0.0f : R * mix(0.35f, 0.62f, rng.next());
+        float2 o = rot * (float2(cos(ang), sin(ang)) * rad * elong);
+        float r = R * mix(0.30f, 0.40f, rng.next()) * (i == 0 ? 1.15f : 1.0f);
+        pc[m] = float4(C.x + o.x, baseY + r * 0.42f, C.z + o.y, 0.10f * r);
+        pr[m] = float4(r, r * 0.72f, r * mix(0.9f, 1.1f, rng.next()), 0.0f);
+        ++m;
+    }
+    int nStack = min(KM - m, int(mix(8.0f, 18.0f, saturate(H / max(R, 1.0f) - 0.4f))));
+    for (int i = 0, tries = 0; i < nStack && m < KM && tries < nStack * 3; ++tries) {
+        float2 dsk = float2(rng.next(), rng.next());
+        float t = sqrt(dsk.x) * 0.78f;
+        float2 o = rot * (float2(cos(dsk.y * 6.2831853f), sin(dsk.y * 6.2831853f)) * t * R * elong);
+        float2 xz = C.xz + o;
+        // The pile's top at xz.
+        float top = baseY;
+        for (int k = 0; k < m; ++k) {
+            float2 dd = (xz - pc[k].xz) / pr[k].xz;
+            float q2 = dot(dd, dd);
+            if (q2 < 1.0f) top = max(top, pc[k].y + pr[k].y * sqrt(1.0f - q2));
+        }
+        float hf = saturate((top - baseY) / max(H, 1.0f));
+        float r = R * mix(0.18f, 0.32f, rng.next()) * (1.0f - 0.35f * hf);
+        float cy = top + r * mix(-0.15f, 0.25f, rng.next());
+        float hMax = baseY + H * pow(max(1.0f - t * t / 0.61f, 0.0f), 0.6f);   // the dome profile
+        if (cy + r * 0.6f > hMax) continue;
+        pc[m] = float4(xz.x, cy, xz.y, 0.10f * r);
+        pr[m] = float4(r, r * mix(0.85f, 1.0f, rng.next()), r, 0.0f);
+        ++m; ++i;
+    }
+    int m0 = m;
+    // Small lobes on the upper faces of the stack (the base layer's tops are mostly buried).
+    for (int tries = 0; m < KM && tries < 3 * KM; ++tries) {
+        int j = min(int(rng.next() * float(m0)), m0 - 1);
+        float pcr = min(pr[j].x, pr[j].y);
+        float v = mix(0.15f, 1.0f, rng.next());
+        float phi = rng.next() * 6.2831853f;
+        float sv = sqrt(max(0.0f, 1.0f - v * v));
+        float3 dir = float3(sv * cos(phi), v, sv * sin(phi));
+        float cr = pcr * mix(0.32f, 0.50f, rng.next());
+        if (cr < 12.0f) continue;
+        float3 sp3 = dir * pr[j].xyz;
+        float3 c = pc[j].xyz + sp3 - dir * cr * (1.0f - mix(0.40f, 0.65f, rng.next()));
+        // Skip a lobe buried inside another bubble: it would add cost and nothing to see.
+        bool buried = false;
+        for (int k = 0; k < m0 && !buried; ++k) {
+            if (k == j) continue;
+            buried = length((c - pc[k].xyz) / pr[k].xyz) < 1.0f - cr / max(pr[k].x, 1.0f);
+        }
+        if (buried) continue;
+        c.y = max(c.y, baseY + cr * 0.35f);
+        pc[m] = float4(c, 0.08f * cr);
+        pr[m] = float4(cr, cr * mix(0.85f, 1.0f, rng.next()), cr, 0.0f);
+        ++m;
+    }
+    SculptMain M; M.R = R; M.H = H; M.C = C; M.m = m;
+    return M;
+}
+
+// Local cover and weather at a wind-frame point: the procedural deck's weather map and convective
+// cell, so Coverage / towers keep their meaning and the clouds sit where they did.
+inline float2 sculptLocalCover(float2 c, float cov, float baseY, float thick, constant SkyUniforms &u,
+                               texture3d<float, access::sample> noiseVol) {
+    float3 wpos = float3(c + sculptWind(u), baseY + 0.3f * thick);
+    float2 col = cumulusColumn(wpos, cumulusWarp(wpos, u, noiseVol), u, noiseVol);
+    float lc = saturate(cov + ((col.x - 0.55f) * 1.0f + (col.y - 0.58f) * 1.4f)
+                              * (1.0f - cov * cov) * smoothstep(0.0f, 0.15f, cov));
+    return float2(lc, col.x);
+}
+// Whether 2 × 2 block `blk` holds one big cloud; its rng is left ready to build it.
+inline bool sculptBigBlock(int2 blk, float S, float cov, float baseY, float thick, constant SkyUniforms &u,
+                           texture3d<float, access::sample> noiseVol, thread SculptRng &brng,
+                           thread float2 &cB, thread float2 &lw) {
+    brng.s = sculptHash(uint(blk.x) * 83492791u ^ uint(blk.y) * 2654435761u ^ 0x27d4eb2fu);
+    cB = (float2(blk) * 2.0f + 1.0f) * S;
+    lw = sculptLocalCover(cB, cov, baseY, thick, u, noiseVol);
+    return brng.next() < 0.55f * smoothstep(0.12f, 0.45f, lw.x);
+}
+
 // One cumulus per cell (or none) plus scraps, as ellipsoid puffs. Record = (centre, blend) and
 // (radii, 0); unused slots have radius 0. `bounds` = the cloud's bounding sphere (radius 0: empty).
 kernel void cloudSculptPuffs(device float4 *puffs                 [[buffer(0)]],
@@ -62,100 +175,39 @@ kernel void cloudSculptPuffs(device float4 *puffs                 [[buffer(0)]],
     float cov = saturate(u.cloudShape.x);
     if (cov <= 0.001f) return;
 
-    // The procedural deck's local coverage at the cell's centre: the same weather map and
-    // convective cell, so Coverage / towers keep their meaning and the clouds sit where they did.
     float2 c0 = (float2(cw) + 0.5f) * S;                       // wind frame
     float baseY = u.cloudSlab.x, thick = max(u.cloudSlab.y - u.cloudSlab.x, 1.0f);
-    float3 wpos = float3(c0 + sculptWind(u), baseY + 0.3f * thick);
-    float2 col = cumulusColumn(wpos, cumulusWarp(wpos, u, noiseVol), u, noiseVol);
-    float weather = col.x, cell = col.y;
-    float lc = saturate(cov + ((weather - 0.55f) * 1.0f + (cell - 0.58f) * 1.4f)
-                              * (1.0f - cov * cov) * smoothstep(0.0f, 0.15f, cov));
-    // A cell holds one cumulus (or none) and a few small SCRAPS — fractus, young turrets — so the
-    // field is not a lattice of identical cotton balls.
-    bool hasMain = rng.next() <= smoothstep(0.02f, 0.25f, lc);
+    float2 lw0 = sculptLocalCover(c0, cov, baseY, thick, u, noiseVol);
+    float lc = lw0.x;
+    // A cell holds one cumulus (or none) and a few small SCRAPS — fractus, young turrets.
+    // SIZE VARIETY (DH-1893): one cumulus per cell reads as a lattice in the far field — clouds of
+    // one size a cell apart. A 2 × 2 block of cells may instead hold ONE big cloud (~2.3 × the
+    // radius: the same area, so Coverage holds), generated from the BLOCK's seed by every cell it
+    // can reach, each keeping the puffs centred inside itself. It can spill up to a cell past its
+    // block, so a cell also builds the three neighbouring blocks across its own corner. Big ones
+    // gather where the cover is.
     int KM = K - 6;
-    float4 pc[kSculptPuffsMax], pr[kSculptPuffsMax];
+    float4 pc[kSculptPuffsMax], pr[kSculptPuffsMax], tc[kSculptPuffsMax], tr[kSculptPuffsMax];
     int m = 0;
     float R = 0.0f, H = 0.0f;
     float3 C = float3(c0.x, baseY, c0.y);
-    if (hasMain) {
-        // Log-normal spread (a factor of ~3 between neighbours), so the field is not a row of twins.
-        // Sized so its footprint (~0.43 π R² measured: lobes, elongation, overlap) carries the local cover:
-        // the deck covers what Coverage says, and the weather decides where the big ones gather.
-        R = min(S * sp.tune.x * sqrt(max(lc, 0.0f) * 0.74f) * exp2(mix(-0.55f, 0.35f, rng.next())), 0.6f * S);
-        float towers = saturate(u.cloudSlab.w);
-        float topF = mix(0.45f, 1.0f, saturate((weather - 0.35f) * 2.2f) * mix(0.4f, 1.0f, towers));
-        float hr = rng.next();
-        H = clamp(R * mix(0.5f, 1.9f, hr * hr), 0.35f * R, thick * topF * 0.97f);   // most flat-ish, a few tall
-        // Keep the whole cloud (~1.2 R with its lobes) within ~0.8 S of its cell centre: the field reads a 3 × 3 block.
-        float jit = max(0.0f, 0.80f * S - 1.3f * R);
-        float2 cxz = c0 + (float2(rng.next(), rng.next()) - 0.5f) * 2.0f * min(jit, 0.42f * S);
-        C = float3(cxz.x, baseY, cxz.y);
-
-        // BUBBLE STACKING (DH-1893): a cumulus is a pile of turrets of a few sizes, not one dome with
-        // warts. A flattened base layer on a disc of radius R; then medium bubbles dropped onto the
-        // pile's current top under a dome profile (they land where the pile is, so each one shows as
-        // a turret with a crease around it); then small lobes on the turrets' upper faces.
-        float2 elong = float2(1.0f, mix(0.5f, 1.0f, rng.next()));
-        float ea = rng.next() * 3.14159265f;
-        float2x2 rot = float2x2(float2(cos(ea), sin(ea)), float2(-sin(ea), cos(ea)));
-        int nBase = R > 0.25f * S ? 6 : (R > 0.15f * S ? 4 : 3);
-        for (int i = 0; i < nBase && m < KM; ++i) {
-            float ang = (float(i) + rng.next() * 0.7f) * 6.2831853f / float(nBase);
-            float rad = i == 0 ? 0.0f : R * mix(0.35f, 0.62f, rng.next());
-            float2 o = rot * (float2(cos(ang), sin(ang)) * rad * elong);
-            float r = R * mix(0.30f, 0.40f, rng.next()) * (i == 0 ? 1.15f : 1.0f);
-            pc[m] = float4(C.x + o.x, baseY + r * 0.42f, C.z + o.y, 0.10f * r);
-            pr[m] = float4(r, r * 0.72f, r * mix(0.9f, 1.1f, rng.next()), 0.0f);
-            ++m;
-        }
-        int nStack = min(KM - m, int(mix(8.0f, 18.0f, saturate(H / max(R, 1.0f) - 0.4f))));
-        for (int i = 0, tries = 0; i < nStack && m < KM && tries < nStack * 3; ++tries) {
-            float2 dsk = float2(rng.next(), rng.next());
-            float t = sqrt(dsk.x) * 0.78f;
-            float2 o = rot * (float2(cos(dsk.y * 6.2831853f), sin(dsk.y * 6.2831853f)) * t * R * elong);
-            float2 xz = C.xz + o;
-            // The pile's top at xz.
-            float top = baseY;
-            for (int k = 0; k < m; ++k) {
-                float2 dd = (xz - pc[k].xz) / pr[k].xz;
-                float q2 = dot(dd, dd);
-                if (q2 < 1.0f) top = max(top, pc[k].y + pr[k].y * sqrt(1.0f - q2));
+    bool hasMain = false;
+    int2 blk = int2(floor(float2(cw) * 0.5f));
+    int2 o = cw - blk * 2;
+    int2 sgn = int2(o.x > 0 ? 1 : -1, o.y > 0 ? 1 : -1);
+    for (int j = 0; j < 4; ++j) {
+        int2 nb = blk + int2((j & 1) ? sgn.x : 0, (j & 2) ? sgn.y : 0);
+        SculptRng brng; float2 cB, lw;
+        if (sculptBigBlock(nb, S, cov, baseY, thick, u, noiseVol, brng, cB, lw)) {
+            SculptMain M = sculptMainCloud(brng, cB, lw.x, lw.y, true, S, baseY, thick, KM, sp, u, tc, tr);
+            for (int k = 0; k < M.m && m < KM; ++k) {
+                int2 ck = int2(floor(tc[k].xz / S));
+                if (ck.x == cw.x && ck.y == cw.y) { pc[m] = tc[k]; pr[m] = tr[k]; ++m; }
             }
-            float hf = saturate((top - baseY) / max(H, 1.0f));
-            float r = R * mix(0.18f, 0.32f, rng.next()) * (1.0f - 0.35f * hf);
-            float cy = top + r * mix(-0.15f, 0.25f, rng.next());
-            float hMax = baseY + H * pow(max(1.0f - t * t / 0.61f, 0.0f), 0.6f);   // the dome profile
-            if (cy + r * 0.6f > hMax) continue;
-            pc[m] = float4(xz.x, cy, xz.y, 0.10f * r);
-            pr[m] = float4(r, r * mix(0.85f, 1.0f, rng.next()), r, 0.0f);
-            ++m; ++i;
-        }
-        int m0 = m;
-        // Small lobes on the upper faces of the stack (the base layer's tops are mostly buried).
-        for (int tries = 0; m < KM && tries < 3 * KM; ++tries) {
-            int j = min(int(rng.next() * float(m0)), m0 - 1);
-            float pcr = min(pr[j].x, pr[j].y);
-            float v = mix(0.15f, 1.0f, rng.next());
-            float phi = rng.next() * 6.2831853f;
-            float sv = sqrt(max(0.0f, 1.0f - v * v));
-            float3 dir = float3(sv * cos(phi), v, sv * sin(phi));
-            float cr = pcr * mix(0.32f, 0.50f, rng.next());
-            if (cr < 12.0f) continue;
-            float3 sp3 = dir * pr[j].xyz;
-            float3 c = pc[j].xyz + sp3 - dir * cr * (1.0f - mix(0.40f, 0.65f, rng.next()));
-            // Skip a lobe buried inside another bubble: it would add cost and nothing to see.
-            bool buried = false;
-            for (int k = 0; k < m0 && !buried; ++k) {
-                if (k == j) continue;
-                buried = length((c - pc[k].xyz) / pr[k].xyz) < 1.0f - cr / max(pr[k].x, 1.0f);
-            }
-            if (buried) continue;
-            c.y = max(c.y, baseY + cr * 0.35f);
-            pc[m] = float4(c, 0.08f * cr);
-            pr[m] = float4(cr, cr * mix(0.85f, 1.0f, rng.next()), cr, 0.0f);
-            ++m;
+            if (j == 0) { hasMain = true; R = M.R; H = M.H; C = M.C; }
+        } else if (j == 0 && rng.next() <= smoothstep(0.02f, 0.25f, lc)) {
+            SculptMain M = sculptMainCloud(rng, c0, lc, lw0.y, false, S, baseY, thick, KM, sp, u, pc, pr);
+            m = M.m; hasMain = true; R = M.R; H = M.H; C = M.C;
         }
     }
     int nScrap = int(rng.next() * 3.4f * saturate(lc * 1.6f + 0.15f));

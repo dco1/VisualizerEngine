@@ -181,6 +181,17 @@ inline float sculptErosion(float3 p, float h, float hd, constant SkyUniforms &u,
     return e + fine;
 }
 
+// NUB23 p118's final sharpen: pow(density, <1) lifts the thin eroded margin toward the core's
+// density, so a lobe ends in an EDGE rather than a fog — the remap alone leaves a linear ramp
+// that reads as a fuzzy rim. The exponent relaxes toward 1 at the base, where wisps should stay
+// thin; and density itself rises with height (HZD15 pp. 37-38), so a base is translucent and
+// greyer while tops are hard and bright.
+inline float sculptSharpen(float dn, float h, constant CloudSculptParams &sp) {
+    float top = smoothstep(0.05f, 0.35f, h);
+    float ex = mix(0.80f, 0.45f, top);
+    return pow(dn, ex) * mix(0.65f, 1.0f, smoothstep(0.0f, 0.45f, h));
+}
+
 // The sculpted deck's density at `p`, in the procedural deck's units (0 … ~1.25 before
 // `cloudShape.y`). `hd` < 0: the coarse mask a light march or probe needs (no erosion taps).
 inline float sculptDensity(float3 p, float hd, constant SkyUniforms &u,
@@ -194,7 +205,8 @@ inline float sculptDensity(float3 p, float hd, constant SkyUniforms &u,
     float k = sculptErosionK(sp, u);
     if (hd < 0.0f) return sculptMaskCoarse(d, k, sp) * sculptWaterRamp(h);
     float env = sculptEnvelope(d, sp);
-    return sculptRemap(env, sculptErosion(p, h, hd, u, noiseVol), k) * sculptWaterRamp(h);
+    return sculptSharpen(sculptRemap(env, sculptErosion(p, h, hd, u, noiseVol), k), h, sp)
+         * sculptWaterRamp(h);
 }
 
 // Everything that lights one sculpted sample: the procedural `cumulusSampleLight`'s terms, with
