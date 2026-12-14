@@ -53,7 +53,14 @@ struct CloudSculpt {
     texture3d<float, access::sample> light1;
     texture3d<float, access::sample> light2;
     constant CloudSculptParams* p;
+    // The deck's drift now (m). The volumes are baked in the WIND FRAME (where the puffs live), so a
+    // drifting deck re-reads them shifted instead of re-baking them (DH-1893).
+    float2 wind;
 };
+// A world point in the volumes' (wind) frame.
+inline float3 sculptWindFrame(float3 p, thread const CloudSculpt &cs) {
+    return float3(p.x - cs.wind.x, p.y, p.z - cs.wind.y);
+}
 
 constexpr sampler sculptSampler(filter::linear, mip_filter::linear, address::clamp_to_edge, coord::normalized);
 
@@ -86,8 +93,9 @@ constant float kSculptFar = -400.0f;   // the field's value far from every cloud
 
 // Signed distance (m, positive inside) from the finest level that holds `p`, blended into the
 // next level across the finer one's rim. Outside every level: far.
-inline float sculptField(float3 p, thread const CloudSculpt &cs) {
+inline float sculptField(float3 pWorld, thread const CloudSculpt &cs) {
     constant CloudSculptParams &sp = *cs.p;
+    float3 p = sculptWindFrame(pWorld, cs);
     float d = kSculptFar, wLeft = 1.0f, acc = 0.0f;
     for (int l = 0; l < kSculptLevels && wLeft > 1e-3f; ++l) {
         float3 uv = sculptUV(p, sp, l);
@@ -102,8 +110,9 @@ inline float sculptField(float3 p, thread const CloudSculpt &cs) {
 
 // The light volume (optical depth toward the light, open sky, lit mass, open air below) at `p`,
 // read at `lodVox` light voxels of the finest level holding it. Outside: fully lit, open.
-inline float4 sculptLight(float3 p, float lod, thread const CloudSculpt &cs) {
+inline float4 sculptLight(float3 pWorld, float lod, thread const CloudSculpt &cs) {
     constant CloudSculptParams &sp = *cs.p;
+    float3 p = sculptWindFrame(pWorld, cs);
     float4 acc = float4(0.0f);
     float wLeft = 1.0f;
     for (int l = 0; l < kSculptLevels && wLeft > 1e-3f; ++l) {

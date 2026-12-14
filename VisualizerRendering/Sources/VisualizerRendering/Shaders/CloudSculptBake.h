@@ -15,21 +15,19 @@ struct SculptRng {
     float next() { s = sculptHash(s + 0x9e3779b9u); return float(s >> 8) * (1.0f / 16777216.0f); }
 };
 
-inline float2 sculptWind(constant SkyUniforms &u) { return u.windTime.xy * u.windTime.z * u.windTime.w; }
 
 // The boxes, the cell grid and the light the volumes are lit by — from the uniforms of THIS bake,
 // written where every reader takes them.
 kernel void cloudSculptSetup(device CloudSculptParams &sp [[buffer(0)]],
                              constant SkyUniforms &u      [[buffer(1)]],
+                             constant float4 *centres     [[buffer(2)]],
                              uint tid                     [[thread_position_in_grid]]) {
     if (tid != 0u) return;
-    float2 cam = u.cameraPos.xz;
-    for (int l = 0; l < kSculptLevels; ++l) {
-        float q = 2.0f * sp.lightVoxel[l];   // snapped to two light voxels: the boxes do not crawl
-        sp.box[l].xy = floor(cam / q + 0.5f) * q;
-    }
+    // The boxes' centres in the WIND frame, snapped to two light voxels by the host — which keys
+    // each level's bake on them, so a level is re-baked only when its box moves (DH-1893).
+    for (int l = 0; l < kSculptLevels; ++l) sp.box[l].xy = centres[l].xy;
     float S = sp.grid.x;
-    float2 lo = sp.box[kSculptLevels - 1].xy - sp.box[kSculptLevels - 1].z - sculptWind(u);
+    float2 lo = sp.box[kSculptLevels - 1].xy - sp.box[kSculptLevels - 1].z;
     sp.cellBase.xy = int2(floor(lo / S)) - 1;
     float3 sun = -u.sunDir.xyz;
     bool sunUp = sun.y > -0.02f;
@@ -54,8 +52,10 @@ inline SculptMain sculptMainCloud(thread SculptRng &rng, float2 c0, float lc, fl
     // Log-normal spread (a factor of ~3 between neighbours), so the field is not a row of twins.
     // Sized so its footprint (~0.43 π R² measured: lobes, elongation, overlap) carries the local cover:
     // the deck covers what Coverage says, and the weather decides where the big ones gather.
+    // (1.12: re-measured for 0.437 projected cover once the weather was read at the cell's real
+    // (x, z) — it had been read at (x, a height), so cover varied along one axis only.)
     float bigF = big ? 2.3f : 1.0f;   // > 2: the same puff count spread wider covers a little less than 4×
-    R = min(S * sp.tune.x * sqrt(max(lc, 0.0f) * 0.74f) * bigF * exp2(mix(-0.55f, 0.35f, rng.next())),
+    R = min(S * sp.tune.x * sqrt(max(lc, 0.0f) * 1.12f) * bigF * exp2(mix(-0.55f, 0.35f, rng.next())),
             (big ? 1.5f : 0.6f) * S);
     float towers = saturate(u.cloudSlab.w);
     float topF = mix(0.45f, 1.0f, saturate((weather - 0.35f) * 2.2f) * mix(0.4f, 1.0f, towers));
@@ -138,8 +138,9 @@ inline SculptMain sculptMainCloud(thread SculptRng &rng, float2 c0, float lc, fl
 // cell, so Coverage / towers keep their meaning and the clouds sit where they did.
 inline float2 sculptLocalCover(float2 c, float cov, float baseY, float thick, constant SkyUniforms &u,
                                texture3d<float, access::sample> noiseVol) {
-    float3 wpos = float3(c + sculptWind(u), baseY + 0.3f * thick);
-    float2 col = cumulusColumn(wpos, cumulusWarp(wpos, u, noiseVol), u, noiseVol);
+    // In the wind frame directly: adding the drift and taking it off again (≈ 4 mm of float error
+    // at 50 km) re-shaped the deck as it drifted, and a drifting deck must not need a re-bake.
+    float2 col = cumulusColumnAt(c, cumulusWarpAt(c, u, noiseVol), u, noiseVol);
     float lc = saturate(cov + ((col.x - 0.55f) * 1.0f + (col.y - 0.58f) * 1.4f)
                               * (1.0f - cov * cov) * smoothstep(0.0f, 0.15f, cov));
     return float2(lc, col.x);
@@ -279,8 +280,7 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
     float3 p = float3(b.x - b.z + (float(gid.x) + 0.5f) * vox,
                       sp.slab.x + (float(gid.z) + 0.5f) / float(L) * (sp.slab.y - sp.slab.x),
                       b.y - b.z + (float(gid.y) + 0.5f) * vox);
-    float2 wind = sculptWind(u);
-    float3 q = float3(p.x - wind.x, p.y, p.z - wind.y);       // wind frame (the puffs live here)
+    float3 q = p;   // the volumes are in the wind frame, where the puffs live
     float S = sp.grid.x;
     int n = int(sp.grid.y), K = min(int(sp.grid.z), kSculptPuffsMax);
     // CLEAR AIR first (most voxels): the warp moves a lookup by at most ~0.38 × (700 + 300) m

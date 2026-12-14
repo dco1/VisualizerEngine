@@ -783,6 +783,7 @@ public final class VolumetricCloudRenderer {
     /// results are never clobbered by the next frame's upload.
     private func upload(_ uniforms: SkyUniforms, params: Params) {
         configureSculpt(params)
+        sculpt.frame = uniforms
         var u = uniforms
         withUnsafeBytes(of: &u) { raw in
             uniformsBuffer.contents().copyMemory(from: raw.baseAddress!, byteCount: SkyUniforms.hostPrefixLength)
@@ -1258,7 +1259,7 @@ public final class VolumetricCloudRenderer {
             return noiseVolume.texture
         }
         // The sculpted deck reads its own light volume, baked here instead of the sweep (DH-1893).
-        if sweep { if sculpt.enabled { if bakesSculpt || !sculpt.baked { encodeSculptBake(into: cmd) } } else { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) } }
+        if sweep { if sculpt.enabled { if bakesSculpt || !sculpt.baked { encodeSculptBake(into: cmd, force: false) } } else { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) } }
         return tex
     }
 

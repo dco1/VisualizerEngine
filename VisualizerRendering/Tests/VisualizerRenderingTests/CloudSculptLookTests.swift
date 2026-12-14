@@ -132,6 +132,49 @@ final class CloudSculptLookTests: XCTestCase {
         }
     }
 
+    /// The bake is KEYED (DH-1893): a deck drifting in the wind re-bakes nothing — its volumes live in
+    /// the wind frame — and still matches a full re-bake; a moved sun re-lights it without re-shaping
+    /// it. Before, every dome bake re-ran the whole ~60 ms sculpt bake.
+    func testDriftReusesTheBakeAndTheSunOnlyRelightsIt() throws {
+        let engine = SimEngine.shared, device = engine.device
+        let lib = try MetalSourceLoader.makeLibrary(device: device, contentsOf: NishitaMultipleScatteringTests.shadersDir.appendingPathComponent("VolumetricSky.metal"))
+        engine.pipelineCache.installOverrideLibrary(lib, for: device)
+        let cloud = VolumetricCloudRenderer(engine: engine, resolution: SIMD2(1024, 512), iblResolution: SIMD2(64, 32))
+        var p = CumulusBakeCostTests.scattered()
+        p.cumulusSculpted = true
+        let el: Float = 38 * .pi / 180, az: Float = 0.6
+        p.sunDir = -SIMD3<Float>(cos(el) * cos(az), sin(el), cos(el) * sin(az))
+        p.cameraPos = SIMD3(0, 2, 0)
+        p.windSpeed = 1
+        p.time = 0
+        for _ in 0..<2 { cloud.renderNow(params: p, blocking: true) }
+        let still = try Self.readRGBA16F(cloud.outputTexture, device: device, queue: engine.commandQueue)
+        let f0 = cloud.sculpt.fieldBakes, l0 = cloud.sculpt.lightBakes
+        p.time = 40   // 40 m of drift: inside one level-0 box step (~94 m)
+        cloud.renderNow(params: p, blocking: true)
+        let drifted = try Self.readRGBA16F(cloud.outputTexture, device: device, queue: engine.commandQueue)
+        XCTAssertEqual(cloud.sculpt.fieldBakes, f0, "a drifting deck re-shaped its volumes")
+        XCTAssertEqual(cloud.sculpt.lightBakes, l0, "a drifting deck re-lit its volumes")
+        XCTAssertNotEqual(still, drifted, "the deck did not drift")
+
+        guard let cb = engine.commandQueue.makeCommandBuffer() else { throw XCTSkip("no cb") }
+        cloud.encodeSculptBake(into: cb, force: true)
+        cb.commit(); cb.waitUntilCompleted()  // gpu-ok: test harness
+        cloud.renderNow(params: p, blocking: true)
+        let rebaked = try Self.readRGBA16F(cloud.outputTexture, device: device, queue: engine.commandQueue)
+        let worst = zip(drifted, rebaked).map { abs($0 - $1) / max(abs($1), 0.05) }.max() ?? 0
+        let nDiff = zip(drifted, rebaked).filter { abs($0 - $1) > 1e-3 * max(abs($1), 0.05) }.count
+        print(String(format: "SCULPT DRIFT: reused vs re-baked, worst relative channel difference %.2e, %d of %d channels differ", worst, nDiff, drifted.count))
+        XCTAssertEqual(nDiff, 0, "the reused bake differs from a full re-bake of the drifted deck (worst \(worst))")
+
+        let fB = cloud.sculpt.fieldBakes, lB = cloud.sculpt.lightBakes
+        let el2: Float = 36 * .pi / 180
+        p.sunDir = -SIMD3<Float>(cos(el2) * cos(az), sin(el2), cos(el2) * sin(az))
+        cloud.renderNow(params: p, blocking: true)
+        XCTAssertEqual(cloud.sculpt.fieldBakes, fB, "a moved sun re-shaped the deck")
+        XCTAssertEqual(cloud.sculpt.lightBakes, lB + 1, "a moved sun did not re-light the deck")
+    }
+
     /// Stats of the level-0 field, mass and light volumes, and the params the GPU wrote.
     static func printVolumeStats(_ cloud: VolumetricCloudRenderer, device: MTLDevice, queue: MTLCommandQueue) throws {
         guard let b = cloud.sculpt.bindings else { print("SCULPT: no bindings"); return }

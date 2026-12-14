@@ -481,16 +481,20 @@ inline float cumulusWeather(float2 xz, constant SkyUniforms &u,
 // Its own function (DH-1876) so a light march can take it ONCE: the offset varies over
 // kilometres, the part of a march that it takes itself spans far less, and it was two of the
 // six texture reads of every one of its taps.
-inline float2 cumulusWarp(float3 pos, constant SkyUniforms &u, texture3d<float, access::sample> noiseVol) {
-    float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
+// The warp at a WIND-FRAME point (the sculpted deck's bake evaluates there directly, DH-1893).
+inline float2 cumulusWarpAt(float2 xzWind, constant SkyUniforms &u, texture3d<float, access::sample> noiseVol) {
     float sc = u.cloudSlab.z;
     // A quarter of the body frequency: the channel's finest octave is then ~500 m, so the
     // offset varies slowly and bends an outline without shearing it (at the body's own
     // frequency the fine octaves sheared every cloud into taffy streaks).
-    float2 wq = (pos.xz - wind) * (sc * 0.23f);
+    float2 wq = xzWind * (sc * 0.23f);
     float wa = noiseVol.sample(volSampler, float3(wq.x + 0.13f, 0.37f, wq.y + 0.71f)).b;
     float wb = noiseVol.sample(volSampler, float3(wq.y + 0.59f, 0.83f, 0.29f - wq.x)).b;
     return (float2(wa, wb) - 0.62f) * (0.5f / sc);
+}
+inline float2 cumulusWarp(float3 pos, constant SkyUniforms &u, texture3d<float, access::sample> noiseVol) {
+    float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
+    return cumulusWarpAt(pos.xz - wind, u, noiseVol);
 }
 inline float cumulusDensityW(float3 pos, float2 warp, constant SkyUniforms &u,
                              texture3d<float, access::sample> noiseVol, float hd);
@@ -541,16 +545,21 @@ inline float cumulusDensity(float3 pos, constant SkyUniforms &u,
 // map and the convective cell (DH-1876). With the warp they are five of a sample's texture
 // reads, and a stack of samples in one column - the sky-fill probes above and below a lit
 // sample - shares them.
-inline float2 cumulusColumn(float3 pos, float2 warp, constant SkyUniforms &u,
-                            texture3d<float, access::sample> noiseVol) {
-    float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
-    float2 pxz = pos.xz - wind + warp;
+// The weather and convective cell at a WIND-FRAME point.
+inline float2 cumulusColumnAt(float2 xzWind, float2 warp, constant SkyUniforms &u,
+                              texture3d<float, access::sample> noiseVol) {
+    float2 pxz = xzWind + warp;
     float sc = u.cloudSlab.z;
     float weather = cumulusWeather(pxz, u, noiseVol);
     float2 cq = float2(pxz.x * 0.80f + pxz.y * 0.60f, pxz.y * 0.80f - pxz.x * 0.60f) * (sc * 0.36f)
               + float2(0.17f, 0.53f);
     float cell = saturate((noiseVol.sample(volSampler, float3(cq.x, 0.41f, cq.y)).a - 0.2f) * 1.8f);
     return float2(weather, cell);
+}
+inline float2 cumulusColumn(float3 pos, float2 warp, constant SkyUniforms &u,
+                            texture3d<float, access::sample> noiseVol) {
+    float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
+    return cumulusColumnAt(pos.xz - wind, warp, u, noiseVol);
 }
 inline float cumulusDensityC(float3 pos, float2 warp, float2 column, constant SkyUniforms &u,
                              texture3d<float, access::sample> noiseVol, float hd);
@@ -2884,7 +2893,7 @@ inline float cumulusDensityS(float3 pos, constant SkyUniforms &u, texture3d<floa
     texture3d<float, access::sample> sf2 [[texture(6)]], texture3d<float, access::sample> sl0 [[texture(7)]], \
     texture3d<float, access::sample> sl1 [[texture(8)]], texture3d<float, access::sample> sl2 [[texture(9)]], \
     constant CloudSculptParams &sculptP [[buffer(4)]],
-#define SCULPT_MAKE CloudSculpt{sf0, sf1, sf2, sl0, sl1, sl2, &sculptP}
+#define SCULPT_MAKE CloudSculpt{sf0, sf1, sf2, sl0, sl1, sl2, &sculptP, u.windTime.xy * u.windTime.z * u.windTime.w}
 
 // Optical depth from a march position TOWARD a finite point light (a burst /
 // shell head), so the burst's in-scatter can be occluded by the cloud between

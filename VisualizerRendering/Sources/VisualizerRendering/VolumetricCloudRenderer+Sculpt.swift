@@ -67,6 +67,17 @@ final class CloudSculptState {
     var cellsPerSide = 0
     /// Whether the volumes hold a bake (a reader before the first one must bake; see `sunODCache`).
     var baked = false
+    /// The uniforms of the frame being uploaded: what the bake keys are taken from.
+    var frame: SkyUniforms?
+    /// What each part of the last bake was made from (DH-1893): a level's field + mass from the deck's
+    /// shape and that level's box (centred on the camera, in the wind frame); the puffs from the shape
+    /// and the outer box; the light volumes from all of it plus the light direction. A dome re-bake
+    /// whose sun moved re-lights the deck without re-shaping it; a drifting deck re-bakes nothing.
+    var fieldKeys: [[Float]] = [[], [], []]
+    var puffKey: [Float] = []
+    var lightKey: [Float] = []
+    /// Bakes run, per part (tests read these).
+    var fieldBakes = 0, lightBakes = 0
     var pipelines: [String: MTLComputePipelineState] = [:]
 }
 
@@ -147,6 +158,7 @@ extension VolumetricCloudRenderer {
         memset(params.contents(), 0, params.length)
         sculpt.bindings = CloudSculptBindings(fields: fields, lights: lights, params: params)
         sculpt.masses = masses
+        sculpt.baked = false
     }
 
     private func allocateSculptCells(_ n: Int) {
@@ -155,6 +167,7 @@ extension VolumetricCloudRenderer {
         sculpt.bounds = device.makeBuffer(length: cells * 32, options: .storageModePrivate)   // per cell: puff box lo (w = occupied), hi
         sculpt.puffs?.label = "sculpt.puffs"; sculpt.bounds?.label = "sculpt.bounds"
         sculpt.cellsPerSide = n
+        sculpt.baked = false
     }
 
     private func sculptPipeline(_ name: String) -> MTLComputePipelineState? {
@@ -167,25 +180,63 @@ extension VolumetricCloudRenderer {
     }
 
     /// Encode the whole sculpt bake into `cmd` (setup → puffs → fields → masses → lights + mips).
-    func encodeSculptBake(into cmd: MTLCommandBuffer) {
+    /// The boxes' centres for this frame: the camera in the wind frame, snapped to two light voxels
+    /// (so they do not crawl). The setup kernel takes them from here.
+    private func sculptCentres(_ u: SkyUniforms) -> [SIMD4<Float>] {
+        let wind = SIMD2(u.windTime.x, u.windTime.y) * u.windTime.z * u.windTime.w
+        let cam = SIMD2(u.cameraPos.x, u.cameraPos.z) - wind
+        let v = sculpt.host.lightVoxel
+        return (0..<3).map { l in
+            let q = 2 * v[l]
+            let c = (cam / q + 0.5).rounded(.down) * q
+            return SIMD4(c.x, c.y, 0, 0)
+        }
+    }
+
+    /// Re-bake what changed since the last bake (`force`: all of it — the look test's timing).
+    func encodeSculptBake(into cmd: MTLCommandBuffer, force: Bool = true) {
         guard sculpt.enabled, let b = sculpt.bindings, let puffs = sculpt.puffs, let bounds = sculpt.bounds,
               let setup = sculptPipeline("cloudSculptSetup"), let pp = sculptPipeline("cloudSculptPuffs"),
               let fp = sculptPipeline("cloudSculptField"), let mp = sculptPipeline("cloudSculptMass"),
               let lp = sculptPipeline("cloudSculptLight") else { return }
+        guard let u = sculpt.frame else { return }
+        var centres = sculptCentres(u)
+        let h = sculpt.host
+        let shape: [Float] = [h.shape.x, h.shape.y, h.shape.z, h.shape.w, h.tune.x, h.tune.y, h.tune.z, h.tune.w,
+                              h.grid.x, h.grid.y, h.grid.z, h.slab.x, h.slab.y, h.slab.z, h.slab.w,
+                              h.box0.z, h.box0.w, h.box1.z, h.box1.w, h.box2.z, h.box2.w,
+                              h.lightVoxel.x, h.lightVoxel.y, h.lightVoxel.z, h.lightVoxel.w,
+                              u.cloudShape.x, u.cloudShape.y, u.cloudShape.z, u.cloudShape.w,
+                              u.cloudSlab.x, u.cloudSlab.y, u.cloudSlab.z, u.cloudSlab.w, u.cloudDetail.x]
+        let fieldKeys = (0..<3).map { shape + [centres[$0].x, centres[$0].y] }
+        let puffKey = fieldKeys[2]
+        let lightKey = shape + centres.flatMap { [$0.x, $0.y] }
+            + [u.sunDir.x, u.sunDir.y, u.sunDir.z, u.moonParams.x, u.moonParams.y, u.moonParams.z, u.lighting.z]
+        let all = force || !sculpt.baked
+        let fieldDirty = (0..<3).map { all || fieldKeys[$0] != sculpt.fieldKeys[$0] }
+        let puffsDirty = all || puffKey != sculpt.puffKey
+        let lightDirty = fieldDirty.contains(true) || all || lightKey != sculpt.lightKey
+        guard lightDirty else { return }
+        sculpt.fieldKeys = fieldKeys; sculpt.puffKey = puffKey; sculpt.lightKey = lightKey
+        sculpt.fieldBakes += fieldDirty.filter { $0 }.count; sculpt.lightBakes += 1
+
         guard let enc = cmd.makeComputeCommandEncoder() else { return }
         sculpt.baked = true
         enc.label = "sculpt.bake"
         enc.setComputePipelineState(setup)
         enc.setBuffer(b.params, offset: 0, index: 0)
         enc.setBuffer(uniformsBuffer, offset: 0, index: 1)
+        enc.setBytes(&centres, length: MemoryLayout<SIMD4<Float>>.stride * 3, index: 2)
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
 
         let n = sculpt.cellsPerSide
-        enc.setComputePipelineState(pp)
-        enc.setBuffer(puffs, offset: 0, index: 0); enc.setBuffer(bounds, offset: 0, index: 1)
-        enc.setBuffer(b.params, offset: 0, index: 2); enc.setBuffer(uniformsBuffer, offset: 0, index: 3)
-        enc.setTexture(noiseVolume.texture, index: 0)
-        enc.dispatchThreads(MTLSize(width: n, height: n, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+        if puffsDirty {
+            enc.setComputePipelineState(pp)
+            enc.setBuffer(puffs, offset: 0, index: 0); enc.setBuffer(bounds, offset: 0, index: 1)
+            enc.setBuffer(b.params, offset: 0, index: 2); enc.setBuffer(uniformsBuffer, offset: 0, index: 3)
+            enc.setTexture(noiseVolume.texture, index: 0)
+            enc.dispatchThreads(MTLSize(width: n, height: n, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+        }
 
         func dispatch3D(_ p: MTLComputePipelineState, _ t: MTLTexture) {
             enc.dispatchThreads(MTLSize(width: t.width, height: t.height, depth: t.depth),
@@ -195,14 +246,14 @@ extension VolumetricCloudRenderer {
         enc.setBuffer(puffs, offset: 0, index: 0); enc.setBuffer(bounds, offset: 0, index: 1)
         enc.setBuffer(b.params, offset: 0, index: 2); enc.setBuffer(uniformsBuffer, offset: 0, index: 3)
         enc.setTexture(noiseVolume.texture, index: 1)
-        for (i, f) in b.fields.enumerated() {
+        for (i, f) in b.fields.enumerated() where fieldDirty[i] {
             var l = Int32(i); enc.setBytes(&l, length: 4, index: 4)
             enc.setTexture(f, index: 0)
             dispatch3D(fp, f)
         }
         enc.setComputePipelineState(mp)
         enc.setBuffer(b.params, offset: 0, index: 0); enc.setBuffer(uniformsBuffer, offset: 0, index: 1)
-        for (i, m) in sculpt.masses.enumerated() {
+        for (i, m) in sculpt.masses.enumerated() where fieldDirty[i] {
             var l = Int32(i); enc.setBytes(&l, length: 4, index: 2)
             enc.setTexture(m, index: 0); enc.setTexture(b.fields[i], index: 1)
             dispatch3D(mp, m)
@@ -210,7 +261,7 @@ extension VolumetricCloudRenderer {
         enc.endEncoding()
         if let blit = cmd.makeBlitCommandEncoder() {
             blit.label = "sculpt.massMips"
-            for m in sculpt.masses { blit.generateMipmaps(for: m) }
+            for (i, m) in sculpt.masses.enumerated() where fieldDirty[i] { blit.generateMipmaps(for: m) }
             blit.endEncoding()
         }
         guard let enc2 = cmd.makeComputeCommandEncoder() else { return }
