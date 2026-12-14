@@ -132,6 +132,7 @@ public final class IlluminatoramaStillSession {
     private let savedScale: Float
     private let savedJitter: Float, savedBlend: Float, savedAO: Float
     private let savedExposure: Bool
+    private let savedPathGI: Bool
     private let savedSVGF: (shared: Bool, levels: Int)
     private let savedFilter: IlluminatoramaReconstructionFilter
 
@@ -152,6 +153,7 @@ public final class IlluminatoramaStillSession {
         savedExposure = renderer.autoExposureEnabled
         savedSVGF = (IlluminatoramaSharedSettings.shared.svgfEnabled, renderer.svgfLevels)
         savedFilter = renderer.reconstructionFilter
+        savedPathGI = renderer.rtPathTracedGI
 
         if let s = o.outputSize, s.width != r.outputWidth || s.height != r.outputHeight {
             r.resize(width: s.width, height: s.height)
@@ -179,6 +181,9 @@ public final class IlluminatoramaStillSession {
         guard index < kinds.count else { return nil }
         let kind = kinds[index]
         let previous = index > 0 ? kinds[index - 1] : nil
+        // A warm-up frame only readies the sun's shadows and its light is thrown away, so it is not path traced
+        // (Daydream High export at 1280×657: warm-up 9.4 → 3.0 s, pictures within run-to-run difference).
+        r.rtPathTracedGI = kind == .warmup ? false : savedPathGI
         switch kind {
         case .warmup, .cacheBuild:
             // Held out of every accumulator: no jitter, and a blend of 1 so the history is
@@ -236,6 +241,7 @@ public final class IlluminatoramaStillSession {
         finished = true
         r.taaJitterPixels = savedJitter; r.taaHistoryBlend = savedBlend; r.ssaoTemporalBlend = savedAO
         r.autoExposureEnabled = savedExposure
+        r.rtPathTracedGI = savedPathGI
         IlluminatoramaSharedSettings.shared.svgfEnabled = savedSVGF.shared
         r.svgfLevels = savedSVGF.levels
         r.reconstructionFilter = savedFilter

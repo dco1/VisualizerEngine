@@ -76,6 +76,25 @@ final class IlluminatoramaStillTests: XCTestCase {
         r.debugFailNextFrames = 0
     }
 
+    func testStillDoesNotPathTraceItsWarmupFrames() throws {
+        let cam = IlluminatoramaCamera(position: SIMD3(0, 1, 4), target: .zero, up: SIMD3(0, 1, 0),
+                                       fovYRadians: .pi / 3, aspect: 4.0 / 3.0, zNear: 0.05, zFar: 100)
+        let r = try IlluminatoramaRenderer(engine: SimEngine.shared, width: 128, height: 96, camera: cam)
+        r.rtPathTracedGI = true
+        r.rtSunSoftShadowsEnabled = true
+        let session = IlluminatoramaStillSession(r, .init(frames: 2, sunWarmupFrames: 2, cacheBuildFrames: 1))
+        var seen: [Bool] = []
+        while session.next() != nil { seen.append(r.rtPathTracedGI) }
+        XCTAssertEqual(seen, [false, false, true, true, true])
+        session.restartAccumulation()
+        _ = session.next()
+        XCTAssertTrue(r.rtPathTracedGI)
+        _ = session.restartAfterFailedFrame()
+        _ = session.next()
+        session.finish()   // mid warm-up: the dial still comes back
+        XCTAssertTrue(r.rtPathTracedGI)
+    }
+
     func testStillSettlesReadsBackAndRestoresTheRenderer() throws {
         let cam = IlluminatoramaCamera(position: SIMD3(0, 1, 4), target: .zero, up: SIMD3(0, 1, 0),
                                        fovYRadians: .pi / 3, aspect: 4.0 / 3.0, zNear: 0.05, zFar: 100)
