@@ -134,6 +134,7 @@ inline float sculptEnvelope(float d, constant CloudSculptParams &sp) {
     float t = saturate((d + sp.shape.x) / (sp.shape.x + sp.shape.y));
     return t * (2.0f - t);   // ease-out: a defined margin, then a slow climb to the core
 }
+constant float kSculptLodPerM = 0.006f;   // band-limit footprint per metre of range (see sculptErosion)
 inline float sculptErosionK(constant CloudSculptParams &sp, constant SkyUniforms &u) {
     return saturate(sp.shape.z) * saturate(u.cloudShape.z * 1.4f);
 }
@@ -156,6 +157,12 @@ inline float sculptBillow(float n, float h) {
 // a missing octave contributes its mean, so a coarse sample and a fine one agree on average.
 inline float sculptErosion(float3 p, float h, float hd, constant SkyUniforms &u,
                            texture3d<float, access::sample> noiseVol) {
+    // BAND LIMIT (DH-1893 r8): the dome marches an unjittered train of 20-150 m steps (~1.2 % of
+    // the range along the low rays), so a 20-40 m tongue the 90 m octave leaves at a distant rim
+    // is hit by one texel's train and missed by the next — crumbs along every far rim. An octave
+    // fades to its mean as its period drops from 6 to 3 "steps" of 0.6 % of the range.
+    float px = max(length(p - u.cameraPos.xyz) * kSculptLodPerM, 1.0f);
+    float wA = saturate((260.0f / px - 3.0f) / 3.0f), wB = saturate((90.0f / px - 3.0f) / 3.0f);
     float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
     float3 q = float3(p.x - wind.x, p.y, p.z - wind.y);
     float nb = noiseVol.sample(volSampler, q * (1.0f / 700.0f) + float3(0.61f, 0.23f, 0.47f)).b;
@@ -164,13 +171,13 @@ inline float sculptErosion(float3 p, float h, float hd, constant SkyUniforms &u,
     float3 qb = float3(q.x * 0.866f - q.z * 0.5f, q.y * 1.3f, q.x * 0.5f + q.z * 0.866f) * (1.0f / 90.0f)
               + 0.35f * (a - 0.45f) + float3(0.57f, 0.43f, 0.11f);
     float b = noiseVol.sample(volSampler, qb).a;
-    float e = 0.55f * sculptBillow(a, h) + 0.34f * sculptBillow(b, h);
+    float e = 0.55f * mix(0.45f, sculptBillow(a, h), wA) + 0.34f * mix(0.45f, sculptBillow(b, h), wB);
     float fine = 0.11f * 0.45f;
     if (hd > 0.0f) {
         float3 qc = float3(q.x * 0.34f + q.z * 0.94f, q.y * 1.1f, -q.x * 0.94f + q.z * 0.34f) * (1.0f / 32.0f)
                   + 0.3f * (b - 0.45f) + float3(0.13f, 0.71f, 0.29f);
         float c = sculptBillow(noiseVol.sample(volSampler, qc).a, h);
-        float fc = mix(0.45f, c, saturate(hd));
+        float fc = mix(0.45f, c, saturate(hd) * saturate((32.0f / px - 3.0f) / 3.0f));
         float fe = 0.45f;
         if (hd > 1.0f) {
             float ee = sculptBillow(noiseVol.sample(volSampler, qc * 2.67f + float3(0.41f, 0.05f, 0.83f)).a, h);
@@ -186,9 +193,11 @@ inline float sculptErosion(float3 p, float h, float hd, constant SkyUniforms &u,
 // that reads as a fuzzy rim. The exponent relaxes toward 1 at the base, where wisps should stay
 // thin; and density itself rises with height (HZD15 pp. 37-38), so a base is translucent and
 // greyer while tops are hard and bright.
-inline float sculptSharpen(float dn, float h, constant CloudSculptParams &sp) {
+inline float sculptSharpen(float dn, float h, float far, constant CloudSculptParams &sp) {
     float top = smoothstep(0.05f, 0.35f, h);
-    float ex = mix(0.80f, 0.45f, top);
+    // Relaxed with range (`far` 0 near … 1 beyond ~8 km): a hard edge seen by one unjittered ray
+    // per dome texel is a staircase; far off the soft remap ramp is the edge the march can carry.
+    float ex = mix(mix(0.80f, 0.45f, top), 1.0f, far);
     return pow(dn, ex) * mix(0.65f, 1.0f, smoothstep(0.0f, 0.45f, h));
 }
 
@@ -201,11 +210,17 @@ inline float sculptDensity(float3 p, float hd, constant SkyUniforms &u,
     if (p.y < sp.slab.x || p.y > sp.slab.y) return 0.0f;
     float h = saturate((p.y - baseY) / max(topY - baseY, 1e-3f));
     float d = sculptField(p, cs);
-    if (d <= -sp.shape.x) return 0.0f;                      // clear air: one tap
+    // The rim band widens with distance (DH-1893 r8): 40 m is far thinner than the dome march's
+    // steps 10 km out, so whether a step lands in it is a coin toss per texel. At least ~0.8 % of
+    // the range wide, the train integrates it.
+    float ox = max(sp.shape.x, 1.4f * kSculptLodPerM * length(p - u.cameraPos.xyz));
+    if (d <= -ox) return 0.0f;                              // clear air: one tap
     float k = sculptErosionK(sp, u);
     if (hd < 0.0f) return sculptMaskCoarse(d, k, sp) * sculptWaterRamp(h);
-    float env = sculptEnvelope(d, sp);
-    return sculptSharpen(sculptRemap(env, sculptErosion(p, h, hd, u, noiseVol), k), h, sp)
+    float te = saturate((d + ox) / (ox + sp.shape.y));
+    float env = te * (2.0f - te);
+    float far = smoothstep(3000.0f, 8000.0f, length(p - u.cameraPos.xyz));
+    return sculptSharpen(sculptRemap(env, sculptErosion(p, h, hd, u, noiseVol), k), h, far, sp)
          * sculptWaterRamp(h);
 }
 
@@ -228,7 +243,9 @@ inline float3 sculptSampleLight(float3 pos, thread const CumulusLightIn &L, floa
     float tn = 0.0f;
     for (int k = 0; k < 3; ++k) {
         float s = kNear * (float(k) + fract(jit + float(k) * 0.618034f)) / 3.0f;
-        tn += sculptDensity(pos + Ld * s, hd, u, noiseVol, cs) * (kNear / 3.0f);
+        // The two finest octaves (32 / 12 m) shape what the eye sees, not the 10 m light steps:
+        // their means here (hd 0) — six noise taps a lit sample, the same shading.
+        tn += sculptDensity(pos + Ld * s, min(hd, 0.0f), u, noiseVol, cs) * (kNear / 3.0f);
     }
     float t0 = kNear;
     for (int k = 0; k < 5; ++k) {
@@ -259,6 +276,15 @@ inline float3 sculptSampleLight(float3 pos, thread const CumulusLightIn &L, floa
     // Open sky above and open air below from the light volume's cones (the procedural deck's
     // up / down probes, band-limited).
     float vis = pow(saturate(lv.y), sp.tune.z);
+    // Sky occlusion at the LOBE scale (DH-1896): the open-sky cone above is read from 47 m light
+    // voxels, so a crease between two turrets sees as much sky as their crowns and the inside of
+    // a cloud reads one tone. Four field taps up and out (70-130 m): the part of the upper
+    // hemisphere that lies inside a neighbouring lobe is sky this sample does not see.
+    float occ = saturate(sculptField(pos + float3(0.0f, 70.0f, 0.0f), cs) / 90.0f) * 0.34f
+              + saturate(sculptField(pos + float3(92.0f, 80.0f, 0.0f), cs) / 90.0f) * 0.22f
+              + saturate(sculptField(pos + float3(-46.0f, 80.0f, 80.0f), cs) / 90.0f) * 0.22f
+              + saturate(sculptField(pos + float3(-46.0f, 80.0f, -80.0f), cs) / 90.0f) * 0.22f;
+    vis *= 1.0f - 0.6f * occ;
     float visDn = pow(saturate(lv.w), sp.tune.w);
     return c + cumulusFill(pos, L, vis, 0.12f + 0.40f * visDn, u);
 }

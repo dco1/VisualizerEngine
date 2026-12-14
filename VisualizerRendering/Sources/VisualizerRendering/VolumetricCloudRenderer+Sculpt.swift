@@ -65,6 +65,8 @@ final class CloudSculptState {
     var puffs: MTLBuffer?
     var bounds: MTLBuffer?
     var cellsPerSide = 0
+    /// Whether the volumes hold a bake (a reader before the first one must bake; see `sunODCache`).
+    var baked = false
     var pipelines: [String: MTLComputePipelineState] = [:]
 }
 
@@ -150,7 +152,7 @@ extension VolumetricCloudRenderer {
     private func allocateSculptCells(_ n: Int) {
         let cells = n * n
         sculpt.puffs = device.makeBuffer(length: cells * CloudSculptState.puffsPerCell * 32, options: .storageModePrivate)
-        sculpt.bounds = device.makeBuffer(length: cells * 16, options: .storageModePrivate)
+        sculpt.bounds = device.makeBuffer(length: cells * 32, options: .storageModePrivate)   // per cell: puff box lo (w = occupied), hi
         sculpt.puffs?.label = "sculpt.puffs"; sculpt.bounds?.label = "sculpt.bounds"
         sculpt.cellsPerSide = n
     }
@@ -171,6 +173,7 @@ extension VolumetricCloudRenderer {
               let fp = sculptPipeline("cloudSculptField"), let mp = sculptPipeline("cloudSculptMass"),
               let lp = sculptPipeline("cloudSculptLight") else { return }
         guard let enc = cmd.makeComputeCommandEncoder() else { return }
+        sculpt.baked = true
         enc.label = "sculpt.bake"
         enc.setComputePipelineState(setup)
         enc.setBuffer(b.params, offset: 0, index: 0)

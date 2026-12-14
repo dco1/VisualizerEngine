@@ -837,12 +837,16 @@ public final class VolumetricCloudRenderer {
         defer { flushPendingAtmosphereLUT() }
 
         // ── IBL pass: cheap, every call ─────────────────────────────
+        // It reads the sculpted deck's LAST bake (DH-1893): the bake (~60 ms of GPU) rides with the
+        // throttled, keyed dome bake, not with this every-call pass — re-baking here cost every
+        // frame ~60-70 ms of GPU (perf-profile hero: settled 15 → 85 ms).
         if iblSem.wait(timeout: .now()) == .success {
             if !dispatchKernel(target: lightingEnvironmentTexture,
                                resolution: iblResolution,
                                label: "volSkyRender.ibl",
                                pipeline: pipeline,
-                               sem: iblSem) {
+                               sem: iblSem,
+                               bakesSculpt: false) {
                 iblSem.signal()
             }
         }
@@ -909,12 +913,14 @@ public final class VolumetricCloudRenderer {
                                  label: String,
                                  pipeline: MTLComputePipelineState,
                                  sem: DispatchSemaphore,
-                                 rows: Range<Int>? = nil) -> Bool {
+                                 rows: Range<Int>? = nil,
+                                 bakesSculpt: Bool = true) -> Bool {
         guard let cmd = commandQueue.makeCommandBuffer() else { return false }
         cmd.label = label
         encodePendingAtmosphereLUT(into: cmd)
         // A tiled bake sweeps the sun optical-depth cache with its FIRST strip only.
-        let od = sunODCache(for: pipeline, into: cmd, sweep: rows == nil || rows!.lowerBound == 0)
+        let od = sunODCache(for: pipeline, into: cmd, sweep: rows == nil || rows!.lowerBound == 0,
+                            bakesSculpt: bakesSculpt)
         guard let enc = cmd.makeComputeCommandEncoder() else { cmd.commit(); return false }
         enc.label = label
         enc.setComputePipelineState(pipeline)
@@ -1242,7 +1248,8 @@ public final class VolumetricCloudRenderer {
     /// The texture a cumulus dome kernel binds at texture(2) (nil for the other kernels), swept
     /// into `cmd` first when `sweep`. A cumulus kernel always gets a texture: without the sweep
     /// kernel it is the noise volume, whose red channel then stands in for the far optical depth.
-    private func sunODCache(for pipeline: MTLComputePipelineState, into cmd: MTLCommandBuffer, sweep: Bool) -> MTLTexture? {
+    private func sunODCache(for pipeline: MTLComputePipelineState, into cmd: MTLCommandBuffer, sweep: Bool,
+                            bakesSculpt: Bool = true) -> MTLTexture? {
         guard cumulusPipelines.contains(ObjectIdentifier(pipeline)) else { return nil }
         if sunODTexture == nil { sunODTexture = Self.makeSunODTexture(device: device) }
         if sunODPipeline == nil { sunODPipeline = pipelineCache.pipelineState(name: "volSkyCumulusSunOD", device: device) }
@@ -1251,7 +1258,7 @@ public final class VolumetricCloudRenderer {
             return noiseVolume.texture
         }
         // The sculpted deck reads its own light volume, baked here instead of the sweep (DH-1893).
-        if sweep { if sculpt.enabled { encodeSculptBake(into: cmd) } else { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) } }
+        if sweep { if sculpt.enabled { if bakesSculpt || !sculpt.baked { encodeSculptBake(into: cmd) } } else { Self.encodeSunODSweep(into: cmd, pipeline: p, texture: tex, noise: noiseVolume.texture, uniforms: uniformsBuffer) } }
         return tex
     }
 

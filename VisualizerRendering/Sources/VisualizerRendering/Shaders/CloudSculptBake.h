@@ -167,7 +167,7 @@ kernel void cloudSculptPuffs(device float4 *puffs                 [[buffer(0)]],
     uint idx = gid.y * n + gid.x;
     int K = min(int(sp.grid.z), kSculptPuffsMax);
     for (int k = 0; k < K; ++k) { puffs[(idx * uint(K) + uint(k)) * 2u + 1u] = float4(0.0f); }
-    bounds[idx] = float4(0.0f);
+    bounds[2u * idx] = float4(0.0f); bounds[2u * idx + 1u] = float4(0.0f);
 
     int2 cw = sp.cellBase.xy + int2(gid);
     float S = sp.grid.x;
@@ -210,12 +210,25 @@ kernel void cloudSculptPuffs(device float4 *puffs                 [[buffer(0)]],
             m = M.m; hasMain = true; R = M.R; H = M.H; C = M.C;
         }
     }
-    int nScrap = int(rng.next() * 3.4f * saturate(lc * 1.6f + 0.15f));
+    // Scraps: free fragments over the cell, and FRACTUS — small torn pieces hugging a cumulus'
+    // flanks near its base, the detached bits that make a real field look alive (DH-1893 r9).
+    // A ring piece is kept only inside this cell (+10 %), so no lobe reaches past the 3 × 3 cells
+    // a field voxel reads.
+    int nScrap = int(rng.next() * 5.5f * saturate(lc * 1.6f + 0.15f));
     for (int i = 0; i < nScrap && m + 2 <= K; ++i) {
-        float2 o = (float2(rng.next(), rng.next()) - 0.5f) * 1.2f * S;
-        float rs = mix(35.0f, 120.0f, rng.next() * rng.next()) * sp.tune.x;
-        if (hasMain && length(c0 + o - C.xz) < R * 1.15f + rs) continue;
-        float3 sc = float3(c0.x + o.x, baseY + rs * mix(0.5f, 1.4f, rng.next()), c0.y + o.y);
+        bool ring = hasMain && rng.next() < 0.55f;
+        float rs = mix(45.0f, 150.0f, rng.next() * rng.next()) * sp.tune.x * (ring ? 0.7f : 1.0f);
+        float2 o;
+        if (ring) {
+            float ang = rng.next() * 6.2831853f;
+            o = C.xz + float2(cos(ang), sin(ang)) * (R * mix(0.95f, 1.30f, rng.next()) + rs) - c0;
+            if (any(abs(o) > 0.6f * S)) continue;
+        } else {
+            o = (float2(rng.next(), rng.next()) - 0.5f) * 1.2f * S;
+            if (hasMain && length(c0 + o - C.xz) < R * 1.15f + rs) continue;
+        }
+        float3 sc = float3(c0.x + o.x, baseY + rs * (ring ? mix(0.4f, 0.9f, rng.next()) : mix(0.5f, 1.4f, rng.next())),
+                           c0.y + o.y);
         // A loose cluster of 2–4 bubbles, strung out along one axis: a fragment, not an egg.
         int nb = 2 + int(rng.next() * 2.99f);
         float a2 = rng.next() * 6.2831853f;
@@ -232,14 +245,17 @@ kernel void cloudSculptPuffs(device float4 *puffs                 [[buffer(0)]],
         }
     }
     if (m == 0) return;
-    float3 bc = hasMain ? C + float3(0.0f, H * 0.5f, 0.0f) : float3(c0.x, baseY + 120.0f, c0.y);
-    float br = 0.0f;
+    // The cell's puffs' axis-aligned box (each puff's radii + its blend), w = 1: occupied. A box,
+    // not a sphere: a sphere round a cell's scattered scraps covers the whole cell and every
+    // layer above the tops, so nothing tested as clear air.
+    float3 lo = float3(1e30f), hi = float3(-1e30f);
     for (int k = 0; k < m; ++k) {
         puffs[(idx * uint(K) + uint(k)) * 2u] = pc[k];
         puffs[(idx * uint(K) + uint(k)) * 2u + 1u] = pr[k];
-        br = max(br, length(pc[k].xyz - bc) + max(pr[k].x, max(pr[k].y, pr[k].z)) + pc[k].w);
+        float3 ext = pr[k].xyz + pc[k].w;
+        lo = min(lo, pc[k].xyz - ext); hi = max(hi, pc[k].xyz + ext);
     }
-    bounds[idx] = float4(bc, br);
+    bounds[2u * idx] = float4(lo, 1.0f); bounds[2u * idx + 1u] = float4(hi, 0.0f);
 }
 
 inline float sculptSmax(float a, float b, float k) {
@@ -267,6 +283,29 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
     float3 q = float3(p.x - wind.x, p.y, p.z - wind.y);       // wind frame (the puffs live here)
     float S = sp.grid.x;
     int n = int(sp.grid.y), K = min(int(sp.grid.z), kSculptPuffsMax);
+    // CLEAR AIR first (most voxels): the warp moves a lookup by at most ~0.38 × (700 + 300) m
+    // sideways and ~0.38 × (220 + 120) m up, and a voxel further than that (plus the far band)
+    // from every cell's puff box within reach is far whatever the noise says — skip the nine
+    // noise taps and the puff loops. Cells within 2 of q's: the warped lookup's 3 × 3 lies
+    // inside them.
+    {
+        int2 c0 = int2(floor(q.xz / S)) - sp.cellBase.xy;
+        bool near = false;
+        for (int dz = -2; dz <= 2 && !near; ++dz) {
+            for (int dx = -2; dx <= 2 && !near; ++dx) {
+                int2 c = c0 + int2(dx, dz);
+                if (c.x < 0 || c.y < 0 || c.x >= n || c.y >= n) continue;
+                uint ic = uint(c.y * n + c.x);
+                float4 lo = bounds[2u * ic];
+                if (lo.w <= 0.0f) continue;
+                float3 hi = bounds[2u * ic + 1u].xyz;
+                // Reach: the main loop's own 200 m band, plus the warp's ~380 m sideways / 130 m up.
+                float3 slack = float3(580.0f, 330.0f, 580.0f);
+                near = all(q >= lo.xyz - slack) && all(q <= hi + slack);
+            }
+        }
+        if (!near) { field.write(float4(kSculptFar, 0.0f, 0.0f, 0.0f), gid); return; }
+    }
     // DOMAIN WARP (periods ~1.4 km / 600 m, up to ~170 m): bends the stacked spheres so a cloud
     // leans, stretches and bulges instead of reading as a pile of balls. Applied to where the
     // puffs are looked up only — the flat base and the slab top below stay level.
@@ -285,8 +324,11 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
             int2 c = ci + int2(dx, dz);
             if (c.x < 0 || c.y < 0 || c.x >= n || c.y >= n) continue;
             uint idx = uint(c.y * n + c.x);
-            float4 bd = bounds[idx];
-            if (bd.w <= 0.0f || length(qp - bd.xyz) > bd.w - kSculptFar * 0.5f) continue;
+            float4 blo = bounds[2u * idx];
+            if (blo.w <= 0.0f) continue;
+            float3 bhi = bounds[2u * idx + 1u].xyz;
+            float3 bo = max(max(blo.xyz - qp, qp - bhi), 0.0f);
+            if (length(bo) > -kSculptFar * 0.5f) continue;   // beyond the far band of every puff here
             for (int k = 0; k < K; ++k) {
                 float4 r = puffs[(idx * uint(K) + uint(k)) * 2u + 1u];
                 if (r.x <= 0.0f) break;
@@ -300,6 +342,12 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
     }
     float baseY = u.cloudSlab.x, topY = u.cloudSlab.y, thick = max(topY - baseY, 1.0f);
     float cov = saturate(u.cloudShape.x), eros = saturate(u.cloudShape.z * 1.4f);
+    // Far outside every puff (the billows move d by under ~1.2 × shape.w, the sheet below only
+    // matters on a near-full deck): the value is the far band whatever they add — skip their taps.
+    if (d < kSculptFar - 1.2f * sp.shape.w && cov < 0.55f) {
+        field.write(float4(kSculptFar, 0.0f, 0.0f, 0.0f), gid);
+        return;
+    }
     // Low-frequency billows (periods ~900 / 300 m), warped; inverted Worley above the base.
     float nb = (noiseVol.sample(volSampler, q * (1.0f / 900.0f) + float3(0.21f, 0.47f, 0.66f)).b - 0.62f) / 0.17f;
     float a = noiseVol.sample(volSampler, q * (1.0f / 300.0f) + float3(0.13f, 0.59f, 0.83f) + 0.12f * nb).a;
@@ -321,7 +369,10 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
         d = sculptSmax(d, sheet, 150.0f);
     }
     // Flat base at the condensation level (a little ragged), and the slab's top.
-    float cut = baseY + 12.0f * clamp(nb, -1.5f, 1.5f);
+    // Ragged by tens of metres, not twelve: a real base sags under the thick cores and lifts at
+    // the edges, so it reads as a lit-and-shaded underside instead of one flat grey plane.
+    float cut = baseY + 22.0f * clamp(nb, -1.5f, 1.5f) + 26.0f * (bil - 0.5f)
+              - 0.10f * max(d, 0.0f);
     d = min(d, (p.y - cut) * 6.0f - sp.shape.x * 0.5f);   // steep: the envelope is full ~50 m up, a crisp base
     d = min(d, topY - p.y);
     field.write(float4(max(d, kSculptFar), 0.0f, 0.0f, 0.0f), gid);
