@@ -42,6 +42,8 @@ final class PostKnobs {
     /// deterministic capture and the same N frames produce the same frame on an idle or a loaded
     /// machine (Daydream Home DH-0043).
     var fixedFrameDelta: Double? = nil
+    /// Holds every particle where it is (no integration step) — a host capturing a still.
+    var particlesFrozen = false
     /// The scene animation clock, in **seconds since the session started** — reaches the GPU as
     /// `FrameUniforms.time` and drives every shader oscillator (`applyTreeWind`, `applySway`
     /// modes 2/3 (pendant, wind flap), the shadow passes' `shadowClock.x`, `applyCurveWind`,

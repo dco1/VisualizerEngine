@@ -648,7 +648,7 @@ extension IlluminatoramaRenderer {
         let now = CACurrentMediaTime()
         let dt = Float(max(0, min(0.05, fixedFrameDelta ?? (now - fxs.lastParticleTickTime))))
         fxs.lastParticleTickTime = now
-        guard dt > 0 else { return }
+        guard dt > 0, !particlesFrozen else { return }
         guard let enc = cb.makeComputeCommandEncoder() else { return }
         enc.label = "Illuminatorama.particles.step"
         enc.setComputePipelineState(fxs.particleStepPipeline)

@@ -10,6 +10,7 @@ extension IlluminatoramaRenderer {
     public var exposure: Float { get { kPost.exposure } set { kPost.exposure = newValue } _modify { yield &kPost.exposure } }
     public var postFXEasingTau: Double { get { kPost.postFXEasingTau } set { kPost.postFXEasingTau = newValue } _modify { yield &kPost.postFXEasingTau } }
     public var fixedFrameDelta: Double? { get { kPost.fixedFrameDelta } set { kPost.fixedFrameDelta = newValue } _modify { yield &kPost.fixedFrameDelta } }
+    public var particlesFrozen: Bool { get { kPost.particlesFrozen } set { kPost.particlesFrozen = newValue } _modify { yield &kPost.particlesFrozen } }
     public var time: Float { get { kPost.time } set { kPost.time = newValue } _modify { yield &kPost.time } }
     public var selectionOutlineEnabled: Bool { get { kPost.selectionOutlineEnabled } set { kPost.selectionOutlineEnabled = newValue } _modify { yield &kPost.selectionOutlineEnabled } }
     public var selectionOutline: HighlightOutlineStyle { get { kPost.selectionOutline } set { kPost.selectionOutline = newValue } _modify { yield &kPost.selectionOutline } }
