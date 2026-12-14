@@ -113,6 +113,8 @@ public final class IlluminatoramaRenderer {
     let kGI = GIKnobs()
     /// Daydream DH-1567 — the live GI probe grid (`IlluminatoramaRenderer+LiveGI.swift`).
     let lgi = LiveGIState()
+    /// Daydream DH-1915 — sun probes (`IlluminatoramaRenderer+SunProbe.swift`).
+    let sps = SunProbeState()
     let kLens = LensKnobs()
     let kGlass = GlassKnobs()
 

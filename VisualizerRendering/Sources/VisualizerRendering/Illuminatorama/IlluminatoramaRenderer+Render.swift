@@ -284,6 +284,8 @@ extension IlluminatoramaRenderer {
         updateRTAccel(cb)
         // Daydream DH-1567 — re-trace this frame's slice of the live GI probe grid. No-op unless enabled.
         encodeLiveGIUpdate(cb)
+        // Daydream DH-1915 — how much of each probed rectangle the sun reaches. No-op without probes or a TLAS.
+        encodeSunProbes(cb)
         // Hardware RT sun lighting (soft shadows + 1-bounce GI), added into the
         // HDR composite before particles / TAA / bloom. No-op unless enabled.
         //
