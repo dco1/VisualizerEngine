@@ -361,6 +361,8 @@ static inline float sunVisibility(
 // against the doctrine). So the slab stays an occluder here; the residual −19
 // is flagged as a Danny look-call in known-issues § S4.1.
 constant uint kRTSunShadowRayMask = 0x01 | 0x04;
+/// DH-1539 — how far past a thin translucent sheet (a curtain's two-skin shell is ≤ 6 mm) the far face's sun is looked up.
+constant float kThinSheetThroughMetres = 0.03;
 // Below this unshadowed luminance (HDR, pre-exposure) a portal's visibility is not traced —
 // the light's whole contribution is under a rounding error of the frame's exposure range.
 constant float kRTAreaShadowSkipLuma = 0.002;
@@ -2400,7 +2402,22 @@ kernel void illumi_lighting(
         }
         if (tt > 0.001) {
             float back = saturate(dot(-N, Ld));
-            float3 incident = frame.directionalLightColor * back * visibility;
+            // DH-1539 — the sun on the FAR face is the far face's own visibility, not this face's. A sheet that casts a
+            // sun shadow (a closed linen curtain must, or the sun pours through it onto the floor) puts its near face in
+            // its own far face's shadow, and `visibility` would black out exactly the backlit glow this term exists for.
+            // So look the sun up just past the sheet, on the light's side: the sheet still glows and still shadows the
+            // room behind it. Only where the sun is behind the sheet (back > 0); one extra lookup there.
+            float backVis = visibility;
+            if (back > 0.0) {
+                float3 through = N * kThinSheetThroughMetres;
+                if (kLightingRTSunShadow && kLightingShadowEnabled) {
+                    backVis = rtSunSoftVisibility(rtSunAccel, frame, rtPos - through, -N, Ld, gid);
+                } else {
+                    backVis = sunVisibility(shadowMap, shadowSampler, frame, worldPos - through, -N, back);
+                }
+                backVis *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
+            }
+            float3 incident = frame.directionalLightColor * back * backVis;
             float3 skyBack = float3(0.0);
             if (kLightingIBLEnabled) {
                 constexpr sampler ttSampler(filter::linear, mip_filter::linear);
