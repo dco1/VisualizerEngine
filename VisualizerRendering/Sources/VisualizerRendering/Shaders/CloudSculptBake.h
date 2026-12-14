@@ -215,7 +215,18 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
     float3 q = float3(p.x - wind.x, p.y, p.z - wind.y);       // wind frame (the puffs live here)
     float S = sp.grid.x;
     int n = int(sp.grid.y), K = min(int(sp.grid.z), kSculptPuffsMax);
-    int2 ci = int2(floor(q.xz / S)) - sp.cellBase.xy;
+    // DOMAIN WARP (periods ~1.4 km / 600 m, up to ~170 m): bends the stacked spheres so a cloud
+    // leans, stretches and bulges instead of reading as a pile of balls. Applied to where the
+    // puffs are looked up only — the flat base and the slab top below stay level.
+    float erosW = saturate(u.cloudShape.z * 1.4f);
+    float3 w1 = float3(noiseVol.sample(volSampler, q * (1.0f / 1400.0f) + float3(0.11f, 0.37f, 0.53f)).b,
+                       noiseVol.sample(volSampler, q * (1.0f / 1400.0f) + float3(0.73f, 0.19f, 0.07f)).b,
+                       noiseVol.sample(volSampler, q * (1.0f / 1400.0f) + float3(0.29f, 0.83f, 0.41f)).b) - 0.62f;
+    float3 w2 = float3(noiseVol.sample(volSampler, q * (1.0f / 600.0f) + float3(0.47f, 0.61f, 0.13f)).b,
+                       noiseVol.sample(volSampler, q * (1.0f / 600.0f) + float3(0.05f, 0.31f, 0.89f)).b,
+                       noiseVol.sample(volSampler, q * (1.0f / 600.0f) + float3(0.67f, 0.97f, 0.23f)).b) - 0.62f;
+    float3 qp = q + (w1 * float3(700.0f, 220.0f, 700.0f) + w2 * float3(300.0f, 120.0f, 300.0f)) * erosW;
+    int2 ci = int2(floor(qp.xz / S)) - sp.cellBase.xy;
     float d = kSculptFar, dBest = kSculptFar, rDom = 0.0f;   // rDom: the lobe that owns this point
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
@@ -223,12 +234,12 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
             if (c.x < 0 || c.y < 0 || c.x >= n || c.y >= n) continue;
             uint idx = uint(c.y * n + c.x);
             float4 bd = bounds[idx];
-            if (bd.w <= 0.0f || length(q - bd.xyz) > bd.w - kSculptFar * 0.25f) continue;
+            if (bd.w <= 0.0f || length(qp - bd.xyz) > bd.w - kSculptFar * 0.5f) continue;
             for (int k = 0; k < K; ++k) {
                 float4 r = puffs[(idx * uint(K) + uint(k)) * 2u + 1u];
                 if (r.x <= 0.0f) break;
                 float4 pc = puffs[(idx * uint(K) + uint(k)) * 2u];
-                float e = length((q - pc.xyz) / r.xyz);
+                float e = length((qp - pc.xyz) / r.xyz);
                 float de = min(r.x, min(r.y, r.z)) * (1.0f - e);
                 d = sculptSmax(d, de, pc.w);
                 if (de > dBest) { dBest = de; rDom = min(r.x, min(r.y, r.z)); }
@@ -259,7 +270,7 @@ kernel void cloudSculptField(texture3d<float, access::write> field [[texture(0)]
     }
     // Flat base at the condensation level (a little ragged), and the slab's top.
     float cut = baseY + 12.0f * clamp(nb, -1.5f, 1.5f);
-    d = min(d, (p.y - cut) * 1.5f);
+    d = min(d, (p.y - cut) * 6.0f - sp.shape.x * 0.5f);   // steep: the envelope is full ~50 m up, a crisp base
     d = min(d, topY - p.y);
     field.write(float4(max(d, kSculptFar), 0.0f, 0.0f, 0.0f), gid);
 }
@@ -277,13 +288,13 @@ kernel void cloudSculptMass(texture3d<float, access::write> mass   [[texture(0)]
     float3 uv = (float3(gid) + 0.5f) / float3(W, D, L);
     float3 hv = 0.25f / float3(W, D, L);
     float baseY = u.cloudSlab.x, thick = max(u.cloudSlab.y - u.cloudSlab.x, 1.0f);
-    float acc = 0.0f;
+    float acc = 0.0f, kE = sculptErosionK(sp, u);
     for (int k = 0; k < 8; ++k) {
         float3 o = float3((k & 1) ? hv.x : -hv.x, (k & 2) ? hv.y : -hv.y, (k & 4) ? hv.z : -hv.z);
         float3 t = uv + o;
         float d = field.sample(sculptSampler, t, level(0.0f)).r;
         float y = sp.slab.x + t.z * (sp.slab.y - sp.slab.x);
-        acc += sculptMaskCoarse(d, sp) * sculptWaterRamp(saturate((y - baseY) / thick));
+        acc += sculptMaskCoarse(d, kE, sp) * sculptWaterRamp(saturate((y - baseY) / thick));
     }
     mass.write(float4(acc * 0.125f, 0.0f, 0.0f, 0.0f), gid);
 }

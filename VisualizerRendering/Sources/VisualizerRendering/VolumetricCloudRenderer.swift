@@ -622,8 +622,9 @@ public final class VolumetricCloudRenderer {
         public var cumulusSculpted = false
         /// The world cell one cumulus may occupy (m); 0 = 0.36 / horizontalScale (~1.3 km for Scattered).
         public var sculptCellMeters: Float = 0
-        /// Edge outside (m), edge inside (m), surface-detail amplitude (m), macro-billow amplitude (m).
-        public var sculptShape = SIMD4<Float>(3, 10, 22, 90)
+        /// Density envelope: band outside the surface (m), depth to full density inside (m); erosion
+        /// strength (0…1, × Erosion); macro-billow amplitude baked into the field (m).
+        public var sculptShape = SIMD4<Float>(40, 180, 0.85, 90)
         /// The sculpted deck's extinction as a multiple of `density` (which is tuned for the
         /// procedural deck's soft threshold ramp).
         public var sculptExtinction: Float = 2.5

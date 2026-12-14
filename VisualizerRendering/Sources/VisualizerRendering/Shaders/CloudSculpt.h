@@ -121,44 +121,68 @@ inline float4 sculptLight(float3 p, float lod, thread const CloudSculpt &cs) {
 // Liquid water grows with height above the base (near-adiabatic): the procedural deck's ramp.
 inline float sculptWaterRamp(float h) { return mix(0.30f, 1.25f, smoothstep(0.0f, 0.75f, h)); }
 
-// The density a light-march / bake reads: the field's mask without surface detail.
-inline float sculptMaskCoarse(float d, constant CloudSculptParams &sp) {
-    return smoothstep(-sp.shape.x - 25.0f, sp.shape.y + 25.0f, d);
+// DENSITY = an ENVELOPE carved by EROSION, both in density space (Schneider's Nubis remap; the
+// procedural deck's core ramp + billows). The first build put density on a 13 m shell —
+// smoothstep(-3, 10, d) — so every cloud was a solid cotton ball with a uniformly fuzzy rim, and
+// Danny judged the deck less realistic than the procedural one (2026-12-13). Now:
+//   envelope: 0 at `shape.x` m outside the surface, rising over `shape.x + shape.y` m to 1 deep
+//             inside — a cloud thins toward its edge, so its margin is translucent and its core dense;
+//   erosion:  Worley octaves (periods 260 / 90 / 32 / 12 m) remove density where the envelope is
+//             thin, so edges tear into cauliflower lobes above and threads near the base, while the
+//             core only gains tone. Strength `shape.z` (0…1) × the Erosion setting.
+inline float sculptEnvelope(float d, constant CloudSculptParams &sp) {
+    float t = saturate((d + sp.shape.x) / (sp.shape.x + sp.shape.y));
+    return t * (2.0f - t);   // ease-out: a defined margin, then a slow climb to the core
+}
+inline float sculptErosionK(constant CloudSculptParams &sp, constant SkyUniforms &u) {
+    return saturate(sp.shape.z) * saturate(u.cloudShape.z * 1.4f);
+}
+inline float sculptRemap(float env, float e, float k) {
+    float c = e * k;
+    return saturate((env - c) / max(1.0f - c, 0.05f));
+}
+// The density a light-march / bake reads: the envelope eroded by the octaves' MEAN.
+inline float sculptMaskCoarse(float d, float k, constant CloudSculptParams &sp) {
+    return sculptRemap(sculptEnvelope(d, sp), 0.45f, k);
 }
 
-// SURFACE DETAIL: domain-warped Worley octaves ADDED to the distance, evaluated only within a
-// band of the surface (Cloud Lab's boundary pass). Inverted Worley (round bulges) above the base,
-// plain Worley (threads, wisps) in the lowest fifth. `hd` 0…2 adds the two finest octaves the
-// pixel can resolve. Periods ~120 / 45 / 17 / 6.5 m; amplitudes sum to `shape.z`.
-inline float sculptSurfaceDetail(float3 p, float h, float hd, constant SkyUniforms &u,
-                                 texture3d<float, access::sample> noiseVol, constant CloudSculptParams &sp) {
+// Worley, plain (threads, wisps) in the lowest fifth of the slab, inverted (round lobes, high
+// in the creases) above it.
+inline float sculptBillow(float n, float h) {
+    float w = saturate((n - 0.2f) * 1.8f);
+    return mix(w, 1.0f - w, smoothstep(0.08f, 0.25f, h));
+}
+// The erosion field 0…1 (mean ~0.45). `hd` 0…2 adds the two finest octaves the pixel resolves;
+// a missing octave contributes its mean, so a coarse sample and a fine one agree on average.
+inline float sculptErosion(float3 p, float h, float hd, constant SkyUniforms &u,
+                           texture3d<float, access::sample> noiseVol) {
     float2 wind = u.windTime.xy * u.windTime.z * u.windTime.w;
     float3 q = float3(p.x - wind.x, p.y, p.z - wind.y);
-    float amp = sp.shape.z * saturate(u.cloudShape.z * 1.4f);
-    float a = noiseVol.sample(volSampler, q * (1.0f / 120.0f) + float3(0.31f, 0.17f, 0.73f)).a;
-    float3 qb = float3(q.x * 0.866f - q.z * 0.5f, q.y, q.x * 0.5f + q.z * 0.866f) * (1.0f / 45.0f)
-              + 0.35f * (a - 0.45f);
-    float b = noiseVol.sample(volSampler, qb + float3(0.57f, 0.43f, 0.11f)).a;
-    float billow = mix(saturate((a - 0.2f) * 1.8f), 1.0f - saturate((a - 0.2f) * 1.8f), smoothstep(0.08f, 0.25f, h));
-    float billowB = mix(saturate((b - 0.2f) * 1.8f), 1.0f - saturate((b - 0.2f) * 1.8f), smoothstep(0.08f, 0.25f, h));
-    float r = amp * (0.55f * (billow - 0.5f) + 0.28f * (billowB - 0.5f));
+    float nb = noiseVol.sample(volSampler, q * (1.0f / 700.0f) + float3(0.61f, 0.23f, 0.47f)).b;
+    float3 qa = float3(q.x, q.y * 1.2f, q.z) * (1.0f / 260.0f) + 0.6f * (nb - 0.62f) + float3(0.31f, 0.17f, 0.73f);
+    float a = noiseVol.sample(volSampler, qa).a;
+    float3 qb = float3(q.x * 0.866f - q.z * 0.5f, q.y * 1.3f, q.x * 0.5f + q.z * 0.866f) * (1.0f / 90.0f)
+              + 0.35f * (a - 0.45f) + float3(0.57f, 0.43f, 0.11f);
+    float b = noiseVol.sample(volSampler, qb).a;
+    float e = 0.55f * sculptBillow(a, h) + 0.34f * sculptBillow(b, h);
+    float fine = 0.11f * 0.45f;
     if (hd > 0.0f) {
-        float3 qc = float3(q.x * 0.34f + q.z * 0.94f, q.y * 1.1f, -q.x * 0.94f + q.z * 0.34f) * (1.0f / 17.0f)
-                  + 0.3f * (b - 0.45f);
-        float c = noiseVol.sample(volSampler, qc + float3(0.13f, 0.71f, 0.29f)).a;
-        float cb = mix(saturate((c - 0.2f) * 1.8f), 1.0f - saturate((c - 0.2f) * 1.8f), smoothstep(0.08f, 0.25f, h));
-        r += amp * 0.12f * (cb - 0.5f) * saturate(hd);
+        float3 qc = float3(q.x * 0.34f + q.z * 0.94f, q.y * 1.1f, -q.x * 0.94f + q.z * 0.34f) * (1.0f / 32.0f)
+                  + 0.3f * (b - 0.45f) + float3(0.13f, 0.71f, 0.29f);
+        float c = sculptBillow(noiseVol.sample(volSampler, qc).a, h);
+        float fc = mix(0.45f, c, saturate(hd));
+        float fe = 0.45f;
         if (hd > 1.0f) {
-            float e = noiseVol.sample(volSampler, qc * 2.6f + float3(0.41f, 0.05f, 0.83f)).a;
-            float eb = mix(saturate((e - 0.2f) * 1.8f), 1.0f - saturate((e - 0.2f) * 1.8f), smoothstep(0.08f, 0.25f, h));
-            r += amp * 0.05f * (eb - 0.5f) * saturate(hd - 1.0f);
+            float ee = sculptBillow(noiseVol.sample(volSampler, qc * 2.67f + float3(0.41f, 0.05f, 0.83f)).a, h);
+            fe = mix(0.45f, ee, saturate(hd - 1.0f));
         }
+        fine = 0.08f * fc + 0.03f * fe;
     }
-    return r;
+    return e + fine;
 }
 
 // The sculpted deck's density at `p`, in the procedural deck's units (0 … ~1.25 before
-// `cloudShape.y`). `hd` < 0: the coarse mask a light march or probe needs (no surface detail).
+// `cloudShape.y`). `hd` < 0: the coarse mask a light march or probe needs (no erosion taps).
 inline float sculptDensity(float3 p, float hd, constant SkyUniforms &u,
                            texture3d<float, access::sample> noiseVol, thread const CloudSculpt &cs) {
     constant CloudSculptParams &sp = *cs.p;
@@ -166,12 +190,11 @@ inline float sculptDensity(float3 p, float hd, constant SkyUniforms &u,
     if (p.y < sp.slab.x || p.y > sp.slab.y) return 0.0f;
     float h = saturate((p.y - baseY) / max(topY - baseY, 1e-3f));
     float d = sculptField(p, cs);
-    if (hd < 0.0f) return sculptMaskCoarse(d, sp) * sculptWaterRamp(h);
-    float amp = sp.shape.z;
-    if (d < -(amp + sp.shape.x)) return 0.0f;               // clear air: one tap
-    if (d < sp.shape.y + amp) d += sculptSurfaceDetail(p, h, hd, u, noiseVol, sp);
-    float m = smoothstep(-sp.shape.x, sp.shape.y, d);
-    return m * sculptWaterRamp(h);
+    if (d <= -sp.shape.x) return 0.0f;                      // clear air: one tap
+    float k = sculptErosionK(sp, u);
+    if (hd < 0.0f) return sculptMaskCoarse(d, k, sp) * sculptWaterRamp(h);
+    float env = sculptEnvelope(d, sp);
+    return sculptRemap(env, sculptErosion(p, h, hd, u, noiseVol), k) * sculptWaterRamp(h);
 }
 
 // Everything that lights one sculpted sample: the procedural `cumulusSampleLight`'s terms, with
