@@ -199,6 +199,8 @@ struct RTInstUniforms {
     // Daydream DH-0952 — the reflection's sampling (`rtReflSampling`): bit 0 progressive Sobol cone, bits 8–15
     // the frame stride (see the reflection block). 0 ⇒ byte-identical.
     uint  reflSampling;
+    // 1 ⇒ the host has given up on this frame (`abortCommittedFrame`); written by the CPU while the GPU runs.
+    uint  abortRequested;
 };
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
@@ -2280,6 +2282,7 @@ kernel void illumi_rt_lighting_tlas(
     const device float4*                  preOrigin   [[buffer(30), function_constant(kRTPreOrigin)]],
     uint2 gid [[thread_position_in_grid]])
 {
+    if (u.abortRequested != 0u) return;
     if (gid.x >= u.width || gid.y >= u.height) return;
     float depth = gDepth.read(gid).r;
     if (u.specDenoise != 0u) rtSpecular.write(half4(0.0h), gid);   // DH-0539 — untraced until proven otherwise
@@ -2957,6 +2960,7 @@ kernel void illumi_rt_trace_first(
     device float4*                  preOrigin  [[buffer(30)]],
     uint2 gid [[thread_position_in_grid]])
 {
+    if (u.abortRequested != 0u) return;
     if (gid.x >= u.width || gid.y >= u.height) return;
     float depth = gDepth.read(gid).r;
     if (depth >= 0.99999) return;
@@ -3139,6 +3143,7 @@ kernel void illumi_path_wf_init(
     device float4*                  preOrigin  [[buffer(30)]],
     uint i [[thread_position_in_grid]])
 {
+    if (u.abortRequested != 0u) return;
     if (i >= tile.pixels) return;
     uint base = i * u.giRays;
     for (uint g = 0u; g < u.giRays; ++g) state[base + g].flags = 0u;
@@ -3219,6 +3224,7 @@ kernel void illumi_path_wf_shade(
     const device float4*                   layerInstances [[buffer(26)]],
     uint tid [[thread_position_in_grid]])
 {
+    if (u.abortRequested != 0u) return;
     if (tid >= tile.paths) return;
     uint flags = state[tid].flags;
     if ((flags & kWFAlive) == 0u) return;
