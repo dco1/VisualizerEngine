@@ -70,6 +70,17 @@ final class CloudSculptLookTests: XCTestCase {
                 }
                 ms.sort()
                 print(String(format: "SCULPT BAKE: median %.1f ms (min %.1f, max %.1f)", ms[2], ms[0], ms[4]))
+                // What a time scrub pays per dome re-bake: the sun moved, the deck did not — lights only.
+                var relight: [Double] = []
+                for i in 0..<5 {
+                    cloud.sculpt.frame?.sunDir.y += (i % 2 == 0 ? 0.01 : -0.01)
+                    guard let cb = engine.commandQueue.makeCommandBuffer() else { throw XCTSkip("no cb") }
+                    cloud.encodeSculptBake(into: cb, force: false)
+                    cb.commit(); cb.waitUntilCompleted()  // gpu-ok: test harness timing
+                    relight.append((cb.gpuEndTime - cb.gpuStartTime) * 1000)
+                }
+                relight.sort()
+                print(String(format: "SCULPT RELIGHT (sun moved): median %.1f ms", relight[2]))
                 try Self.printVolumeStats(cloud, device: device, queue: engine.commandQueue)
                 cloud.renderNow(params: p, blocking: true)
             }
