@@ -191,6 +191,8 @@ final class PostFXState {
 
     /// This frame's adapted HDR (nil = the pass didn't run). Reset before DOF each frame.
     var localToneMapOutput: MTLTexture?
+    /// This frame's white-balanced HDR (nil = the pass didn't run). Reset with the one above.
+    var autoWhiteBalanceOutput: MTLTexture?
     /// The eye's foveation for the frame being encoded (`applyObserver`); nil = none.
     var foveation: IlluminatoramaFoveation?
     /// The last frame was the eye's — so a change of observer snaps the eased camera dials.

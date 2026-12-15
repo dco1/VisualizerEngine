@@ -203,6 +203,11 @@ final class PostKnobs {
     /// after the exposure meter (the meter never sees its own adaptation). `strength == 0`
     /// (default) ⇒ not encoded ⇒ byte-identical frames for every scene that doesn't opt in.
     var localToneMapping = IlluminatoramaLocalToneMapping()
+    /// **Automatic white balance** (`IlluminatoramaAutoWhiteBalance`) — the camera's: the light's
+    /// colour measured as radiance ÷ albedo and printed neutral by `degree`. After DOF, before the
+    /// selection outline, local tone mapping, bloom and the tonemap. `degree == 0` (default) ⇒ not
+    /// encoded ⇒ byte-identical frames.
+    var autoWhiteBalance = IlluminatoramaAutoWhiteBalance()
     /// Who is looking at the finished frame: the camera (the settings above and in the film and
     /// lens knobs, as the host left them) or a person (`IlluminatoramaObserver`, DH-1852).
     var observer: IlluminatoramaObserver = .photograph

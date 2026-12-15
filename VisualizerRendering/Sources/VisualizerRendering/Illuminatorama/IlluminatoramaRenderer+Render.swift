@@ -356,9 +356,13 @@ extension IlluminatoramaRenderer {
         // the tonemap binds the exposure buffer.
         encodeExposureEstimate(cb)
         pfx.localToneMapOutput = nil
+        pfx.autoWhiteBalanceOutput = nil
         // Depth of field on the resolved HDR before bloom, so out-of-focus
         // bright dust motes bloom into soft bokeh. No-op unless enabled.
         encodeDOFPass(cb)
+        // The camera's automatic white balance (opt-in), before the outline so the selection
+        // halo is drawn on the balanced frame, not tinted by it.
+        encodeAutoWhiteBalance(cb)
         // Feathered halo glow around selected objects. After DOF (outline stays
         // sharp even on out-of-focus geometry) and before bloom (halo blooms soft).
         encodeSelectionOutlinePass(cb)

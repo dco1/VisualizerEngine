@@ -44,6 +44,10 @@ extension IlluminatoramaRenderer {
     public var tonemapSaturation: Float { get { kPost.tonemapSaturation } set { kPost.tonemapSaturation = newValue } _modify { yield &kPost.tonemapSaturation } }
     public var observer: IlluminatoramaObserver { get { kPost.observer } set { kPost.observer = newValue } _modify { yield &kPost.observer } }
     public var localToneMapping: IlluminatoramaLocalToneMapping { get { kPost.localToneMapping } set { kPost.localToneMapping = newValue } _modify { yield &kPost.localToneMapping } }
+    public var autoWhiteBalance: IlluminatoramaAutoWhiteBalance { get { kPost.autoWhiteBalance } set { kPost.autoWhiteBalance = newValue } _modify { yield &kPost.autoWhiteBalance } }
+    /// The light colour (unit luminance) the automatic white balance measured on the latest
+    /// completed frame — nil when it is off or has not run.
+    public var lastMeasuredLightColour: SIMD3<Float>? { autoWhiteBalance.isEnabled ? autoWhiteBalancePass.lastLightColour : nil }
     public var whiteBalanceK: Float { get { kPost.whiteBalanceK } set { kPost.whiteBalanceK = newValue } _modify { yield &kPost.whiteBalanceK } }
     public var tint: Float { get { kPost.tint } set { kPost.tint = newValue } _modify { yield &kPost.tint } }
     public var shadows: Float { get { kPost.shadows } set { kPost.shadows = newValue } _modify { yield &kPost.shadows } }

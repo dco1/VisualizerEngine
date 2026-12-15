@@ -150,7 +150,18 @@ extension IlluminatoramaRenderer {
     }
 
     var bloomTonemapSource: MTLTexture {
-        pfx.localToneMapOutput ?? (dofs.dofApplied ? dofs.dofOutputTexture : nil) ?? displaySource
+        pfx.localToneMapOutput ?? pfx.autoWhiteBalanceOutput ?? (dofs.dofApplied ? dofs.dofOutputTexture : nil) ?? displaySource
+    }
+
+    // ── Automatic white balance (IlluminatoramaAutoWhiteBalance.swift) ─────
+    /// The camera's AWB on the post-DOF HDR: the light's colour measured from the G-buffer albedo,
+    /// the frame re-balanced by `autoWhiteBalance.degree`. No-op unless enabled.
+    func encodeAutoWhiteBalance(_ cb: MTLCommandBuffer) {
+        guard autoWhiteBalance.isEnabled else { return }
+        pfx.autoWhiteBalanceOutput = autoWhiteBalancePass.encode(
+            cb, source: bloomTonemapSource, albedo: gbs.gbufferAlbedoMet, exposureBuffer: pfx.exposureBuffer,
+            hostExposure: pfx.easedExposure / preExposureDivisor, autoExposure: autoExposureEnabled,
+            settings: autoWhiteBalance, makeEncoder: { self.timedComputeEncoder(cb, $0) })
     }
 
     // ── Local tone mapping (IlluminatoramaLocalToneMap.swift) ─────────────
