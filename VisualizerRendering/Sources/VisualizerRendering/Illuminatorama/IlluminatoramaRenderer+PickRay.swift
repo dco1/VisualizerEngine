@@ -17,7 +17,8 @@ extension IlluminatoramaRenderer {
         let w = max(Float(viewport.width), 1), h = max(Float(viewport.height), 1)
         let uv = coverUVRect(viewportWidth: Int(w), viewportHeight: Int(h))
         let cu = Float(vp.x) / w * uv.x + uv.z, cv = Float(vp.y) / h * uv.y + uv.w
-        let ndcX = 2 * cu - 1, ndcY = 1 - 2 * cv
+        // An off-axis camera (`lensShift`) moved the picture by the shift: take it back off first.
+        let ndcX = 2 * cu - 1 - cam.lensShift.x, ndcY = 1 - 2 * cv - cam.lensShift.y
         let f = simd_normalize(cam.target - cam.position)
         let s = simd_normalize(simd_cross(f, cam.up))
         let up = simd_cross(s, f)

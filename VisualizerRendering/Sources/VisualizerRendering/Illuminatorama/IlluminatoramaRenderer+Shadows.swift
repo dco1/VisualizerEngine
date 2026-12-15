@@ -188,6 +188,9 @@ extension IlluminatoramaRenderer {
             // rather than fail loudly.
             let (hHN, hWN) = camera.halfExtents(atViewDistance: n)
             let (hHF, hWF) = camera.halfExtents(atViewDistance: f)
+            // An off-axis camera (`lensShift`) slides each slice's rectangle off the view axis.
+            let cN = camera.frustumCenter(atViewDistance: n)
+            let cF = camera.frustumCenter(atViewDistance: f)
             // View-space corners (Metal/right-handed: looking down -Z), generated
             // procedurally from the index bits (b0 = ±x, b1 = ±y, b2 = near/far)
             // — same 8 corners the old literal arrays held, no allocation.
@@ -195,8 +198,9 @@ extension IlluminatoramaRenderer {
                 let isFar = (i & 4) != 0
                 let d: Float = isFar ? f : n
                 let hH = isFar ? hHF : hHN, hW = isFar ? hWF : hWN
-                let v = SIMD4<Float>((i & 1) == 0 ? -hW : hW,
-                                     (i & 2) == 0 ? -hH : hH, -d, 1)
+                let c = isFar ? cF : cN
+                let v = SIMD4<Float>(c.right + ((i & 1) == 0 ? -hW : hW),
+                                     c.up + ((i & 2) == 0 ? -hH : hH), -d, 1)
                 let w = invView * v
                 return SIMD3(w.x, w.y, w.z)
             }

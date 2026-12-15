@@ -122,6 +122,21 @@ public struct IlluminatoramaCamera {
     public var zFar: Float
     /// Perspective (default) or parallel. See `Projection`.
     public var projection: Projection
+    /// **Lens shift** — a view camera's rise/fall and shift, in NDC (clip.xy += shift · clip.w: a
+    /// shift of 1 moves the picture by half its own height or width). The picture moves by the
+    /// shift, so the frame looks the OTHER way: a NEGATIVE y is a rise (the frame takes in more
+    /// above), a positive y a fall. The frustum slides OFF-AXIS under a fixed eye and
+    /// a fixed view direction, so the picture is re-framed without turning the camera: hold the
+    /// camera level and raise the lens, and verticals stay vertical while the frame still takes in
+    /// the top of a building (Daydream "Straight verticals"). Folded into `projectionMatrix`, so
+    /// every pass, cull, motion vector and pick that reads the matrix agrees with it; the
+    /// cascade fitter and `pickRay` read `frustumCenter(atViewDistance:)`. Zero (default) leaves
+    /// every matrix bit-identical.
+    ///
+    /// Distinct from the renderer's `projectionShiftNDC` (a per-frame post knob kept OUT of the
+    /// motion vectors, for sub-pixel audits and the aperture-sampled reference): this one is part
+    /// of the camera, so moving it is real camera motion.
+    public var lensShift: SIMD2<Float> = .zero
 
     public init(
         position: SIMD3<Float>,
@@ -131,7 +146,8 @@ public struct IlluminatoramaCamera {
         aspect: Float = 16.0 / 9.0,
         zNear: Float = 0.1,
         zFar: Float = 200,
-        projection: Projection = .perspective
+        projection: Projection = .perspective,
+        lensShift: SIMD2<Float> = .zero
     ) {
         self.position = position
         self.target = target
@@ -141,6 +157,7 @@ public struct IlluminatoramaCamera {
         self.zNear = zNear
         self.zFar = zFar
         self.projection = projection
+        self.lensShift = lensShift
     }
 
     /// True when this camera projects in parallel. Read it rather than pattern-matching
@@ -167,6 +184,16 @@ public struct IlluminatoramaCamera {
         }
     }
 
+    /// Where the (off-axis) frustum's centre sits at view-space distance `d`, as offsets along the
+    /// camera's up and right axes — minus `lensShift` times `halfExtents` (the picture slides by
+    /// the shift, the frame the other way). Zero for an on-axis camera. A frustum corner is
+    /// `centre ± halfExtents`.
+    public func frustumCenter(atViewDistance d: Float) -> (up: Float, right: Float) {
+        guard lensShift != .zero else { return (0, 0) }
+        let e = halfExtents(atViewDistance: d)
+        return (-lensShift.y * e.height, -lensShift.x * e.width)
+    }
+
     public var viewMatrix: simd_float4x4 {
         let f = simd_normalize(target - position)
         let s = simd_normalize(simd_cross(f, up))
@@ -186,12 +213,14 @@ public struct IlluminatoramaCamera {
         switch projection {
         case .perspective:
             // Right-handed perspective with depth range [0, 1] (Metal-conventional).
+            // `lensShift` is clip.xy += shift · clip.w, and clip.w = −z_view: the third column's
+            // x/y terms — the standard off-centre frustum. Zero shift is the symmetric matrix.
             let yScale = 1 / tan(fovYRadians * 0.5)
             let xScale = yScale / aspect
             return simd_float4x4(
                 SIMD4(xScale, 0, 0, 0),
                 SIMD4(0, yScale, 0, 0),
-                SIMD4(0, 0, -zFar / zRange, -1),
+                SIMD4(-lensShift.x, -lensShift.y, -zFar / zRange, -1),
                 SIMD4(0, 0, -(zFar * zNear) / zRange, 0)
             )
         case .orthographic(let halfHeight):
@@ -206,7 +235,7 @@ public struct IlluminatoramaCamera {
                 SIMD4(1 / hW, 0, 0, 0),
                 SIMD4(0, 1 / hH, 0, 0),
                 SIMD4(0, 0, -1 / zRange, 0),
-                SIMD4(0, 0, -zNear / zRange, 1)
+                SIMD4(lensShift.x, lensShift.y, -zNear / zRange, 1)   // clip.w = 1: a plain slide
             )
         }
     }
