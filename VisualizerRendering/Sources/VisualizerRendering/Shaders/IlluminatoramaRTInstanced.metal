@@ -2246,6 +2246,11 @@ kernel void illumi_rt_lighting_tlas(
     // `u.reflReplacesIBL`; a 1×1 dummy otherwise).
     texture2d<half, access::read>         specIBL     [[texture(9)]],
     texture2d<half, access::read>         diffSky     [[texture(10)]],
+    // Daydream DH-1932 — CONTACT occlusion for the traced indirect: the AO field (half-res, 1 = open), bound only
+    // when the host asks (`rtTracedIndirectAO`); otherwise the neutral 1.0 texture, so the multiply below is exact.
+    // The traced GI resolves a room's occlusion but not the last centimetres at an object's foot: a counter point
+    // there gets as much bounce as open counter, and the export had no contact shadow at all.
+    texture2d<half, access::read>         contactAO   [[texture(18)]],
     // DH-1014 — the split-sum DFG LUT + the G-buffer emission (its alpha carries the cloth
     // sheen), read only under `kPathFlagLayered*` (`layeredRTWeights`).
     texture2d<half, access::sample>       dfgLUT      [[texture(11)]],
@@ -2902,6 +2907,20 @@ kernel void illumi_rt_lighting_tlas(
     //     fixed-radius bilateral) clean it before it reaches the composite.
     // Sky pixels early-out at the top, so `rtDiffuse` is left untouched there and
     // the denoise pass guards on the same depth test.
+    // Daydream DH-1932 — the contact AO, read once: it occludes the traced indirect (below) and, as the
+    // deferred IBL's specular occlusion does (Lagarde), the traced REFLECTION — a glossy counter otherwise
+    // mirrors an object's un-occluded lower body as a bright rim right at its foot. 1.0 ⇒ both exact no-ops.
+    float contactAOv;
+    {
+        uint2 aoDim = uint2(contactAO.get_width(), contactAO.get_height());
+        uint2 outDim = uint2(rtDiffuse.get_width(), rtDiffuse.get_height());
+        uint2 aoCoord = min(uint2(float2(gid) * float2(aoDim) / float2(outDim)), aoDim - 1u);
+        contactAOv = float(contactAO.read(aoCoord).r);
+    }
+    if (contactAOv < 1.0) {
+        float NdotVc = saturate(dot(N, normalize(u.cameraWorldPos - P)));
+        reflection *= saturate(pow(NdotVc + contactAOv, exp2(-16.0 * roughness - 1.0)) - 1.0 + contactAOv);
+    }
     float3 skySeenThrough = float3(0.0);
     if (u.reflReplacesIBL != 0u && reflHitFraction > 0.0) {
         skySeenThrough = float3(specIBL.read(gid).rgb) * reflHitFraction;
@@ -2925,6 +2944,7 @@ kernel void illumi_rt_lighting_tlas(
     } else {
         outHDR.write(half4(max(prev.rgb - half3(skySeenThrough) - half3(diffSkyReplaced), half3(0.0h)) + half3(reflection), prev.a), gid);
     }
+    indirect *= contactAOv;   // DH-1932 — 1.0 unless the host bound the AO field
     rtDiffuse.write(half4(half3(direct + indirect), 1.0h), gid);
     if (kRTAOVEnabled) {
         // ── DH-1304 — this pass's share of every term, into the means the deferred pass began ──

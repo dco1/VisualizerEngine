@@ -914,6 +914,17 @@ public final class IlluminatoramaRenderer {
         return t
     }()
 
+    /// DH-1932 — a 1×1 AO of exactly 1.0 for the traced pass's `contactAO` slot when `rtTracedIndirectAO` is off.
+    lazy var tracedAOOneTexture: MTLTexture? = {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)
+        d.usage = [.shaderRead]; d.storageMode = .shared
+        guard let t = device.makeTexture(descriptor: d) else { return nil }
+        var one = Float16(1)
+        t.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &one, bytesPerRow: 2)
+        t.label = "Illuminatorama.rt.contactAO.one"
+        return t
+    }()
+
     lazy var diffSkyDummyTexture: MTLTexture? = {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1,
                                                          mipmapped: false)

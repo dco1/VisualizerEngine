@@ -395,6 +395,9 @@ final class RTKnobs {
     var rtReflMaxDistance: Float = 40.0
     /// Surfaces rougher than this skip reflections (glossy fades out).
     var rtReflRoughnessCutoff: Float = 0.6
+    /// Daydream DH-1932 — multiply the traced INDIRECT by the AO field (contact occlusion at an object's foot,
+    /// which the traced GI under-resolves). Off by default: every other host is unchanged.
+    var rtTracedIndirectAO: Bool = false
     /// Glossy samples per pixel (1 = mirror-sharp; TAA denoises the rest).
     var rtReflRays: Int = 1
     /// Daydream DH-0952 — draw the reflection cone from the pixel's progressive Sobol stream (frame-contiguous,

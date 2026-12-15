@@ -322,6 +322,8 @@ extension IlluminatoramaRenderer {
         enc.setTexture(rts.rtDiffuseTexture, index: 8)
         enc.setTexture(specIBLOn ? ibls.specIBLTexture : specIBLDummyTexture, index: 9)
         enc.setTexture(diffSkyOn ? ibls.diffSkyTexture : diffSkyDummyTexture, index: 10)
+        // DH-1932 — the AO field on the traced indirect (contact shadows in a traced still); neutral 1.0 when off.
+        enc.setTexture(rtTracedIndirectAO ? aoSourceTexture : tracedAOOneTexture, index: 18)
         enc.setTexture(ibls.dfgLUT, index: 11)              // DH-1014 — `layeredRTWeights`
         enc.setTexture(gbs.gbufferEmission, index: 12)     // DH-1014 — the cloth-sheen decode
         // DH-1300 — the material-layer slot target + the raster instance buffer it (and every TLAS id
