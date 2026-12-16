@@ -11,7 +11,8 @@
 // Leaks: a grid knows nothing of walls. Two tests keep a probe's light on its own side of one —
 //   • the probe's ROOM MASK (the light-layer bits of the surfaces it sees most) must meet the
 //     fragment's own light-layer bits, and
-//   • the probe must stand IN FRONT of the fragment's surface plane.
+//   • the probe must stand IN FRONT of the fragment's surface plane (fading out over half a cell behind
+//     it, so the test draws no line down a curved surface — `kLiveGIBehindFade`).
 // A probe buried in a wall or a sofa (its rays strike back faces) has mask 0 and lights nothing.
 #ifndef ILLUMINATORAMA_LIVE_GI_H
 #define ILLUMINATORAMA_LIVE_GI_H
@@ -33,6 +34,11 @@ struct LiveGIGrid {
     uint4  dimsEnabled;     // xyz = probes per axis; w = 1 when the grid is live (0 ⇒ never read)
     float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842); w = spare
 };
+
+/// How far behind a surface's plane (in grid cells) a probe corner fades out of its lookup. The room mask,
+/// not this test, keeps rooms apart; half a cell (25 cm at the shipped spacing) is wide enough that a lamp
+/// shade a hand from a wall turns from its lit side to its wall side as a falloff, not an edge.
+constant float kLiveGIBehindFade = 0.5;
 
 /// The light arriving at `P`, on a surface facing `N`, from around the direction `D` — rgb as E/π (what
 /// `albedo ×` wants when `D` is `N`; the room a reflection sees, blurred, when `D` is the reflection
@@ -60,17 +66,24 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
         if (p.dirX.w < g.params.y) continue;                              // not traced enough yet
         if ((as_type<uint>(p.mean.w) & layerBits) == 0u) continue;        // another room's, or buried
         // In front of this surface's plane, and counted more the more squarely it stands there: a probe
-        // level with the surface sees half of what the surface cannot.
+        // level with the surface sees half of what the surface cannot. Behind the plane it fades out over
+        // `kLiveGIBehindFade` cells — weight AND support — rather than being cut at the plane: `ahead`
+        // turns with N, so on a round surface a hard cut is a line down it, and where that corner was the
+        // last one standing (a lamp shade facing the wall it stands by, whose wall-side corners are buried)
+        // the bounce fell from full to nothing across one pixel — the shade read as two flat panels.
+        // A probe outside the house is unroomed by the census and refused above, so the fade lets no
+        // outdoor light in; a corner of another room is refused by the mask, as before.
         float ahead = dot(float3(c) - q, N);                              // in grid cells
-        if (ahead < -0.02) continue;
-        float facing = 0.25 + 0.75 * saturate(ahead * 2.0);
+        float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
+        if (accept <= 0.0) continue;
+        float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
         float3 e = p.mean.xyz + 2.0 * (p.dirX.xyz * D.x + p.dirY.xyz * D.y + p.dirZ.xyz * D.z);
         // First-order ringing: opposite a strong source the fit dips under zero; no light is negative,
         // and a surface never gets less than a share of the probe's mean.
         e = max(e, p.mean.xyz * 0.15);
         sum += e * (w * facing);
         wSum += w * facing;
-        support += w;
+        support += w * accept;
     }
     if (wSum <= 1e-5) return float4(0.0);
     // A lookup most of whose corners were refused still answers in full (renormalised) once a fifth of
