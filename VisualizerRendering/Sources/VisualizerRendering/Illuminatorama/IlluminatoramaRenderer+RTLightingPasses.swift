@@ -83,6 +83,7 @@ extension IlluminatoramaRenderer {
             | (pathOn && rtPathGlossyVertices && rtPathLightSampling && dfgLUTEnabled ? 2048 : 0)
             | (pathOn && rtPathThinTransmission ? 32768 : 0)   // Signack S5 — `kPathFlagThinTransmission`
         u.pathFlags |= rtTLASAblationFlags & 0x0F00_0000   // DH-0952 instrument (`kRTAblate*`)
+        u.pathFlags |= rtTracedReflectionSpecularOcclusion ? 0 : 0x1000_0000   // DH-1932 — `kPathFlagNoReflSpecOcclusion`
         u.pathGlossyMinRoughness = pathOn ? max(0, rtPathGlossyMinRoughness) : 0
         u.pathGlossyLampSize = pathOn ? max(0, rtPathGlossyLampSize) : 1   // DH-1395
         u.layerInstanceCount = UInt32(instances.count)                       // DH-1300

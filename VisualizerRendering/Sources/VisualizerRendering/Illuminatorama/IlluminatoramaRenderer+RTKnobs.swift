@@ -73,6 +73,7 @@ extension IlluminatoramaRenderer {
     public var rtReflMaxDistance: Float { get { kRT.rtReflMaxDistance } set { kRT.rtReflMaxDistance = newValue } _modify { yield &kRT.rtReflMaxDistance } }
     public var rtReflRoughnessCutoff: Float { get { kRT.rtReflRoughnessCutoff } set { kRT.rtReflRoughnessCutoff = newValue } _modify { yield &kRT.rtReflRoughnessCutoff } }
     public var rtTracedIndirectAO: Bool { get { kRT.rtTracedIndirectAO } set { kRT.rtTracedIndirectAO = newValue } _modify { yield &kRT.rtTracedIndirectAO } }
+    public var rtTracedReflectionSpecularOcclusion: Bool { get { kRT.rtTracedReflectionSpecularOcclusion } set { kRT.rtTracedReflectionSpecularOcclusion = newValue } _modify { yield &kRT.rtTracedReflectionSpecularOcclusion } }
     public var rtReflRays: Int { get { kRT.rtReflRays } set { kRT.rtReflRays = newValue } _modify { yield &kRT.rtReflRays } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }
     public var rtReflStillStride: Int { get { kRT.rtReflStillStride } set { kRT.rtReflStillStride = newValue } _modify { yield &kRT.rtReflStillStride } }

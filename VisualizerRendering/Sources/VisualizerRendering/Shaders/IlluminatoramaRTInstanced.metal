@@ -567,6 +567,9 @@ constant uint kPathPortalCache = 32u;   // per-vertex aperture-weight cache (thr
 #define kRTAblateGIHitShade    (1u << 25)
 #define kRTAblateReflHitShade  (1u << 26)
 #define kRTAblateGIShortRays   (1u << 27)
+// Daydream DH-1932 — the traced reflection keeps its full strength at an object's foot (no AO specular occlusion);
+// `IlluminatoramaRenderer.rtTracedReflectionSpecularOcclusion == false`.
+#define kPathFlagNoReflSpecOcclusion (1u << 28)
 
 // ── Daydream DH-1588 — the sun cascades PROVE a hit's shadow; the TLAS answers everywhere else ─────────
 // The sun shadow ray at every GI / reflection hit was ~112 ms of the ~300 ms settled refine on a software-RT
@@ -2917,7 +2920,7 @@ kernel void illumi_rt_lighting_tlas(
         uint2 aoCoord = min(uint2(float2(gid) * float2(aoDim) / float2(outDim)), aoDim - 1u);
         contactAOv = float(contactAO.read(aoCoord).r);
     }
-    if (contactAOv < 1.0) {
+    if (contactAOv < 1.0 && (u.pathFlags & kPathFlagNoReflSpecOcclusion) == 0u) {
         float NdotVc = saturate(dot(N, normalize(u.cameraWorldPos - P)));
         reflection *= saturate(pow(NdotVc + contactAOv, exp2(-16.0 * roughness - 1.0)) - 1.0 + contactAOv);
     }
