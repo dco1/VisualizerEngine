@@ -92,11 +92,10 @@ extension IlluminatoramaTextureAtlas {
         if let reused = freeSlices.popLast() {
             slice = reused
         } else {
-            // Phase 4.4 — out of slots: double the capacity by blitting the existing slices into a larger
-            // array (the renderer rebinds `texture` each draw). Hard-capped to keep VRAM sane.
+            // Phase 4.4 — out of slots: grow by blitting the existing slices into a larger array (the
+            // renderer rebinds `texture` each draw). Hard-capped to keep VRAM sane.
             if nextSlice >= capacity {
-                let maxCap = 1024
-                guard capacity < maxCap, grow(to: min(capacity * 2, maxCap)) else {
+                guard growForOneMoreSlice() else {
                     Self.log.warning("Atlas exhausted at capacity=\(self.capacity, privacy: .public); falling back to average colour")
                     sliceForObject[key] = SliceCacheEntry(retained: keyObject, slice: nil)
                     return nil

@@ -223,6 +223,7 @@ extension IlluminatoramaRenderer {
         encodeSSAOTemporalPass(cb)
         prepareAOVFrame()   // DH-1304 — this frame's capture (no-op unless `aovCaptureEnabled`)
         encodeCloudShadowPass(cb)   // DH-1462 — no-op unless `cloudShadowEnabled` (and the sky changed)
+        ensureSSSTargets()          // full size only while a scene uses SSS (DH-1784)
         encodeLightingPass(cb)
         // Issue #65 — screen-space SSS: diffuse the lit irradiance of SSS-flagged
         // pixels and blend it back into hdrTexture BEFORE SSR/RT/TAA/bloom read it,

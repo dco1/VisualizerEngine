@@ -80,6 +80,46 @@ final class IlluminatoramaSmallRendererTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(r.albedoAtlas.capacity, 5)
     }
 
+    /// The three SSS targets are full size only while a scene uses SSS — idle they were ~180 MB of
+    /// graphics memory at a 4K-class internal size (Daydream DH-1784) — and SSS still renders.
+    func testSSSTargetsAreFullSizeOnlyWhileSSSIsOn() throws {
+        guard IlluminatoramaRenderer.sssStrengthEnvOverride == nil else { throw XCTSkip("VIZ_ILLUMI_SSS set") }
+        let r = try IlluminatoramaRenderer(engine: .shared, width: 96, height: 64, camera: camera(),
+                                           internalRenderScale: 1)
+        r.appliesSharedLensFX = false   // else the shared settings panel rewrites sssStrength every frame
+        stage(r)
+        _ = try XCTUnwrap(r.renderHeadless(frames: 2))
+        XCTAssertEqual(r.ssrs.sssDiffuseTexture.width, 1)
+        XCTAssertEqual(r.ssrs.sssBlurOutTexture.height, 1)
+        r.sssStrength = 1
+        _ = try XCTUnwrap(r.renderHeadless(frames: 2))
+        for t in [r.ssrs.sssDiffuseTexture!, r.ssrs.sssBlurTmpTexture!, r.ssrs.sssBlurOutTexture!] {
+            XCTAssertEqual(t.width, r.width); XCTAssertEqual(t.height, r.height)
+        }
+        r.sssStrength = 0
+        _ = try XCTUnwrap(r.renderHeadless(frames: 1))
+        XCTAssertEqual(r.ssrs.sssDiffuseTexture.width, 1)
+    }
+
+    /// An atlas grows by a quarter (at least 32 slices), never doubling: past 256 slices a doubled
+    /// atlas sat half empty for the life of the document (Daydream DH-1784, ~270 MB on 4000 Sunset).
+    func testAtlasGrowsByAQuarterNotDouble() {
+        typealias A = IlluminatoramaTextureAtlas
+        XCTAssertEqual(A.grownCapacity(from: 2), 34)
+        XCTAssertEqual(A.grownCapacity(from: 64), 96)
+        XCTAssertEqual(A.grownCapacity(from: 256), 320)
+        XCTAssertEqual(A.grownCapacity(from: 1000), A.maxCapacity)
+        // Walk the ladder from the default 64 to the cap: every step leaves at most a fifth empty
+        // once the slice that triggered it lands.
+        var cap = 64
+        while cap < A.maxCapacity {
+            let next = A.grownCapacity(from: cap)
+            XCTAssertGreaterThan(next, cap)
+            if cap >= 128 { XCTAssertLessThanOrEqual(Double(next - cap - 1) / Double(next), 0.2) }
+            cap = next
+        }
+    }
+
     /// One cascade over a short range still casts the box's shadow, and lands close to the three-cascade picture;
     /// going back to three restores it.
     func testOneCascadeStillShadows() throws {

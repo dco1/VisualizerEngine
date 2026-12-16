@@ -74,6 +74,35 @@ extension IlluminatoramaRenderer {
         (Self.sssStrengthEnvOverride ?? sssStrength) > 0
     }
 
+    /// One SSS target (rgba16Float, private, read/write).
+    static func makeSSSTarget(device: MTLDevice, label: String, w: Int, h: Int) throws -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: max(1, w),
+                                                         height: max(1, h), mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite]
+        d.storageMode = .private
+        guard let t = device.makeTexture(descriptor: d) else {
+            throw IlluminatoramaError.bufferAllocationFailed(label)
+        }
+        t.label = label
+        return t
+    }
+
+    /// The SSS targets are full internal size only while SSS is on; otherwise 1×1 stand-ins that
+    /// satisfy the lighting kernel's binding (it writes them only when `sssStrength > 0`, the same
+    /// test as `sssEnabled`). Called before the lighting pass each frame; allocates on the first SSS
+    /// frame after a resize or an opt-in, releases on the first frame after an opt-out (DH-1784).
+    func ensureSSSTargets() {
+        let wantW = sssEnabled ? width : 1, wantH = sssEnabled ? height : 1
+        guard let cur = ssrs.sssDiffuseTexture, cur.width != wantW || cur.height != wantH else { return }
+        guard let a = try? Self.makeSSSTarget(device: device, label: "Illuminatorama.sss.diffuse", w: wantW, h: wantH),
+              let b = try? Self.makeSSSTarget(device: device, label: "Illuminatorama.sss.blurTmp", w: wantW, h: wantH),
+              let c = try? Self.makeSSSTarget(device: device, label: "Illuminatorama.sss.blurOut", w: wantW, h: wantH)
+        else { return }
+        ssrs.sssDiffuseTexture = a
+        ssrs.sssBlurTmpTexture = b
+        ssrs.sssBlurOutTexture = c
+    }
+
     /// Screen-space subsurface scattering (issue #65): separable blur of the
     /// diffuse-lit term the lighting pass peeled into `sssDiffuseTexture`, then a
     /// composite back into `hdrTexture` BEFORE SSR/RT/TAA read it. Three sub-passes:
@@ -131,8 +160,8 @@ final class SSRSSSState {
     // Issue #65 — screen-space SSS buffers (full-res, rgba16Float). The lighting
     // pass writes the diffuse-lit term of SSS-flagged pixels into `sssDiffuse`;
     // the separable blur ping-pongs sssDiffuse → sssBlurTmp (H) → sssBlurOut (V);
-    // the composite reads sssDiffuse (sharp) + sssBlurOut (blurred). Idle unless a
-    // scene sets `sssStrength > 0` (the blur/composite passes aren't even encoded).
+    // the composite reads sssDiffuse (sharp) + sssBlurOut (blurred). 1×1 stand-ins unless a
+    // scene sets `sssStrength > 0` (`ensureSSSTargets`; the passes aren't even encoded).
     var sssDiffuseTexture: MTLTexture!
     var sssBlurTmpTexture: MTLTexture!
     var sssBlurOutTexture: MTLTexture!

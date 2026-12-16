@@ -70,6 +70,9 @@ extension IlluminatoramaRenderer {
         for (k, v) in groups.sorted(by: { $0.value.0 > $1.value.0 }).prefix(25) {
             s += String(format: "  GROUP %7d MB  x%-5d %@\n", v.0 / 1_048_576, v.1, k)
         }
+        for (name, a) in [("albedoAtlas", albedoAtlas), ("nonColorAtlas", nonColorAtlas)] {
+            s += "  ATLAS \(name): \(a.nextSlice) of \(a.capacity) slices written, \(a.freeSliceCount) returned for reuse\n"
+        }
         for r in rows.prefix(top) {
             s += String(format: "  %7d MB  %@  %@  %@\n", r.bytes / 1_048_576, r.path, r.kind, r.label)
         }

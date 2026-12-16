@@ -292,8 +292,7 @@ public final class IlluminatoramaTextureAtlas {
     /// sampled by the renderer with no CPU round-trip.
     public func reserveLiveSlice() -> Int32? {
         if nextSlice >= capacity {
-            let maxCap = 1024
-            guard capacity < maxCap, grow(to: min(capacity * 2, maxCap)) else {
+            guard growForOneMoreSlice() else {
                 Self.log.warning("Atlas exhausted reserving live slice at capacity=\(self.capacity, privacy: .public)")
                 return nil
             }
@@ -348,6 +347,23 @@ public final class IlluminatoramaTextureAtlas {
         }
         commit(prepared, to: slice)
         return true
+    }
+
+    /// Most slices an atlas may hold (1.3 GB of `bgra8` 512² slices with mips).
+    static let maxCapacity = 1024
+
+    /// The capacity the next growth goes to: a QUARTER more (at least 32 slices), not double.
+    /// Doubling left up to half of every atlas empty for the life of the document — on 4000 Sunset
+    /// the non-colour atlas grew 256 → 512 to hold 296 slices, ~270 MB of graphics memory nothing
+    /// ever wrote (Daydream DH-1784). A step of a quarter wastes at most a fifth; the price is
+    /// a few more one-shot copies while a scene loads.
+    static func grownCapacity(from capacity: Int) -> Int {
+        min(maxCapacity, capacity + max(32, capacity / 4))
+    }
+
+    /// Grow so one more slice fits. `false` when the atlas is at `maxCapacity` or allocation failed.
+    func growForOneMoreSlice() -> Bool {
+        capacity < Self.maxCapacity && grow(to: Self.grownCapacity(from: capacity))
     }
 
     /// Reallocate the underlying texture at a larger `arrayLength`,

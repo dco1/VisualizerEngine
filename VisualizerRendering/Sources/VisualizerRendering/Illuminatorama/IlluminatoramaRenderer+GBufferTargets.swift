@@ -63,10 +63,10 @@ extension IlluminatoramaRenderer {
         // lighting pass peels off SSS-flagged pixels (rgb) + the mask (a); the blur
         // ping-pongs sssDiffuse → sssBlurTmp (H) → sssBlurOut (V); the composite
         // reads sssDiffuse (sharp) + sssBlurOut (blurred). Only written/read when a
-        // scene sets sssStrength > 0; otherwise allocated-but-idle.
-        var sssDiffuse: MTLTexture       // full-res rgba16Float — diffuse + mask
-        var sssBlurTmp: MTLTexture       // full-res rgba16Float — horizontal-blur intermediate
-        var sssBlurOut: MTLTexture       // full-res rgba16Float — separable-blur result
+        // scene sets sssStrength > 0; otherwise 1×1 stand-ins (`ensureSSSTargets`).
+        var sssDiffuse: MTLTexture       // rgba16Float — diffuse + mask (full-res only while SSS is on)
+        var sssBlurTmp: MTLTexture       // rgba16Float — horizontal-blur intermediate
+        var sssBlurOut: MTLTexture       // rgba16Float — separable-blur result
     }
 
     /// Standalone sibling of the G-buffer depth, sized to match it, used as the
@@ -367,16 +367,13 @@ extension IlluminatoramaRenderer {
         let giAtrousB = try make(label: "Illuminatorama.svgf.giAtrousB",
                                  format: .rgba16Float, w: internalW, h: internalH,
                                  usage: [.shaderRead, .shaderWrite])
-        // Issue #65 — screen-space SSS buffers (full-res, idle unless sssStrength > 0).
-        let sssDiffuse = try make(label: "Illuminatorama.sss.diffuse",
-                                  format: .rgba16Float, w: internalW, h: internalH,
-                                  usage: [.shaderRead, .shaderWrite])
-        let sssBlurTmp = try make(label: "Illuminatorama.sss.blurTmp",
-                                  format: .rgba16Float, w: internalW, h: internalH,
-                                  usage: [.shaderRead, .shaderWrite])
-        let sssBlurOut = try make(label: "Illuminatorama.sss.blurOut",
-                                  format: .rgba16Float, w: internalW, h: internalH,
-                                  usage: [.shaderRead, .shaderWrite])
+        // Issue #65 — screen-space SSS buffers. 1×1 stand-ins here: they are written only while a
+        // scene sets sssStrength > 0, and `ensureSSSTargets` gives them the full internal size the
+        // first frame that is true. Three idle full-size rgba16Float targets were 8 B a pixel each
+        // (~180 MB at a 4K-class internal size) on every renderer that never used SSS (Daydream DH-1784).
+        let sssDiffuse = try Self.makeSSSTarget(device: device, label: "Illuminatorama.sss.diffuse", w: 1, h: 1)
+        let sssBlurTmp = try Self.makeSSSTarget(device: device, label: "Illuminatorama.sss.blurTmp", w: 1, h: 1)
+        let sssBlurOut = try Self.makeSSSTarget(device: device, label: "Illuminatorama.sss.blurOut", w: 1, h: 1)
         // Bloom mip pyramid (S1.2). Level 0 is half the internal resolution — the
         // same size and format the old single-gaussian target was, which is why
         // the tonemap's binding and sampler are untouched by this change.
