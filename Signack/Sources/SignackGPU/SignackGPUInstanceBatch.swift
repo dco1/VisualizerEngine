@@ -22,7 +22,9 @@ import Signack
 public final class SignackGPUInstanceBatch: @unchecked Sendable {
     public let capacity: Int
     public let instanceStride: Int
-    public let rungs: [SignackRungs.Rung]
+    /// The ladder the sort picks from. Each frame's draw records take their index runs from here,
+    /// so a host may move a rung's run (`setRun`) between frames — never the count of rungs.
+    public private(set) var rungs: [SignackRungs.Rung]
     public let impostorIndexCount: Int
     /// DH-1470 — where the impostor's indices start in the index buffer its bucket draws from: 0 when the
     /// impostor is its own mesh, the rungs' index count when a host packs every bucket into ONE buffer
@@ -80,6 +82,17 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
         self.impostorIndexCount = impostorIndexCount
         self.impostorIndexStart = max(0, impostorIndexStart)
         source = src; bounds = bnd; lists = lst; drawArgs = args; counters = cnt
+    }
+
+    /// Point rung `rung`'s draws at another index run — from the next frame's sort on; its error
+    /// stays. A host that streams its finest rung (Daydream DH-1784: a neighbourhood tree's whole
+    /// crown is loaded only near the camera) points rung 0 at a coarser rung's run while the fine
+    /// one is not loaded, and at the fine one's own buffer once it is — the bucket's draw then
+    /// goes through a second mesh.
+    public func setRun(_ rung: Int, indexStart: Int, indexCount: Int) {
+        guard rungs.indices.contains(rung), indexStart >= 0, indexCount >= 0 else { return }
+        rungs[rung].indexStart = indexStart
+        rungs[rung].indexCount = indexCount
     }
 
     /// Byte offsets of a bucket's two records in `drawArgs`.

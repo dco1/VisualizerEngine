@@ -133,6 +133,36 @@ final class SignackInstanceBatchTests: XCTestCase {
         XCTAssertEqual(Int(r0[2]), rungs.rungs[0].indexStart)
     }
 
+    /// DH-1784 — a moved run reaches the next sort's records (a host streaming its finest rung).
+    func testSetRunMovesTheRecordsRun() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let pipelines = SignackGPUPipelines.shared(device: device) else { throw XCTSkip("no Metal") }
+        let rungs = Self.rungs()
+        guard let batch = SignackGPUInstanceBatch(device: device, rungs: rungs, impostorIndexCount: 0,
+                                                  capacity: 4, instanceStride: 16) else { return XCTFail("batch") }
+        batch.setInstances(count: 1) { raw, b in   // right in front of the camera: rung 0
+            raw.storeBytes(of: SIMD4<UInt32>(0, 7, 7, 7), as: SIMD4<UInt32>.self)
+            b[0] = SignackGPUInstanceBounds(center: SIMD3(0, 1.6, -2), radius: 0.5, scale: 1)
+        }
+        func run() -> (count: Int, start: Int, instances: Int) {
+            let cb = queue.makeCommandBuffer()!
+            SignackGPUInstancePass.encode([(batch, Self.view())], pipelines: pipelines, commandBuffer: cb)
+            cb.commit(); cb.waitUntilCompleted()
+            let a = batch.drawArgs.contents().advanced(by: SignackGPUInstanceBatch.primaryOffset(bucket: 0))
+                .bindMemory(to: UInt32.self, capacity: 5)
+            return (Int(a[0]), Int(a[2]), Int(a[1]))
+        }
+        let r1 = rungs.rungs[1]
+        XCTAssertEqual(run().start, rungs.rungs[0].indexStart)
+        batch.setRun(0, indexStart: r1.indexStart, indexCount: r1.indexCount)
+        let moved = run()
+        XCTAssertEqual(moved.start, r1.indexStart); XCTAssertEqual(moved.count, r1.indexCount)
+        XCTAssertEqual(moved.instances, 1, "the instance still lands in bucket 0")
+        XCTAssertEqual(batch.rungs[0].error, rungs.rungs[0].error, "the error stays")
+        batch.setRun(0, indexStart: 0, indexCount: 30)
+        XCTAssertEqual(run().start, 0); XCTAssertEqual(run().count, 30)
+    }
+
     /// DH-1493 — per-light shadow views: every (view, bucket) record holds exactly the instances the CPU
     /// reference puts there (in that bucket, sphere touching the view), each once, records intact; the
     /// primary and shadow lists are unchanged by the views; views straddle, contain and miss instances.
