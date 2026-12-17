@@ -108,6 +108,11 @@ static inline __attribute__((always_inline)) float2 illumiSurfaceMaterialUV(VSOu
 // a −0.5/−1 mip LOD bias raised shimmer (oak near 1.16 → 1.78) for ≤ 0.1 more detail; scaling the
 // per-pattern-cell tone jitter by 1/√cells moved nothing (≤ 0.04).
 constant uint kTextureFilterDetailLOD = 1u;
+// kTextureFilterRoughnessLevel0 (32) — an INSTRUMENT, never a look: the roughness tap reads mip 0. A
+//   supersampled reference with it averages the true per-texel specular response instead of the
+//   response to a pre-averaged roughness — the yardstick DH-1946 needs, because roughness enters the
+//   lighting non-linearly and a reference that also reads coarse mips cannot referee that.
+constant uint kTextureFilterRoughnessLevel0 = 32u;
 
 /// Tangent-space normal map (+ the detail normal band and its micro-occlusion tap) onto `n`.
 static inline __attribute__((always_inline)) void illumiSurfaceNormalMap(
@@ -319,10 +324,12 @@ static inline __attribute__((always_inline)) void illumiSurfaceBase(
     } else if (!kGBufferPlain && inst.roughnessTextureSlice >= 0) {
         // Hex-stochastic roughness — same three-cell blend as albedo so
         // roughness variation doesn't lag the albedo tile seam.
+        const bool level0 = (frame.textureFilterMode & kTextureFilterRoughnessLevel0) != 0u;
         float4 tx = sampleAtlasHex(nonColorAtlas, texSampler, matUV,
                                     uint(inst.roughnessTextureSlice), nonColorUVScale,
                                     nonColorSliceMean,
-                                    frame.antiTilingStrength * inst.antiTilingScale, duvdx, duvdy);
+                                    frame.antiTilingStrength * inst.antiTilingScale,
+                                    level0 ? float2(0.0f) : duvdx, level0 ? float2(0.0f) : duvdy);
         roughness = tx.g;
     }
 }
