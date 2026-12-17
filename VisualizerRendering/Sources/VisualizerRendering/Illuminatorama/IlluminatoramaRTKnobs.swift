@@ -398,6 +398,10 @@ final class RTKnobs {
     /// Daydream DH-1932 — multiply the traced INDIRECT by the AO field (contact occlusion at an object's foot,
     /// which the traced GI under-resolves). Off by default: every other host is unchanged.
     var rtTracedIndirectAO: Bool = false
+    /// Daydream DH-1949 — weight the traced reflection by the split-sum environment BRDF (the DFG LUT's directional
+    /// albedo at the surface's roughness) instead of plain Schlick at N·V, which over-weights rough surfaces seen at
+    /// grazing 4–5×. Needs `dfgLUTEnabled`. Off by default so other hosts are unchanged.
+    var rtReflectionSplitSumWeight: Bool = false
     /// Daydream DH-1932 — while `rtTracedIndirectAO` is on, also dim the traced REFLECTION by the AO field's specular
     /// occlusion (Lagarde). `false` leaves the traced reflection alone: it already sees the occluder — its hits ARE the
     /// object — so the receiver's AO removes the object's own reflection near its foot. No effect when AO is unbound.

@@ -570,6 +570,20 @@ constant uint kPathPortalCache = 32u;   // per-vertex aperture-weight cache (thr
 // Daydream DH-1932 — the traced reflection keeps its full strength at an object's foot (no AO specular occlusion);
 // `IlluminatoramaRenderer.rtTracedReflectionSpecularOcclusion == false`.
 #define kPathFlagNoReflSpecOcclusion (1u << 28)
+/// Daydream DH-1949 — weight the traced REFLECTION by the split-sum environment BRDF (`layeredEnvSpecular` of the
+/// DFG LUT at the surface's roughness), the weight of the deferred specular IBL it replaces. Clear ⇒ plain Schlick
+/// at the macro N·V, which ignores the masking-shadowing a rough lobe loses at grazing: on a roughness-0.9 ceiling
+/// seen at N·V ≈ 0.15 it weighs the reflection ~0.47 where the lobe's true albedo is ~0.08, and the export's rough
+/// surfaces read 0.3–0.5 st over Cycles. (`rtReflectionSplitSumWeight`, engine default off.)
+#define kPathFlagReflSplitSum (1u << 30)
+static inline float3 illumiRTReflectionFresnel(uint pathFlags, float3 F0, float NdotV, float roughness,
+                                               texture2d<half, access::sample> dfgLUT) {
+    if ((pathFlags & kPathFlagReflSplitSum) != 0u) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        return layeredEnvSpecular(F0, float2(dfgLUT.sample(s, float2(NdotV, roughness)).rg));
+    }
+    return F0 + (float3(1.0) - F0) * pow(1.0 - NdotV, 5.0);
+}
 
 // ── Daydream DH-1588 — the sun cascades PROVE a hit's shadow; the TLAS answers everywhere else ─────────
 // The sun shadow ray at every GI / reflection hit was ~112 ms of the ~300 ms settled refine on a software-RT
@@ -2341,7 +2355,7 @@ kernel void illumi_rt_lighting_tlas(
     LayeredRTWeights lw = layeredRTWeights(u.pathFlags, albedo, metallicRT, roughness, NdotVrt,
                                            (u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u
                                                ? gEmission.read(gid).a : 0.0h,
-                                           dfgLUT, F0rt + (float3(1.0) - F0rt) * pow(1.0 - NdotVrt, 5.0),
+                                           dfgLUT, illumiRTReflectionFresnel(u.pathFlags, F0rt, NdotVrt, roughness, dfgLUT),
                                            diffRoughRT, dielF0RT, coatWRT, coatRRT, illumiCoatF0(mlRT),
                                            illumiCoatColor(mlRT), illumiCoatDarkening(mlRT, albedo, coatWRT));   // DH-1298
 
@@ -2695,13 +2709,14 @@ kernel void illumi_rt_lighting_tlas(
         // mirrors instead of a 4 % gloss over the deferred specular-IBL base.
         float metalness = metallicRT;
         float3 F0 = mix(dielF0RT, albedo, metalness);   // DH-1300 — the material's own dielectric F0
-        // Plain Schlick at the macro NdotV — identical to the sibling RT path
-        // (IlluminatoramaRT.metal). The roughness spread is already captured by
-        // the cone sampling below, so a roughness-aware grazing floor here would
-        // double-count roughness. The roughness-aware `fresnelSchlickRoughness`
-        // variant is for the prefiltered-IBL deferred path (one env sample that
-        // needs the grazing-energy fudge), not for a cone-traced reflection.
-        float3 fres = F0 + (float3(1.0) - F0) * pow(1.0 - NdotV, 5.0);
+        // Plain Schlick at the macro NdotV unless the host asks for the split-sum weight (DH-1949,
+        // `kPathFlagReflSplitSum`). The cone sampling below spreads the reflection's DIRECTIONS by
+        // roughness but not its ENERGY: a rough lobe loses most of its grazing reflectance to Smith
+        // masking-shadowing, which Schlick at N·V never sees — measured against Cycles on a clay
+        // kitchen, rough ceilings and walls seen at grazing reflected 4–5× their light. The split-sum
+        // DFG weight is the lobe's directional albedo, the same weight the deferred specular IBL this
+        // reflection replaces already carries.
+        float3 fres = illumiRTReflectionFresnel(u.pathFlags, F0, NdotV, roughness, dfgLUT);   // DH-1949
         // DH-1014 — with the layered model on, the split-sum env BRDF the specular IBL this
         // reflection replaces is weighted by (`lw.reflection`); `fres` itself otherwise.
         if ((u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u || coatWRT > 0.0) fres = lw.reflection;
