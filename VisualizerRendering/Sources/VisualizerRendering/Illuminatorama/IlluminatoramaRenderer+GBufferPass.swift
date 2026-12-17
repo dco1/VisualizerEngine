@@ -33,10 +33,11 @@ extension IlluminatoramaRenderer {
     }
 
     /// The material-layer target is read by the lighting kernel's layered lobes, the SSR gather and the RT
-    /// lighting passes — the same gates those readers use. Otherwise it stays in tile memory.
+    /// lighting passes — the same gates those readers use — and (DH-1946) by the interior specular band
+    /// hand-off, which takes a pixel's band share from the word's top byte. Otherwise it stays in tile memory.
     var materialLayerTargetIsRead: Bool {
         layeredSpecularEnabled || (dfgLUTEnabled && layeredCoatEnabled) || thinFilmEnabled || translucencyEnabled
-            || ssrIntensity > 0 || rtEnabled
+            || ssrIntensity > 0 || rtEnabled || (interiorLayerMask != 0 && interiorIrradianceWeight > 0)
     }
 
     func encodeGBufferPass(_ cb: MTLCommandBuffer) {

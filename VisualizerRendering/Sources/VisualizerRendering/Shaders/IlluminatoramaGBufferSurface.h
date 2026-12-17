@@ -12,6 +12,7 @@
 #include "IlluminatoramaMaterial.h"
 #include "IlluminatoramaGBufferDeform.h"
 #include "IlluminatoramaGBufferTriplanar.h"
+#include "IlluminatoramaSpecularBand.h"   // DH-1946
 using namespace metal;
 
 // ── Leaf venation (DH-0947) ─────────────────────────────────────────────────
@@ -228,12 +229,15 @@ static inline __attribute__((always_inline)) void illumiSurfaceNormalMap(
 /// metallic and roughness.
 static inline __attribute__((always_inline)) void illumiSurfaceBase(
     VSOut in, Instance inst, constant FrameUniforms& frame, float2 matUV, float2 duvdx, float2 duvdy,
-    thread float3& albedo, thread float& metallic, thread float& roughness,
+    thread float3& albedo, thread float& metallic, thread float& roughness, thread float& bandShare,
     const device float2* albedoUVScale, const device float2* nonColorUVScale,
     const device float4* albedoSliceMean, const device float4* nonColorSliceMean,
     texture2d_array<float, access::sample> albedoAtlas,
     texture2d_array<float, access::sample> nonColorAtlas, sampler texSampler, IllumiTriplanar tri
 ) {
+    // DH-1946 — the interior specular band share the roughness slice carries in blue (slice mean .w = 2,
+    // IlluminatoramaSpecularBand.h); −1 ⇒ none, and the lighting kernel derives it from the roughness.
+    bandShare = -1.0f;
     albedo = inst.albedo;
     if (tri.on && inst.albedoTextureSlice >= 0) {
         // DH-1768 — three projections of the instance's own position; the uv is not read.
@@ -318,9 +322,14 @@ static inline __attribute__((always_inline)) void illumiSurfaceBase(
 
     roughness = inst.roughness;
     if (tri.on && inst.roughnessTextureSlice >= 0) {
-        roughness = illumiTriplanarSample(tri, nonColorAtlas, texSampler, uint(inst.roughnessTextureSlice),
+        float4 tx = illumiTriplanarSample(tri, nonColorAtlas, texSampler, uint(inst.roughnessTextureSlice),
                                           nonColorUVScale, nonColorSliceMean,
-                                          frame.antiTilingStrength * inst.antiTilingScale, true).g;
+                                          frame.antiTilingStrength * inst.antiTilingScale, true);
+        roughness = tx.g;
+        if (nonColorSliceMean[inst.roughnessTextureSlice].w > 1.5f) {   // DH-1946 (IlluminatoramaSpecularBand.h)
+            roughness = illumiRoughnessFromDFGShape(tx.r);
+            bandShare = illumiBandShareFromSlice(tx.r, tx.b);
+        }
     } else if (!kGBufferPlain && inst.roughnessTextureSlice >= 0) {
         // Hex-stochastic roughness — same three-cell blend as albedo so
         // roughness variation doesn't lag the albedo tile seam.
@@ -331,5 +340,9 @@ static inline __attribute__((always_inline)) void illumiSurfaceBase(
                                     frame.antiTilingStrength * inst.antiTilingScale,
                                     level0 ? float2(0.0f) : duvdx, level0 ? float2(0.0f) : duvdy);
         roughness = tx.g;
+        if (nonColorSliceMean[inst.roughnessTextureSlice].w > 1.5f) {   // DH-1946 (IlluminatoramaSpecularBand.h)
+            roughness = illumiRoughnessFromDFGShape(tx.r);
+            bandShare = illumiBandShareFromSlice(tx.r, tx.b);
+        }
     }
 }

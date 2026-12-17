@@ -226,8 +226,13 @@ fragment GBufferOut illumi_fs(
                               worldPosDx, worldPosDy, instances, frame,
                               albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
                               ip, albedoAtlas, nonColorAtlas);
-    // DH-1300 — make the material-layer slot global (see `layerSlotBase`).
-    if (o.materialLayer != kMaterialLayerNone)
-        o.materialLayer = (layerSlotBase == kMaterialLayerNone) ? kMaterialLayerNone : layerSlotBase + o.materialLayer;
+    // DH-1300 — make the material-layer slot global (see `layerSlotBase`). DH-1946: the slot only — the
+    // word's top byte (the band share) rides through.
+    uint localSlot = illumiMaterialLayerSlot(o.materialLayer);
+    if (localSlot != kMaterialLayerNone) {
+        uint slot = (layerSlotBase == kMaterialLayerNone) ? kMaterialLayerSlotMask
+                                                          : min(layerSlotBase + localSlot, kMaterialLayerSlotMask);
+        o.materialLayer = (o.materialLayer & ~kMaterialLayerSlotMask) | slot;
+    }
     return o;
 }

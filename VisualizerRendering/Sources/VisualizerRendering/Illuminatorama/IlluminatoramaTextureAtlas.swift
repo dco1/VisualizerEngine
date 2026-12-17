@@ -265,12 +265,13 @@ public final class IlluminatoramaTextureAtlas {
     /// contents. Returns `nil` if the contents can't be converted, if the
     /// atlas is full, or if no contents were supplied. Cached per content
     /// identity — repeat calls for the same image are O(1).
-    public func register(contents: Any?) -> Int32? {
+    public func register(contents: Any?, role: SliceRole = .generic) -> Int32? {
         switch resolve(contents) {
         case .none: return nil
         case .cached(let slice): return slice
         case .image(let key, let keyObject, let cg):
-            guard let prepared = Self.prepare(cg, sliceSize: sliceSize, mipLevels: mipLevels, pixelFormat: pixelFormat) else {
+            guard let prepared = Self.prepare(cg, sliceSize: sliceSize, mipLevels: mipLevels,
+                                              pixelFormat: pixelFormat, role: role) else {
                 sliceForObject[key] = SliceCacheEntry(retained: keyObject, slice: nil)
                 return nil
             }

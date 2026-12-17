@@ -18,6 +18,7 @@
 // DH-1014 — the layered BSDF's energy bookkeeping (multiscatter, the diffuse base's share,
 // the sheen LUT) and the cloth-sheen lobe itself, shared with the DFG bake + the RT kernel.
 #include "IlluminatoramaBSDF.h"
+#include "IlluminatoramaSpecularBand.h"
 #include "IlluminatoramaLeafOptics.h"
 #include "IlluminatoramaHairBSDF.h"
 using namespace metal;
@@ -1763,7 +1764,7 @@ kernel void illumi_lighting(
     bool filmOn = (frameFlags & kFrameFlagThinFilm) != 0u;   // DH-1014 thin film
     bool transOn = (frameFlags & kFrameFlagTranslucency) != 0u;   // DH-1302 per-material translucency
     if ((frameFlags & kFrameFlagLayeredSpecular) != 0u || layeredCoat || filmOn || transOn)
-        ml = illumiMaterialLayersAt(layerInstances, gMaterialLayer.read(gid).r, 0xFFFFFFFFu);
+        ml = illumiMaterialLayersAt(layerInstances, illumiMaterialLayerSlot(gMaterialLayer.read(gid).r), 0xFFFFFFFFu);
     if ((frameFlags & kFrameFlagLayeredSpecular) == 0u) ml.spec = false;
     // DH-1309 / DH-1298 — the coat's weight and roughness first: the base's F0 depends on what it is
     // under (OpenPBR's relative IOR), and the coat terms are built from them below.
@@ -2655,7 +2656,10 @@ kernel void illumi_lighting(
                 : mix(frame.interiorIrrSide.xyz,
                       R.y >= 0.0 ? frame.interiorIrrUp.xyz : frame.interiorIrrDown.xyz,
                       abs(R.y)) * apBandFactor * roomBandGain;
-            specBandW = interiorBandW * smoothstep(0.05, 0.30, roughness);
+            // DH-1946 — the pixel's own share when its roughness slice carried one (a minified gloss tile's
+            // texels really average to it; the ramp of the averaged roughness over-weights the grout).
+            specBandW = interiorBandW * illumiMaterialLayerBandShare(gMaterialLayer.read(gid).r,
+                                                                     illumiSpecBandWeight(roughness));
             specEnv = mix(specEnv, specBand, specBandW);
         }
         // Daydream DH-1842 — where the solved grid lights a room, a reflection there sees THAT ROOM: the

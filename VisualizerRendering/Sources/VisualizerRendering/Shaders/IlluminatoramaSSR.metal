@@ -119,7 +119,7 @@ kernel void illumi_ssr_gather(
         // DH-1300 — the material's own dielectric F0 (the literal 0.04 for one without layer parameters).
         bool filmSSR = (frame.frameFlags & kFrameFlagThinFilm) != 0u;   // DH-1014
         MaterialLayers ml = ((frame.frameFlags & kFrameFlagLayeredSpecular) != 0u || filmSSR)
-            ? illumiMaterialLayersAt(layerInstances, gMaterialLayer.read(gid).r, 0xFFFFFFFFu)
+            ? illumiMaterialLayersAt(layerInstances, illumiMaterialLayerSlot(gMaterialLayer.read(gid).r), 0xFFFFFFFFu)
             : illumiMaterialLayersNone();
         float3 F0 = mix(illumiDielectricF0(ml), albedo, metallic);
         float NdotV = saturate(dot(Nview, Vview));

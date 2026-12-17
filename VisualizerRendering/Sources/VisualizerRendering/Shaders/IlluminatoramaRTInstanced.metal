@@ -576,6 +576,11 @@ constant uint kPathPortalCache = 32u;   // per-vertex aperture-weight cache (thr
 /// seen at N·V ≈ 0.15 it weighs the reflection ~0.47 where the lobe's true albedo is ~0.08, and the export's rough
 /// surfaces read 0.3–0.5 st over Cycles. (`rtReflectionSplitSumWeight`, engine default off.)
 #define kPathFlagReflSplitSum (1u << 30)
+/// Daydream DH-1953 — a traced reflection ray that MISSES the scene carries the sky along its direction and replaces
+/// the deferred specular stand-in there, as a hit does. Clear ⇒ a miss leaves the stand-in (indoors: the fitted
+/// room-average bands), which is what a ray out through a window showed in place of the bright sky.
+/// (`rtReflectionSkyOnMiss`, engine default off.)
+#define kPathFlagReflSkyOnMiss (1u << 29)
 static inline float3 illumiRTReflectionFresnel(uint pathFlags, float3 F0, float NdotV, float roughness,
                                                texture2d<half, access::sample> dfgLUT) {
     if ((pathFlags & kPathFlagReflSplitSum) != 0u) {
@@ -2341,7 +2346,7 @@ kernel void illumi_rt_lighting_tlas(
     bool layeredCoatRT = (u.pathFlags & kPathFlagLayeredCoat) != 0u;   // DH-1309
     bool filmRT = (u.pathFlags & kPathFlagThinFilm) != 0u;   // DH-1014 thin film
     MaterialLayers mlRT = (layeredSpecRT || layeredCoatRT || filmRT)
-                        ? illumiMaterialLayersAt(layerInstances, gMaterialLayer.read(gid).r, 0xFFFFFFFFu)
+                        ? illumiMaterialLayersAt(layerInstances, illumiMaterialLayerSlot(gMaterialLayer.read(gid).r), 0xFFFFFFFFu)
                         : illumiMaterialLayersNone();
     if (!layeredSpecRT) mlRT.spec = false;
     float coatWRT = layeredCoatRT ? mlRT.coat : 0.0, coatRRT = max(mlRT.coatRoughness, 0.02);
@@ -2754,6 +2759,7 @@ kernel void illumi_rt_lighting_tlas(
         // and someone will otherwise "fix" it back.
         float3 acc = float3(0.0);
         uint hits = 0u;
+        float3 accSky = float3(0.0); uint skyMisses = 0u;   // DH-1953 — `kPathFlagReflSkyOnMiss`
         isect.accept_any_intersection(false);
         for (uint i = 0; i < rrays; ++i) {
             float3 dir = R;
@@ -2777,6 +2783,14 @@ kernel void illumi_rt_lighting_tlas(
             auto res = isect.intersect(r, accel, 0x01u);
             reflDistAcc += (res.type == intersection_type::none) ? u.reflMaxDist : res.distance;   // DH-0539
             reflDistN += 1.0;
+            if (res.type == intersection_type::none && (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u) {   // DH-1953
+                constexpr sampler skySampR(filter::linear, address::repeat);
+                float3 sky = skyEquirect.sample(skySampR, dirToEquirectUV(dir)).rgb;
+                if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
+                accSky += sky * u.skyIntensity;
+                skyMisses += 1u;
+                continue;
+            }
             if (kRTCurvesEnabled && res.type == intersection_type::curve) {
                 // Curve reflection hit (#60 item 7) — same shading shape as the
                 // triangle re-shade below (ambient + sun + the set's emission).
@@ -2886,6 +2900,7 @@ kernel void illumi_rt_lighting_tlas(
                                          cacheIrr, cacheTerm);
             if (!tracedHit) cacheRefl += cacheTerm;
         }
+        acc += accSky; hits += skyMisses;
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;
         reflFresS = max(fres * u.reflStrength, float3(0.02));
         reflHitFraction = saturate(float(hits) / float(rrays) * u.reflStrength) * reflFade * reflWeight;

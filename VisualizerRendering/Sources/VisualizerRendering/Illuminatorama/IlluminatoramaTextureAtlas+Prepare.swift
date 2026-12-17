@@ -41,7 +41,7 @@ extension IlluminatoramaTextureAtlas {
     /// slot and copies the finished levels in. The slice it returns is the same as `register`'s would
     /// be, byte for byte. Two calls for the same image while one is drawing both draw; the second to
     /// finish takes the first's slot.
-    public func registerAsync(contents: Any?) async -> Int32? {
+    public func registerAsync(contents: Any?, role: SliceRole = .generic) async -> Int32? {
         switch resolve(contents) {
         case .none: return nil
         case .cached(let slice): return slice
@@ -49,7 +49,7 @@ extension IlluminatoramaTextureAtlas {
             let source = SendableImage(image: cg)
             let size = sliceSize, levels = mipLevels, format = pixelFormat
             let prepared = await Task.detached(priority: .userInitiated) {
-                Self.prepare(source.image, sliceSize: size, mipLevels: levels, pixelFormat: format)
+                Self.prepare(source.image, sliceSize: size, mipLevels: levels, pixelFormat: format, role: role)
             }.value
             if let done = sliceForObject[key] { return done.slice }     // registered while this one drew
             guard let prepared, prepared.levels.count == mipLevels, levels == mipLevels else {
@@ -126,14 +126,17 @@ extension IlluminatoramaTextureAtlas {
 
     /// Draw `cgImage` into a slice's levels. Touches no atlas state, so it runs on any thread. Nil when a
     /// bitmap context can't be made.
-    nonisolated static func prepare(_ cgImage: CGImage, sliceSize: Int, mipLevels: Int,
-                                    pixelFormat: MTLPixelFormat) -> PreparedSlice? {
+    nonisolated static func prepare(_ source: CGImage, sliceSize: Int, mipLevels: Int,
+                                    pixelFormat: MTLPixelFormat, role: SliceRole = .generic) -> PreparedSlice? {
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         // bgra8Unorm_srgb expects BGRA channel order. CG's bitmap info uses
         // .premultipliedFirst + byteOrder32Little to lay out BGRA on a
         // little-endian host.
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue
                        | CGBitmapInfo.byteOrder32Little.rawValue
+        // DH-1946 — a roughness map carries its band weight in blue (see `SliceRole.roughness`).
+        let banded = role == .roughness ? bandWeighted(source, space: cs, bitmapInfo: bitmapInfo) : nil
+        let cgImage = banded ?? source
         // Phase 4.25 — aspect-preserving letterbox. Instead of squishing a
         // non-square source into the full square (which distorted Forest bark,
         // Eggs warehouse walls, VintageDiner tile), fit the image to the slice
@@ -222,7 +225,8 @@ extension IlluminatoramaTextureAtlas {
                     }
                 }
                 let inv = 1.0 / Double(vw * vh)
-                mean = SIMD4<Float>(Float(sumR * inv), Float(sumG * inv), Float(sumB * inv), 1)
+                mean = SIMD4<Float>(Float(sumR * inv), Float(sumG * inv), Float(sumB * inv),
+                                    banded != nil ? bandWeightedMeanW : 1)
             }
             levels.append(buffer)
         }

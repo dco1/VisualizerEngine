@@ -62,6 +62,38 @@ using namespace metal;
 /// `GBufferOut.materialLayer`'s clear value and the "no layer parameters" slot.
 #define kMaterialLayerNone 0xFFFFFFFFu
 
+// ── The WORD (DH-1946) ──────────────────────────────────────────────────────────────────────────────
+// The target's low 24 bits are the slot (all ones ⇒ none); the top byte is the pixel's INTERIOR SPECULAR
+// BAND SHARE (IlluminatoramaSpecularBand.h) as 0…254, or 255 ⇒ "not carried: derive it from the
+// roughness". A filtered roughness texel's band share is not a function of its averaged roughness (the
+// ramp is non-linear), so a slice that carries it hands it to the lighting kernel here, beside the
+// roughness rather than folded into it. The clear value 0xFFFFFFFF is "no slot, no share" — exactly the
+// historical meaning. Every reader of the target takes the slot through `illumiMaterialLayerSlot`.
+#define kMaterialLayerSlotMask  0x00FFFFFFu
+#define kMaterialLayerBandShift 24u
+#define kMaterialLayerBandNone  255u
+
+/// The word for `slot` (an instance slot, or kMaterialLayerNone) with no band share.
+static inline uint illumiMaterialLayerWord(uint slot) {
+    return slot == kMaterialLayerNone ? kMaterialLayerNone
+                                      : (min(slot, kMaterialLayerSlotMask) | (kMaterialLayerBandNone << kMaterialLayerBandShift));
+}
+/// The instance slot a word carries (kMaterialLayerNone when none).
+static inline uint illumiMaterialLayerSlot(uint word) {
+    uint s = word & kMaterialLayerSlotMask;
+    return s == kMaterialLayerSlotMask ? kMaterialLayerNone : s;
+}
+/// `word` with its band share set to `share` ∈ [0, 1].
+static inline uint illumiMaterialLayerWithBand(uint word, float share) {
+    uint code = uint(rint(saturate(share) * 254.0f));
+    return (word & kMaterialLayerSlotMask) | (code << kMaterialLayerBandShift);
+}
+/// The band share a word carries, or `fromRoughness` when it carries none.
+static inline float illumiMaterialLayerBandShare(uint word, float fromRoughness) {
+    uint code = word >> kMaterialLayerBandShift;
+    return code == kMaterialLayerBandNone ? fromRoughness : float(code) * (1.0f / 254.0f);
+}
+
 /// The `Instance` record as float4s (static_asserted in IlluminatoramaCommon.h).
 #define kInstanceF4Stride       29u   // sizeof(Instance) / 16
 #define kInstanceF4Coat          9u   // (metallic, clearcoat, clearcoatRoughness, sheen)

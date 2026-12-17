@@ -29,6 +29,7 @@
 #include "IlluminatoramaGBufferSkins.h"
 #include "IlluminatoramaGBufferCitrus.h"
 #include "IlluminatoramaGBufferPack.h"
+#include "IlluminatoramaSpecularBand.h"   // DH-1946
 using namespace metal;
 
 // ── The G-buffer material evaluation, ONCE ───────────────────────────────────────────────────
@@ -95,17 +96,26 @@ static inline GBufferOut illumiGBufferShade(
                            nonColorUVScale, nonColorSliceMean, nonColorAtlas, texSampler, tri);
 
     float3 albedo;
-    float metallic, roughness;
-    illumiSurfaceBase(in, inst, frame, matUV, duvdx, duvdy, albedo, metallic, roughness,
+    float metallic, roughness, bandShare;
+    illumiSurfaceBase(in, inst, frame, matUV, duvdx, duvdy, albedo, metallic, roughness, bandShare,
                       albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
                       albedoAtlas, nonColorAtlas, texSampler, tri);
+    const float roughBase = roughness;   // DH-1946 — the slice's own roughness (see the pack below)
     illumiSurfaceDetail(in, inst, worldPosFwidth, knot, wantsDetailRelief, detailOcc, n, albedo, roughness);
     illumiSurfaceGround(in, inst, n, albedo, roughness);
     illumiSurfaceBark(in, inst, n, albedo, roughness);
     illumiSurfaceSkins(in, n, roughness);
     illumiSurfaceCitrus(in, frame.cameraWorldPos, n, albedo, roughness);
 
-    return illumiGBufferPack(in, inst, frame, imap, n, albedo, metallic, roughness, matUV, duvdx, duvdy,
-                             albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
-                             albedoAtlas, nonColorAtlas, texSampler);
+    GBufferOut o = illumiGBufferPack(in, inst, frame, imap, n, albedo, metallic, roughness, matUV, duvdx, duvdy,
+                                     albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
+                                     albedoAtlas, nonColorAtlas, texSampler);
+    // DH-1946 — the slice's band share rides in the material-layer word's top byte. Whatever the detail,
+    // ground, bark … terms did to the roughness after the slice read moves the share by the same step on
+    // the ramp (an exact no-op where they left it alone).
+    if (bandShare >= 0.0f) {
+        float share = bandShare + illumiSpecBandWeight(roughness) - illumiSpecBandWeight(roughBase);
+        o.materialLayer = illumiMaterialLayerWithBand(o.materialLayer, share);
+    }
+    return o;
 }

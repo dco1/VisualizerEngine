@@ -235,7 +235,7 @@ fragment SQImpostorFSOut illumi_superquadric_impostor_fs(
     o.emission        = half4(half3(inst.emission), half(inst.clearcoat > 0.0 ? inst.clearcoat : -sqSheenAlpha));
     o.velocity        = half2(velUV);
     o.layer           = inst.layer;   // light-layer bitfield (default 0xFFFFFFFF)
-    o.materialLayer   = illumiInstanceHasMaterialLayers(inst) ? layerSlotBase + in.iid : kMaterialLayerNone;
+    o.materialLayer   = illumiMaterialLayerWord(illumiInstanceHasMaterialLayers(inst) ? layerSlotBase + in.iid : kMaterialLayerNone);
     o.depth           = curClip.z / curClip.w;   // Metal NDC z ∈ [0,1]
     return o;
 }
