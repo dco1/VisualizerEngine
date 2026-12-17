@@ -75,6 +75,10 @@ extension IlluminatoramaRenderer {
     public var rtTracedIndirectAO: Bool { get { kRT.rtTracedIndirectAO } set { kRT.rtTracedIndirectAO = newValue } _modify { yield &kRT.rtTracedIndirectAO } }
     /// Daydream DH-1949 — see `IlluminatoramaRTKnobs.rtReflectionSplitSumWeight`.
     public var rtReflectionSplitSumWeight: Bool { get { kRT.rtReflectionSplitSumWeight } set { kRT.rtReflectionSplitSumWeight = newValue } _modify { yield &kRT.rtReflectionSplitSumWeight } }
+    /// Daydream DH-1953 — see `IlluminatoramaRTKnobs.rtReflectionSkyOnMiss`.
+    public var rtReflectionSkyOnMiss: Bool { get { kRT.rtReflectionSkyOnMiss } set { kRT.rtReflectionSkyOnMiss = newValue } _modify { yield &kRT.rtReflectionSkyOnMiss } }
+    /// Daydream DH-1953 — see `IlluminatoramaRTKnobs.rtMetalNoDiffuseGI`.
+    public var rtMetalNoDiffuseGI: Bool { get { kRT.rtMetalNoDiffuseGI } set { kRT.rtMetalNoDiffuseGI = newValue } _modify { yield &kRT.rtMetalNoDiffuseGI } }
     public var rtTracedReflectionSpecularOcclusion: Bool { get { kRT.rtTracedReflectionSpecularOcclusion } set { kRT.rtTracedReflectionSpecularOcclusion = newValue } _modify { yield &kRT.rtTracedReflectionSpecularOcclusion } }
     public var rtReflRays: Int { get { kRT.rtReflRays } set { kRT.rtReflRays = newValue } _modify { yield &kRT.rtReflRays } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }

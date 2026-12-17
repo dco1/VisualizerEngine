@@ -401,6 +401,10 @@ struct LayeredRTWeights {
     float  reflRoughness;
 };
 
+/// Daydream DH-1953 — the traced diffuse leaves a METAL alone with multiscatter off (`rtMetalNoDiffuseGI`).
+#ifndef kPathFlagMetalNoDiffuseGI
+#define kPathFlagMetalNoDiffuseGI (1u << 31)
+#endif
 /// `fresLegacy` is the kernel's historical reflection Fresnel, returned unchanged when the
 /// multiscatter bit is clear (diffuse weight then 1 — the historical `× albedo`).
 static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, float metallic,
@@ -431,6 +435,12 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
         w.diffuse *= coat.underCoatEnv * coat.coatDarken;
         w.reflection *= coat.underCoatEnv;
     }
+    // DH-1953 — a metal has no diffuse lobe. The layered branch below weighs the traced diffuse by
+    // `diffuseEnv = (1 − metallic)·…`; with multiscatter off (the shipped default since DH-1331) nothing did,
+    // so the traced GI lit chrome as if it were white paint at its albedo: half the island faucet's
+    // pixel (Cycles comparison, DH-1945) was flat bounced light over the reflection that carried its image.
+    // Behind a host flag so a host's look moves only when it asks (Daydream Home sets it).
+    if (!ms && (pathFlags & kPathFlagMetalNoDiffuseGI) != 0u) w.diffuse *= (1.0 - saturate(metallic));
     if (!ms && !sh) return w;
     // The sheen decode is the deferred kernel's (`emission.alpha = -(band + strength)`).
     float sheenStrength = 0.0, sheenRoughness = clothSheenRoughnessForBand(0);

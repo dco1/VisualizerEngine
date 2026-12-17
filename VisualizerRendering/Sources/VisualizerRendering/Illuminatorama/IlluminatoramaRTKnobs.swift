@@ -402,6 +402,13 @@ final class RTKnobs {
     /// albedo at the surface's roughness) instead of plain Schlick at N·V, which over-weights rough surfaces seen at
     /// grazing 4–5×. Needs `dfgLUTEnabled`. Off by default so other hosts are unchanged.
     var rtReflectionSplitSumWeight: Bool = false
+    /// Daydream DH-1953 — a traced reflection ray that misses the scene carries the sky along its direction (and
+    /// replaces the deferred specular stand-in there, as a hit does) instead of leaving the stand-in. Off by default.
+    var rtReflectionSkyOnMiss: Bool = false
+    /// Daydream DH-1953 — weigh the traced diffuse by (1 − metallic) when multiscatter is off. A metal has no diffuse
+    /// lobe; the layered (multiscatter) weights already remove it, the legacy path did not, so the traced GI lit chrome
+    /// like white paint. Off by default so other hosts' look is unchanged.
+    var rtMetalNoDiffuseGI: Bool = false
     /// Daydream DH-1932 — while `rtTracedIndirectAO` is on, also dim the traced REFLECTION by the AO field's specular
     /// occlusion (Lagarde). `false` leaves the traced reflection alone: it already sees the occluder — its hits ARE the
     /// object — so the receiver's AO removes the object's own reflection near its foot. No effect when AO is unbound.
