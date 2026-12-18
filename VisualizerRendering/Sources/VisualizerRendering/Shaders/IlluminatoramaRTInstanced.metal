@@ -2780,7 +2780,18 @@ kernel void illumi_rt_lighting_tlas(
                     dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), rnd(seed), rnd(seed));
                 }
             }
-            if (dot(dir, N) <= 0.0) continue;
+            // DH-1961 — a cone sample below the surface is FOLDED back above it, not dropped. A dropped sample
+            // was never counted in `hits`, so its share of the deferred pass's outdoor-sky reflection stayed in
+            // the pixel (`skySeenThrough` removes only `hits / rrays` of it). At roughness 0.9 the cone is wide
+            // and much of it lies below a wall, so a closed, lamp-lit bathroom kept a daylit sky's reflection on
+            // every wall: on 4000 Sunset's primary bath (clay, Cycles comparison) Daydream's specular read 11x
+            // Cycles' glossy (0.00022 vs 0.00002) and vanished once every traced pixel removed the whole sky.
+            // Folded: bath clay 1.79x -> 1.37x Cycles, specular 1.9x; the daylit kitchen is unchanged (clay
+            // +0.08 -> +0.05 st, full +0.34 -> +0.34). Mirroring about the surface keeps the sample in the
+            // lobe's own hemisphere: the room it would have seen.
+            float dn = dot(dir, N);
+            if (dn < 0.0) { dir = dir - 2.0 * dn * N; dn = -dn; }
+            if (dn <= 1e-4) continue;
             ray r; r.origin = Pofs; r.direction = dir;
             r.min_distance = max(u.rayTMin, 1e-3); r.max_distance = u.reflMaxDist;
             // C3 — DELIBERATELY the opaque mask, NOT `transportRayMask`. A
