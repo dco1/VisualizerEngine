@@ -2313,9 +2313,10 @@ kernel void illumi_rt_lighting_tlas(
     // DH-1879 — the path lane's first continuations, `giRays` per pixel, from `illumi_rt_trace_first`.
     const device RTPreHit*                preHits     [[buffer(29), function_constant(kRTTraceFirst)]],
     // DH-1879 step 2 — the wavefront lane's per-path radiance (`giRays` per pixel, rgb).
-    const device float4*                  wfPathL     [[buffer(29), function_constant(kRTPathWavefront)]],
-    // …and every surface pixel's snapped ray origin, so the snap probe runs once per pixel, in the lean kernel.
-    const device float4*                  preOrigin   [[buffer(30), function_constant(kRTPreOrigin)]],
+    const device packed_float3*           wfPathL     [[buffer(29), function_constant(kRTPathWavefront)]],
+    // …and how far every surface pixel's ray origin was snapped (`illumiSnapDistance`, DH-1890: 4 B a pixel,
+    // not the point), so the snap probe runs once per pixel, in the lean kernel.
+    const device float*                   preOrigin   [[buffer(30), function_constant(kRTPreOrigin)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (u.abortRequested != 0u) return;
@@ -2331,7 +2332,8 @@ kernel void illumi_rt_lighting_tlas(
     half4 nrH = gNormalRgh.read(gid);
     half4 amH = gAlbedoMet.read(gid);
     float3 N = octDecode(float2(nrH.rg));
-    float3 P = kRTPreOrigin ? preOrigin[gid.y * u.width + gid.x].xyz    // DH-1879 — snapped by `illumi_rt_trace_first` / `illumi_path_wf_init`
+    float3 P = kRTPreOrigin ? illumiSnapApply(worldPosFromDepth(ndc, depth, u.invViewProjection), u.cameraWorldPos,
+                                              preOrigin[gid.y * u.width + gid.x])   // DH-1879 — probed by `illumi_rt_trace_first` / `illumi_path_wf_init`
              : illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
                                           u.cameraWorldPos, ndc, depth, u.invViewProjection,
                                           u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
@@ -2508,7 +2510,7 @@ kernel void illumi_rt_lighting_tlas(
                 && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u;
             if (kRTPathWavefront) {
                 for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g)
-                    indirect += wfPathL[(gid.y * u.width + gid.x) * u.giRays + g].rgb;
+                    indirect += float3(wfPathL[(gid.y * u.width + gid.x) * u.giRays + g]);
             } else
             for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g) {
                 float3 envPart = float3(0.0);
@@ -3049,7 +3051,7 @@ kernel void illumi_rt_trace_first(
     instance_acceleration_structure accel      [[buffer(0)]],
     constant RTInstUniforms&        u          [[buffer(3)]],
     device RTPreHit*                preHits    [[buffer(29)]],
-    device float4*                  preOrigin  [[buffer(30)]],
+    device float*                   preOrigin  [[buffer(30)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (u.abortRequested != 0u) return;
@@ -3060,10 +3062,11 @@ kernel void illumi_rt_trace_first(
     float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float3 N = octDecode(float2(gNormalRgh.read(gid).rg));
-    float3 P = illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
-                                          u.cameraWorldPos, ndc, depth, u.invViewProjection,
-                                          u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
-    preOrigin[gid.y * u.width + gid.x] = float4(P, 0.0);   // every surface pixel: the path kernel's origin
+    float3 Praw = worldPosFromDepth(ndc, depth, u.invViewProjection);
+    float snapT = illumiSnapDistance(accel, Praw, u.cameraWorldPos, ndc, depth, u.invViewProjection,
+                                     u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
+    float3 P = illumiSnapApply(Praw, u.cameraWorldPos, snapT);
+    preOrigin[gid.y * u.width + gid.x] = snapT;   // every surface pixel: how far the path kernel's origin was snapped
     if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
     if ((u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) return;
     uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
@@ -3232,7 +3235,7 @@ kernel void illumi_path_wf_init(
     constant RTInstUniforms&        u          [[buffer(3)]],
     device PathWF*                  state      [[buffer(4)]],
     constant PathWFTile&            tile       [[buffer(12)]],
-    device float4*                  preOrigin  [[buffer(30)]],
+    device float*                   preOrigin  [[buffer(30)]],
     uint i [[thread_position_in_grid]])
 {
     if (u.abortRequested != 0u) return;
@@ -3248,10 +3251,11 @@ kernel void illumi_path_wf_init(
     float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float3 N = octDecode(float2(gNormalRgh.read(gid).rg));
-    float3 P = illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
-                                          u.cameraWorldPos, ndc, depth, u.invViewProjection,
-                                          u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
-    preOrigin[pixel] = float4(P, 0.0);   // every surface pixel: the lighting kernel's origin
+    float3 Praw = worldPosFromDepth(ndc, depth, u.invViewProjection);
+    float snapT = illumiSnapDistance(accel, Praw, u.cameraWorldPos, ndc, depth, u.invViewProjection,
+                                     u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
+    float3 P = illumiSnapApply(Praw, u.cameraWorldPos, snapT);
+    preOrigin[pixel] = snapT;   // every surface pixel: how far the lighting kernel's origin was snapped
     // The lighting kernel's gates for walking this pixel's paths (it reads `wfPathL` under the same ones).
     if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
     uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
@@ -3302,7 +3306,7 @@ kernel void illumi_path_wf_shade(
     device uint*                           contQueue   [[buffer(8)]],
     device uint*                           shadowQueue [[buffer(9)]],   // path·2 + slot
     device atomic_uint*                    counters    [[buffer(10)]],  // [0] continuations, [1] shadow rays
-    device float4*                         wfPathL     [[buffer(11)]],
+    device packed_float3*                  wfPathL     [[buffer(11)]],
     constant PathWFTile&                   tile        [[buffer(12)]],
     const device float2*                   objUV       [[buffer(15)]],
     const device float2*                   albedoUVScale [[buffer(16)]],
@@ -3368,7 +3372,7 @@ kernel void illumi_path_wf_shade(
     bool alive = cont || wantSun || wantLoc;
     if (!alive) {
         float3 none;
-        wfPathL[pathId] = float4(pathFinish(s, rcData, c, u, none), 0.0);
+        wfPathL[pathId] = pathFinish(s, rcData, c, u, none);
         state[tid].flags = 0u;
     }
     uint qc = wfAppend(&counters[0], cont ? 1u : 0u);

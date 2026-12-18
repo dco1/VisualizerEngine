@@ -85,8 +85,8 @@ extension IlluminatoramaRenderer {
         ensure(&r.shadowQueue, tilePaths * 8, "shadowQueue")
         ensure(&r.counters, 16, "counters")
         ensure(&r.args, 64, "args")
-        ensure(&r.pathL, pixels * giRays * 16, "pathL")
-        ensure(&r.origins, pixels * 16, "origins")
+        ensure(&r.pathL, pixels * giRays * 12, "pathL")      // packed_float3 (DH-1890)
+        ensure(&r.origins, pixels * 4, "origins")             // the snap distance, one float (DH-1890)
         guard let state = r.state, let shadowRays = r.shadowRays, let vis = r.vis, let contHit = r.contHit,
               let contQueue = r.contQueue, let shadowQueue = r.shadowQueue, let counters = r.counters,
               let args = r.args, let pathL = r.pathL, let origins = r.origins else { return nil }

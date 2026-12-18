@@ -174,4 +174,52 @@ static inline float3 illumiSnapToVisibleSurface(
     return illumiSnapToVisibleSurface(accel, P, cameraPos, ndc, depth, invVP, snapULPs);
 }
 
+// Daydream DH-1890 — the snap as ONE float, for a lane that stores every pixel's origin: the distance the probe
+// moved P toward the camera (0 ⇒ not moved). `illumiSnapApply` rebuilds the snapped point with the float ops
+// `illumiSnapToVisibleSurface` itself runs, so a stored distance gives the same origin, bit for bit.
+static inline float illumiSnapDistance(
+    metal::raytracing::instance_acceleration_structure accel,
+    float3 P, float3 cameraPos, float2 ndc, float depth, float4x4 invVP, float snapULPs)
+{
+    if (snapULPs <= 0.0f) return 0.0f;
+    float step = as_type<float>(as_type<uint>(depth) + 1u) - depth;
+    float4 q = invVP * float4(ndc, max(depth - snapULPs * step, 0.0f), 1.0f);
+    float reach = length(q.xyz / q.w - P);
+    float3 toCam = cameraPos - P;
+    float d = length(toCam);
+    if (!(reach > 0.0f) || !(d > 0.0f)) return 0.0f;
+    metal::raytracing::ray r;
+    r.origin = P;
+    r.direction = toCam / d;
+    r.min_distance = 0.0f;
+    r.max_distance = min(reach, d);
+    metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;
+    isect.set_triangle_cull_mode(metal::raytracing::triangle_cull_mode::none);
+    auto h = isect.intersect(r, accel, 0x01u);
+    return (h.type != metal::raytracing::intersection_type::none) ? h.distance : 0.0f;
+}
+
+static inline float illumiSnapDistance(
+    metal::raytracing::instance_acceleration_structure accel,
+    float3 P, float3 cameraPos, float2 ndc, float depth, float4x4 invVP, float snapULPs,
+    float3 N, float minUpY, float clearance)
+{
+    if (snapULPs <= 0.0f) return 0.0f;
+    if (minUpY >= -1.0f && N.y <= minUpY) {
+        float step = as_type<float>(as_type<uint>(depth) + 1u) - depth;
+        float4 q = invVP * float4(ndc, max(depth - 4.0f * step, 0.0f), 1.0f);
+        if (length(q.xyz / q.w - P) < clearance) return 0.0f;
+    }
+    return illumiSnapDistance(accel, P, cameraPos, ndc, depth, invVP, snapULPs);
+}
+
+/// The point `illumiSnapToVisibleSurface` returns, from the distance `illumiSnapDistance` stored.
+static inline float3 illumiSnapApply(float3 P, float3 cameraPos, float t)
+{
+    if (!(t > 0.0f)) return P;
+    float3 toCam = cameraPos - P;
+    float d = length(toCam);
+    return P + (toCam / d) * t;
+}
+
 #endif

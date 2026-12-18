@@ -39,7 +39,7 @@ extension IlluminatoramaRenderer {
             rts.rtPreHitBuffer = device.makeBuffer(length: need, options: .storageModePrivate)
             rts.rtPreHitBuffer?.label = "Illuminatorama.rt.preHits"
         }
-        let needO = width * height * 16
+        let needO = width * height * 4   // the snap distance, one float (DH-1890)
         if (rts.rtPreOriginBuffer?.length ?? 0) < needO {
             rts.rtPreOriginBuffer = device.makeBuffer(length: needO, options: .storageModePrivate)
             rts.rtPreOriginBuffer?.label = "Illuminatorama.rt.preOrigins"
