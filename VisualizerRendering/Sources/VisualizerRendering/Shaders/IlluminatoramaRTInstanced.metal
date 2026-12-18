@@ -581,6 +581,15 @@ constant uint kPathPortalCache = 32u;   // per-vertex aperture-weight cache (thr
 /// room-average bands), which is what a ray out through a window showed in place of the bright sky.
 /// (`rtReflectionSkyOnMiss`, engine default off.)
 #define kPathFlagReflSkyOnMiss (1u << 29)
+/// Daydream DH-1965 — a traced reflection reads the radiance cache at its hit for EVERY lobe, a mirror's included
+/// (the pre-DH-1965 picture). Clear ⇒ only a lobe at least one cell wide at the hit reads it.
+/// (`rtReflectionCacheReadsSharpLobes`, A/B lever, default off.)
+#define kPathFlagReflCacheAllLobes (1u << 23)
+/// Daydream DH-1965 — gathers averaged at a sharp reflection's hit on the cache-reading frames (the lobe too narrow to
+/// read the cache sees the hit's lighting unfiltered).
+#ifndef kReflSharpGathers
+#define kReflSharpGathers 8u
+#endif
 static inline float3 illumiRTReflectionFresnel(uint pathFlags, float3 F0, float NdotV, float roughness,
                                                texture2d<half, access::sample> dfgLUT) {
     if ((pathFlags & kPathFlagReflSplitSum) != 0u) {
@@ -2872,7 +2881,18 @@ kernel void illumi_rt_lighting_tlas(
             // The radiance cache already holds the light leaving this patch, averaged over many paths:
             // read it, putting the texture's own detail back over the cell's average. A fresh path per
             // reflection ray is the same light with one sample, and grains every mirror and metal.
-            if (tracedHit && u.radCacheCell < 0.0 && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
+            //
+            // Daydream DH-1965 — but only where the lobe is itself at least a cell wide at the hit. A cell is
+            // a box filter (5 cm, jittered across the still's frames) of EVERYTHING leaving the patch — the
+            // print's colour edges, the sun's shadow lines — and the `detail` ratio restores only the
+            // texture's contrast against the instance's mean, not the cell's blend: a mirror (cone ~0.3° at
+            // the 0.045 floor) showed the room as soft 5 cm blocks while the tiles beside it were crisp.
+            // A narrower lobe shades the hit like a directly seen surface: textured albedo, the sun and
+            // lamps exact, one traced bounce that reads the cache at ITS vertex (the branch below).
+            const bool lobeCoversCell = (u.pathFlags & kPathFlagReflCacheAllLobes) != 0u
+                || res.distance * 2.0 * secondaryConeRad(reflRough, kReflConeK) >= -u.radCacheCell;
+            if (tracedHit && u.radCacheCell < 0.0 && lobeCoversCell
+                && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
                 float3 Lo;
                 float2 jitter = float2(rnd(seed), rnd(seed));
                 if (rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo)) {
@@ -2887,10 +2907,18 @@ kernel void illumi_rt_lighting_tlas(
             if (tracedHit) {
                 const uint hitBits = secondaryLayerBits(res.instance_id, insts);
                 float3 envPart = float3(0.0);
-                cacheIrr = illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits, u.giProgressiveIndex * rrays + i,
-                                                   gid + uint2(7919u, 3571u), u, sec, secFull, skyEquirect, irrCube,
-                                                   albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr)
-                         + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
+                // DH-1965 — a sharp lobe that skipped the cache shows this hit's light as a PICTURE, one gather per
+                // pixel per frame and no filter after it: average `kReflSharpGathers` of them (mirror pixels only).
+                const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell) ? kReflSharpGathers : 1u;
+                cacheIrr = float3(0.0);
+                for (uint g = 0u; g < gathers; ++g) {
+                    cacheIrr += illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits,
+                                                        (u.giProgressiveIndex * rrays + i) * gathers + g,
+                                                        gid + uint2(7919u, 3571u), u, sec, secFull, skyEquirect, irrCube,
+                                                        albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr)
+                              + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
+                }
+                cacheIrr /= float(gathers);
                 isect.accept_any_intersection(false);
                 pHit.areaLightCount = 0u;
             }

@@ -77,6 +77,8 @@ extension IlluminatoramaRenderer {
     public var rtReflectionSplitSumWeight: Bool { get { kRT.rtReflectionSplitSumWeight } set { kRT.rtReflectionSplitSumWeight = newValue } _modify { yield &kRT.rtReflectionSplitSumWeight } }
     /// Daydream DH-1953 — see `IlluminatoramaRTKnobs.rtReflectionSkyOnMiss`.
     public var rtReflectionSkyOnMiss: Bool { get { kRT.rtReflectionSkyOnMiss } set { kRT.rtReflectionSkyOnMiss = newValue } _modify { yield &kRT.rtReflectionSkyOnMiss } }
+    /// Daydream DH-1965 — see `IlluminatoramaRTKnobs.rtReflectionCacheReadsSharpLobes`.
+    public var rtReflectionCacheReadsSharpLobes: Bool { get { kRT.rtReflectionCacheReadsSharpLobes } set { kRT.rtReflectionCacheReadsSharpLobes = newValue } _modify { yield &kRT.rtReflectionCacheReadsSharpLobes } }
     /// Daydream DH-1953 — see `IlluminatoramaRTKnobs.rtMetalNoDiffuseGI`.
     public var rtMetalNoDiffuseGI: Bool { get { kRT.rtMetalNoDiffuseGI } set { kRT.rtMetalNoDiffuseGI = newValue } _modify { yield &kRT.rtMetalNoDiffuseGI } }
     public var rtTracedReflectionSpecularOcclusion: Bool { get { kRT.rtTracedReflectionSpecularOcclusion } set { kRT.rtTracedReflectionSpecularOcclusion = newValue } _modify { yield &kRT.rtTracedReflectionSpecularOcclusion } }

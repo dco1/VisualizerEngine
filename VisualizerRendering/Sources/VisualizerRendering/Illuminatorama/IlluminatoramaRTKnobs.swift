@@ -405,6 +405,10 @@ final class RTKnobs {
     /// Daydream DH-1953 — a traced reflection ray that misses the scene carries the sky along its direction (and
     /// replaces the deferred specular stand-in there, as a hit does) instead of leaving the stand-in. Off by default.
     var rtReflectionSkyOnMiss: Bool = false
+    /// Daydream DH-1965 — A/B lever: a traced reflection reads the radiance cache at its hit for every lobe, a
+    /// mirror's included (the pre-DH-1965 picture: a mirror showed the room as soft 5 cm blocks). Off ⇒ only a lobe
+    /// at least one cache cell wide at the hit reads it; a narrower one shades the hit like a directly seen surface.
+    var rtReflectionCacheReadsSharpLobes: Bool = false
     /// Daydream DH-1953 — weigh the traced diffuse by (1 − metallic) when multiscatter is off. A metal has no diffuse
     /// lobe; the layered (multiscatter) weights already remove it, the legacy path did not, so the traced GI lit chrome
     /// like white paint. Off by default so other hosts' look is unchanged.
