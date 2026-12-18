@@ -275,9 +275,7 @@ extension IlluminatoramaRenderer {
         enc.setTexture(ibls.irradianceCube, index: 0)
         enc.setTexture(albedoAtlas.texture, index: 1)
         enc.setTexture(equirectSky ?? ibls.dummySkyTexture, index: 2)
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: true)
         func dispatch(_ pipeline: MTLComputePipelineState, _ threads: Int) {
             guard threads > 0 else { return }
             enc.setComputePipelineState(pipeline)

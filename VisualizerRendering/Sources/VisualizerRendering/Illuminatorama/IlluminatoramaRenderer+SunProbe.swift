@@ -30,6 +30,19 @@ final class SunProbeState: @unchecked Sendable {
     private var landed: [UInt64: Float] = [:]
     func fraction(_ key: UInt64) -> Float? { lock.lock(); defer { lock.unlock() }; return landed[key] }
     func land(_ values: [UInt64: Float]) { lock.lock(); landed = values; lock.unlock() }
+    /// What the newest trace (or sun-down answer) was asked: the rectangles, the sun, the scene and the cloud deck.
+    /// A frame that would ask the same thing traces nothing and keeps the answer (a traced dispatch has a fixed cost
+    /// to start, and this one used to run, with two fresh buffers, on every frame of a still scene).
+    private var askedKey: Int?
+    var asked: Int? {
+        get { lock.lock(); defer { lock.unlock() }; return askedKey }
+        set { lock.lock(); askedKey = newValue; lock.unlock() }
+    }
+    /// Forget the question if `key` is still the newest one (its frame failed, so its answer never landed).
+    func forget(_ key: Int) { lock.lock(); if askedKey == key { askedKey = nil }; lock.unlock() }
+    /// Frames that kept the last answer instead of tracing (a gate reads it to prove a still scene traces once).
+    var tracesSkipped = 0
+    var traces = 0
     /// Samples per side of a rectangle's lattice.
     static let side = 8
 }
@@ -48,7 +61,24 @@ extension IlluminatoramaRenderer {
         let probes = sps.probes
         guard !probes.isEmpty, rts.rtTLASActive, let tlas = rts.rtTLAS else { return }
         let sun = simd_normalize(rtSunDirection)
-        guard sun.y > 0, simd_reduce_add(rtSunColor) > 0 else { sps.land(Dictionary(probes.map { ($0.key, 0) }, uniquingKeysWith: { a, _ in a })); return }
+        let sunUp = sun.y > 0 && simd_reduce_add(rtSunColor) > 0
+        var hasher = Hasher()
+        for p in probes { hasher.combine(p.key); hasher.combine(p.center); hasher.combine(p.ex); hasher.combine(p.ey) }
+        hasher.combine(sunUp)
+        if sunUp {
+            hasher.combine(sun)
+            hasher.combine(ObjectIdentifier(tlas)); hasher.combine(rts.rtTLASContentSerial)
+            // The cloud deck's map as the kernel will read it: which buffer, and which bake is in it.
+            let clouds = cloudShadowBinding
+            hasher.combine(clouds.map { ObjectIdentifier($0) }); hasher.combine(cloudShadow.key)
+        }
+        let asking = hasher.finalize()
+        if sps.asked == asking { sps.tracesSkipped += 1; return }
+        guard sunUp else {
+            sps.land(Dictionary(probes.map { ($0.key, 0) }, uniquingKeysWith: { a, _ in a }))
+            sps.asked = asking
+            return
+        }
         if sps.pipeline == nil { sps.pipeline = engine.pipelineCache.pipelineState(name: "illumi_sun_probe", device: device) }
         guard let pipe = sps.pipeline else { return }
         let n = SunProbeState.side, nn = n * n
@@ -65,15 +95,16 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(rectBuf, offset: 0, index: 2)
         enc.setBuffer(cloudShadowBinding, offset: 0, index: 3)
         enc.setBuffer(outBuf, offset: 0, index: 4)
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: true)
         let threads = rects.count * nn
         let w = min(pipe.maxTotalThreadsPerThreadgroup, 64)
         enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
         enc.endEncoding()
         let keys = probes.map(\.key), state = sps
-        cb.addCompletedHandler { _ in
+        sps.asked = asking
+        sps.traces += 1
+        cb.addCompletedHandler { done in
+            guard done.status == .completed else { state.forget(asking); return }
             let p = outBuf.contents().bindMemory(to: Float.self, capacity: threads)
             var values: [UInt64: Float] = [:]
             for (i, key) in keys.enumerated() {

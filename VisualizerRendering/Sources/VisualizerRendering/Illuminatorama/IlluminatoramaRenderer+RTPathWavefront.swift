@@ -114,8 +114,7 @@ extension IlluminatoramaRenderer {
         var tg = UInt32(Self.pathWFTraceGroup)
         enc.setBytes(&tg, length: 4, index: 14)
         enc.setBuffer(origins, offset: 0, index: 30)
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: false)
 
         func linear(_ p: MTLComputePipelineState, _ n: Int) {
             enc.setComputePipelineState(p)

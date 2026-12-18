@@ -94,8 +94,26 @@ final class RTState {
     /// on every rebuild — the only occasion the answer can change.
     var rtHasDeformingBLAS = false
 
-    var rtResidentBuffers: [MTLBuffer] = []   // mesh vb/ib the BLASes reference
-    var rtBLASList: [MTLAccelerationStructure] = []   // index = accelerationStructureIndex
+    var rtResidentBuffers: [MTLBuffer] = [] { didSet { traceResourceCache = nil } }   // mesh vb/ib the BLASes reference
+    var rtBLASList: [MTLAccelerationStructure] = [] { didSet { traceResourceCache = nil } }   // index = accelerationStructureIndex
+    /// Everything a pass that traces the TLAS must declare resident (the BLASes the TLAS points at and the mesh
+    /// buffers they read), as ONE list per variant, rebuilt only when a list above changes. Each traced pass used
+    /// to declare them one `useResource` call at a time: three calls a mesh, in every traced pass, every frame.
+    private var traceResourceCache: (plain: [MTLResource], curves: [MTLResource])?
+    func traceResources(curves: Bool) -> [MTLResource] {
+        if traceResourceCache == nil {
+            var plain: [MTLResource] = []
+            plain.reserveCapacity(rtBLASList.count + rtResidentBuffers.count)
+            plain.append(contentsOf: rtBLASList); plain.append(contentsOf: rtResidentBuffers)
+            traceResourceCache = (plain, rtCurveBLASList.isEmpty ? plain : plain + rtCurveBLASList)
+        }
+        return curves ? traceResourceCache!.curves : traceResourceCache!.plain
+    }
+    /// Declare `traceResources` to a compute pass that traces the TLAS, in one call.
+    func declareTraceResources(_ enc: MTLComputeCommandEncoder, curves: Bool) {
+        let all = traceResources(curves: curves)
+        if !all.isEmpty { enc.useResources(all, usage: .read) }
+    }
     var rtObjNormalBuffer: MTLBuffer?  // concatenated object-space per-tri normals (float4)
     var rtObjNormalCount: Int = 0
     /// Concatenated per-triangle MESH UVs (3 × `float2` per triangle), built in
@@ -128,6 +146,9 @@ final class RTState {
     var rtTLASCapacity: Int = 0
     var rtTLASInstanceCount: Int = 0
     var rtTLASTopologyHash: Int = .min
+    /// Bumped every time the TLAS is rebuilt or refit (not on a frame that skips both): two frames with one serial
+    /// traced the same scene, so a pass whose answer depends only on the scene can keep it (`encodeSunProbes`).
+    var rtTLASContentSerial = 0
     // ── Curve primitives (#60 item 7, increment 1) ──
     // Sets adopted from `IlluminatoramaCurveRegistry` (synced per frame by
     // version). Control points / radii / segment indices for ALL sets are
@@ -141,7 +162,7 @@ final class RTState {
     // the AS content), so curve-free scenes keep the exact pipelines they had.
     var rtCurveSets: [IlluminatoramaCurveSet] = []
     var rtCurveSyncVersion: Int = 0
-    var rtCurveBLASList: [MTLAccelerationStructure] = []
+    var rtCurveBLASList: [MTLAccelerationStructure] = [] { didSet { traceResourceCache = nil } }
     var rtCurvePoolPoints: MTLBuffer?  // packed float3 (stride 12)
     var rtCurvePoolRadii: MTLBuffer?  // float
     var rtCurvePoolSegments: MTLBuffer?  // uint32, absolute into the pool

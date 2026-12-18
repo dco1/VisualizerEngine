@@ -302,8 +302,7 @@ extension IlluminatoramaRenderer {
             enc.setBuffer(scs.surfTriUVcBuffer, offset: 0, index: 9)
             enc.setBuffer(scs.surfCardRectBuffer, offset: 0, index: 10)
             enc.setBuffer(gls.causticDiscBuffer ?? causticUniformBuffer, offset: 0, index: 11)
-            for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-            for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+            rts.declareTraceResources(enc, curves: false)
             dispatch1D(enc, pipeline: photP, count: max(1, causticPhotonCount))
             enc.endEncoding()
         }
@@ -322,8 +321,7 @@ extension IlluminatoramaRenderer {
             enc.setBuffer(scs.surfTriUVaBuffer, offset: 0, index: 5)
             enc.setBuffer(scs.surfTriUVcBuffer, offset: 0, index: 6)
             enc.setBuffer(scs.surfCardRectBuffer, offset: 0, index: 7)
-            for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-            for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+            rts.declareTraceResources(enc, curves: false)
             dispatch(enc, pipeline: primP, width: width, height: height,
                      maxThreadsOverride: rtThreadgroupMax)
             enc.endEncoding()

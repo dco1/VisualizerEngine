@@ -17,7 +17,10 @@ extension IlluminatoramaRenderer {
 
     func rtTopologyHash() -> Int {
         var h = instances.count
-        for g in gbs.meshGroups { h = h &* 31 &+ g.kind.hashValue; h = h &* 31 &+ g.count }
+        // Each group's kind by the hash the grouping already worked out (`meshGroupKindHashes`): this runs twice a
+        // frame, and `kind.hashValue` hashed every group's name string each time.
+        let kindHashes = meshGroupKindHashes()
+        for (gi, g) in gbs.meshGroups.enumerated() { h = h &* 31 &+ kindHashes[gi]; h = h &* 31 &+ g.count }
         // Curve sets are TLAS topology too (#60 item 7). The registry version
         // covers identity changes (re-register ⇒ rebuild even at equal counts).
         h = h &* 31 &+ rts.rtCurveSyncVersion
@@ -167,8 +170,8 @@ extension IlluminatoramaRenderer {
         var estTriangles = -1                     // −1 = not computed (cap already busted)
         if !overCap {
             estTriangles = 0
-            for g in gbs.meshGroups {
-                if let m = meshes[g.kind], !rtGroupIsRayExcluded(g) { estTriangles += m.indexCount / 3 }
+            for (gi, g) in gbs.meshGroups.enumerated() {
+                if let m = groupMesh(gi, g), !rtGroupIsRayExcluded(g) { estTriangles += m.indexCount / 3 }
             }
             for (kind, _) in glassGroups {
                 if let m = meshes[kind] { estTriangles += m.indexCount / 3 }
@@ -233,6 +236,7 @@ extension IlluminatoramaRenderer {
             staticSkipStats.tlasRebuilds += 1
             if swapShaped { staticSkipStats.tlasInstanceRebuilds += 1 }
             let t0 = CACurrentMediaTime()
+            rts.rtTLASContentSerial &+= 1
             rebuildRTAccel(cb)
             rts.rtLastRebuildMs = (CACurrentMediaTime() - t0) * 1000
             if swapShaped { rts.rtLastSwapRebuildMs = rts.rtLastRebuildMs }
@@ -270,6 +274,7 @@ extension IlluminatoramaRenderer {
             }
             // Phase B — re-fit deforming BLASes from this frame's live vertices
             // BEFORE the TLAS refit so the RT passes trace current geometry.
+            rts.rtTLASContentSerial &+= 1
             refitDeformingBLAS(cb)
             refitRTAccel(cb)
         }

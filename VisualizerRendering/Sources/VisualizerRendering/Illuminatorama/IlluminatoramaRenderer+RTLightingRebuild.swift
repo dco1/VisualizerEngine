@@ -471,8 +471,10 @@ extension IlluminatoramaRenderer {
         let dataPtr = dataBuf.contents().bindMemory(to: RTInstanceData.self, capacity: cap)
         // Update transforms + normal matrices in place; asIndex + normalBase
         // (set during rebuild) are unchanged for a stable topology.
-        for group in gbs.meshGroups {
-            guard meshes[group.kind] != nil else { continue }
+        // Each group's mesh from the frame's cache (`groupMesh`), not a dictionary probe that hashes its kind's
+        // name string: this loop runs on every frame anything moves.
+        for (gi, group) in gbs.meshGroups.enumerated() {
+            guard groupMesh(gi, group) != nil else { continue }
             for k in 0..<group.count {
                 let i = group.start + k
                 guard i < total else { break }

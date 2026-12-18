@@ -214,9 +214,7 @@ extension IlluminatoramaRenderer {
             enc.setBytes(&u, length: MemoryLayout<VolRTUniforms>.stride, index: 1)
             enc.setBuffer(counts, offset: 0, index: 2)
             enc.setBuffer(cloudShadowBinding, offset: 0, index: 3)   // DH-1492
-            for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-            for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-            for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+            rts.declareTraceResources(enc, curves: true)
             let gx = Int(u.admittanceGrid)
             let gy = max(1, Int(Float(gx) * Float(height) / Float(max(width, 1))))
             dispatch(enc, pipeline: admPipeline, width: gx, height: gy, maxThreadsOverride: rtThreadgroupMax)
@@ -233,9 +231,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(areaLightBuffer, offset: 0, index: 2)
         enc.setBuffer(counts, offset: 0, index: 3)
         enc.setBuffer(cloudShadowBinding, offset: 0, index: 4)   // DH-1492 — cloud sun transmittance
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: true)
         dispatch(enc, pipeline: pipeline, width: width, height: height, maxThreadsOverride: rtThreadgroupMax)
         enc.endEncoding()
     }

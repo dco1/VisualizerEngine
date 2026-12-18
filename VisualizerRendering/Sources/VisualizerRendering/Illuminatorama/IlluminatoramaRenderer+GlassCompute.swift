@@ -19,6 +19,7 @@ extension IlluminatoramaRenderer {
         let setTexture: (MTLTexture?, Int) -> Void
         let accel: (MTLAccelerationStructure, Int) -> Void
         let use: (MTLResource) -> Void
+        let useAll: ([MTLResource]) -> Void
 
         func buffer(_ b: MTLBuffer?, offset: Int, index: Int) { setBuffer(b, offset, index) }
         func texture(_ t: MTLTexture?, index: Int) { setTexture(t, index) }
@@ -27,13 +28,15 @@ extension IlluminatoramaRenderer {
             GlassBinder(setBuffer: { enc.setFragmentBuffer($0, offset: $1, index: $2) },
                         setTexture: { enc.setFragmentTexture($0, index: $1) },
                         accel: { enc.setFragmentAccelerationStructure($0, bufferIndex: $1) },
-                        use: { enc.useResource($0, usage: .read, stages: .fragment) })
+                        use: { enc.useResource($0, usage: .read, stages: .fragment) },
+                        useAll: { enc.useResources($0, usage: .read, stages: .fragment) })
         }
         static func compute(_ enc: MTLComputeCommandEncoder) -> GlassBinder {
             GlassBinder(setBuffer: { enc.setBuffer($0, offset: $1, index: $2) },
                         setTexture: { enc.setTexture($0, index: $1) },
                         accel: { enc.setAccelerationStructure($0, bufferIndex: $1) },
-                        use: { enc.useResource($0, usage: .read) })
+                        use: { enc.useResource($0, usage: .read) },
+                        useAll: { enc.useResources($0, usage: .read) })
         }
     }
 
@@ -90,8 +93,7 @@ extension IlluminatoramaRenderer {
                               offset: 0, index: 17)
         // The TLAS references the BLASes which reference mesh buffers — all
         // must be resident for the intersector (fragment or compute).
-        for blas in rts.rtBLASList { b.use(blas) }
-        for buf in rts.rtResidentBuffers { b.use(buf) }
+        b.useAll(rts.traceResources(curves: false))
         return true
     }
 

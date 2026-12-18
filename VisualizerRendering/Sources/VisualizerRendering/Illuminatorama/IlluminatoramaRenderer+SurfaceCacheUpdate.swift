@@ -192,9 +192,7 @@ extension IlluminatoramaRenderer {
                 // DH-1314 — a cardless hit is re-shaded from the RT instance rows + object normals.
                 enc.setBuffer(rts.rtInstanceDataBuffer ?? cdirty, offset: 0, index: 11)
                 enc.setBuffer(rts.rtObjNormalBuffer ?? cdirty, offset: 0, index: 12)
-                for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-                for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-                for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+                rts.declareTraceResources(enc, curves: true)
             } else if let vb = rts.rtVertexBuffer, let ib = rts.rtIndexBuffer {
                 // Curve-only primitive AS at buffer(9) — the SOUP kernel's slot (the
                 // TLAS variant uses 9 for soupTriBase; different pipeline). Dummy =

@@ -597,9 +597,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(lampsNow, offset: 0, index: 17)
         enc.setTexture(ibls.irradianceCube, index: 0)
         enc.setTexture(albedoAtlas.texture, index: 1)
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: true)
         func dispatch(_ pipeline: MTLComputePipelineState, _ threads: Int) {
             let w = pipeline.threadExecutionWidth
             enc.dispatchThreadgroups(MTLSize(width: (threads + w - 1) / w, height: 1, depth: 1),

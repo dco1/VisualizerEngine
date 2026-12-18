@@ -53,8 +53,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(rts.rtInstUniformBuffer, offset: 0, index: 3)
         enc.setBuffer(pre, offset: 0, index: 29)
         enc.setBuffer(origins, offset: 0, index: 30)
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: false)
         dispatch(enc, pipeline: tracer, width: width, height: height)
         enc.endEncoding()
         return (pre, origins, reader)

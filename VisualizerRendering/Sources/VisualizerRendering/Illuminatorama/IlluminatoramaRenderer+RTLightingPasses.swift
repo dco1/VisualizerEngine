@@ -349,9 +349,7 @@ extension IlluminatoramaRenderer {
         // The TLAS references the BLASes, which reference the mesh vertex/index
         // buffers (and the curve BLASes the pooled curve buffers) — all must be
         // resident for the intersector.
-        for blas in rts.rtBLASList { enc.useResource(blas, usage: .read) }
-        for blas in rts.rtCurveBLASList { enc.useResource(blas, usage: .read) }
-        for buf in rts.rtResidentBuffers { enc.useResource(buf, usage: .read) }
+        rts.declareTraceResources(enc, curves: true)
         dispatch(enc, pipeline: pipeline, width: width, height: height,
                  maxThreadsOverride: rtThreadgroupMax)
         enc.endEncoding()
