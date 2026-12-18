@@ -156,16 +156,16 @@ extension IlluminatoramaTextureAtlas {
         // S1.1 — build the FULL mip chain, one Core Graphics draw per level from the
         // ORIGINAL source rather than a box-reduction of level 0 (better filtering, and
         // no re-quantising an 8-bit image repeatedly).
-        // DH-1305 — the source tiled 3 × 3 at native size (exact copies), built once per upload.
-        let periodic = (wrapFilteredMips && sx >= 1 && sy >= 1)
-            ? tiledSource(cgImage, space: cs, bitmapInfo: bitmapInfo) : nil
+        // DH-1305 — a resampled level is made PERIODICALLY (see `wrapFilteredMips`): level k ≥ 1 by halving
+        // level k − 1 (`periodicDownsample`), level 0 from the source when it is a power-of-two multiple of the
+        // slice, else (an odd-sized source) by the 3 × 3 CG tiling, built only then.
+        let periodic = wrapFilteredMips && sx >= 1 && sy >= 1
         for level in 0..<mipLevels {
             let n = max(1, sliceSize >> level)
             let bytesPerRow = n * 4
             var buffer = [UInt8](repeating: 0, count: bytesPerRow * n)
-            // DH-1305 — a resampled level is drawn PERIODICALLY (see `wrapFilteredMips`).
-            if let tiled = periodic,
-               let wrapped = drawWrapped(tiled: tiled, source: cgImage, n: n, space: cs, bitmapInfo: bitmapInfo) {
+            if periodic, let wrapped = periodicLevel(level, n: n, previous: levels.last, source: cgImage,
+                                                     space: cs, bitmapInfo: bitmapInfo) {
                 buffer = wrapped
             } else {
             let drew: Bool = buffer.withUnsafeMutableBytes { raw -> Bool in
@@ -231,5 +231,27 @@ extension IlluminatoramaTextureAtlas {
             levels.append(buffer)
         }
         return PreparedSlice(levels: levels, uvScale: SIMD2<Float>(Float(sx), Float(sy)), mean: mean)
+    }
+
+    /// One periodic level for `prepare` (DH-1305), or nil ⇒ the clamped draw (level 0 of a source already
+    /// the slice's size is a 1:1 copy, which no filter footprint crosses).
+    nonisolated static func periodicLevel(_ level: Int, n: Int, previous: [UInt8]?, source: CGImage,
+                                          space: CGColorSpace, bitmapInfo: UInt32) -> [UInt8]? {
+        if level > 0 { return previous.flatMap { periodicDownsample($0, side: 2 * n, to: n) } }
+        let s = source.width
+        if s == n, source.height == n { return nil }
+        if source.height == s, s > n, s % n == 0, (s / n) & (s / n - 1) == 0 {
+            var full = [UInt8](repeating: 0, count: s * s * 4)
+            let drew: Bool = full.withUnsafeMutableBytes { raw in
+                guard let ctx = CGContext(data: raw.baseAddress, width: s, height: s, bitsPerComponent: 8,
+                                          bytesPerRow: s * 4, space: space, bitmapInfo: bitmapInfo) else { return false }
+                ctx.interpolationQuality = .none
+                ctx.draw(source, in: CGRect(x: 0, y: 0, width: s, height: s))
+                return true
+            }
+            if drew, let out = periodicDownsample(full, side: s, to: n) { return out }
+        }
+        guard let tiled = tiledSource(source, space: space, bitmapInfo: bitmapInfo) else { return nil }
+        return drawWrapped(tiled: tiled, source: source, n: n, space: space, bitmapInfo: bitmapInfo)
     }
 }
