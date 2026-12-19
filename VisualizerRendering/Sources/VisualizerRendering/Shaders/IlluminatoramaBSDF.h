@@ -397,6 +397,7 @@ static inline LayeredEnergy layeredWithCoat(LayeredEnergy e, float w, float r, f
 struct LayeredRTWeights {
     float3 diffuse;      // × albedo × incoming irradiance
     float3 reflection;   // × traced reflected radiance
+    float3 coatReflection;   // DH-1961 — the coat's environment albedo (`kPathFlagCoatTraced`; 0 without a coat)
     /// The roughness the reflection is traced at (the surface's own — the base's, under a coat too).
     float  reflRoughness;
 };
@@ -405,6 +406,11 @@ struct LayeredRTWeights {
 #ifndef kPathFlagMetalNoDiffuseGI
 #define kPathFlagMetalNoDiffuseGI (1u << 31)
 #endif
+/// Daydream DH-1961 — the traced reflection carries the COAT's environment lobe too (`rtCoatTracedReflection`).
+/// The deferred pass hands the coat's sky share over with the base's (`kFrameFlagCoatTraced`, the same switch), and
+/// the kernel adds the coat's directional albedo to the weight of what it traced. Without it the coat kept the
+/// OUTDOOR sky in a closed lamp-lit room: a glazed tile wall read +1.4 stops over Cycles on that lobe alone.
+#define kPathFlagCoatTraced  (1u << 22)   // its frame-flag twin `kFrameFlagCoatTraced` is in IlluminatoramaCommon.h
 /// `fresLegacy` is the kernel's historical reflection Fresnel, returned unchanged when the
 /// multiscatter bit is clear (diffuse weight then 1 — the historical `× albedo`).
 static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, float metallic,
@@ -421,6 +427,7 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
     // (exactly 1 at diffuse roughness 0, with or without the layered switches).
     w.diffuse = illumiEONAlbedoRatio(albedo, diffuseRoughness, NdotV);
     w.reflection = fresLegacy;
+    w.coatReflection = float3(0.0);
     bool ms = (pathFlags & kPathFlagLayeredMultiscatter) != 0u;
     bool sh = (pathFlags & kPathFlagLayeredSheen) != 0u;
     // DH-1309 — the coat layer (the deferred pass's `layeredWithCoat`, from the same LUT). The traced
@@ -434,6 +441,7 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
                                coatTint, coatDarken);
         w.diffuse *= coat.underCoatEnv * coat.coatDarken;
         w.reflection *= coat.underCoatEnv;
+        w.coatReflection = float3(coat.coatWeight * coat.coatEnvAlbedo);   // DH-1961 — the deferred coat env's weight
     }
     // DH-1953 — a metal has no diffuse lobe. The layered branch below weighs the traced diffuse by
     // `diffuseEnv = (1 − metallic)·…`; with multiscatter off (the shipped default since DH-1331) nothing did,
@@ -458,6 +466,7 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
     if (ms) { w.diffuse *= e.diffuseEnv; w.reflection = e.envSpec * coat.underCoatEnv; }
     w.diffuse *= e.baseUnderSheen;
     w.reflection *= e.baseUnderSheen;
+    w.coatReflection *= e.baseUnderSheen;   // the deferred coat sits under the sheen too
     return w;
 }
 

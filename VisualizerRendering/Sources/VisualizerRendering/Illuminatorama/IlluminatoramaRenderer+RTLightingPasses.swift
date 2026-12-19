@@ -88,6 +88,7 @@ extension IlluminatoramaRenderer {
         u.pathFlags |= rtReflectionSkyOnMiss ? 0x2000_0000 : 0          // DH-1953 — `kPathFlagReflSkyOnMiss`
         u.pathFlags |= rtReflectionCacheReadsSharpLobes ? 0x0080_0000 : 0   // DH-1965 — `kPathFlagReflCacheAllLobes`
         u.pathFlags |= rtMetalNoDiffuseGI ? 0x8000_0000 : 0   // DH-1953 — `kPathFlagMetalNoDiffuseGI`
+        u.pathFlags |= rtCoatTracedReflection ? 0x0040_0000 : 0   // DH-1961 — `kPathFlagCoatTraced`
         u.pathGlossyMinRoughness = pathOn ? max(0, rtPathGlossyMinRoughness) : 0
         u.pathGlossyLampSize = pathOn ? max(0, rtPathGlossyLampSize) : 1   // DH-1395
         u.layerInstanceCount = UInt32(instances.count)                       // DH-1300
@@ -334,6 +335,8 @@ extension IlluminatoramaRenderer {
         // DH-1300 — the material-layer slot target + the raster instance buffer it (and every TLAS id
         // below `layerInstanceCount`) indexes — IlluminatoramaMaterialLayers.h.
         enc.setTexture(gbs.gbufferMaterialLayer, index: 14)
+        // DH-1961 — the photo lane's material payload (the coat's smooth normal); a zero stand-in elsewhere.
+        enc.setTexture(gbs.gbufferMaterial ?? specIBLDummyTexture, index: 19)
         enc.setBuffer(currentInstanceBuffer, offset: 0, index: 26)
         bindHitSunCascadeCull(enc)                         // DH-1588 — texture 17, buffers 27–28
         enc.setTexture(specDenoiseOn ? rts.spec.raw : rts.rtDiffuseTexture, index: 15)   // DH-0539 — the reflection's own target (a stand-in when off)

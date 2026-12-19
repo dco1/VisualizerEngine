@@ -2294,6 +2294,7 @@ kernel void illumi_rt_lighting_tlas(
     // Daydream DH-1300 — the material-layer slot target and the raster instance buffer it (and every
     // TLAS id below `u.layerInstanceCount`) indexes; read only under kPathFlagLayeredSpecular.
     texture2d<uint, access::read>         gMaterialLayer [[texture(14)]],
+    texture2d<half, access::read>         gMaterialRT [[texture(19)]],   // DH-1961 — the coat's smooth normal (`illumiMaterialHasCoatNormal`)
     const device float4*                  layerInstances [[buffer(26)]],
     // Daydream DH-1588 — the sun cascades as a shadow PROOF at GI / reflection hits (`illumiSunCascadeProvesShadow`);
     // `cascadeCull.enabled` 0 ⇒ never read (the host binds a 1-slice stand-in), and the counters only under `audit`.
@@ -2361,6 +2362,22 @@ kernel void illumi_rt_lighting_tlas(
                         : illumiMaterialLayersNone();
     if (!layeredSpecRT) mlRT.spec = false;
     float coatWRT = layeredCoatRT ? mlRT.coat : 0.0, coatRRT = max(mlRT.coatRoughness, 0.02);
+    // DH-1961 — with the coat traced, read the coat exactly as the deferred pass does (`ccW` / `ccR` in
+    // IlluminatoramaLighting.metal): the G-buffer's emission.a first, the layer table only without one, the
+    // material target's roughness for an instance with no layer row. The table alone gave 0 for a bathtub's
+    // 0.6 instance coat, so the deferred pass handed over the coat's sky and nothing traced it back.
+    if (layeredCoatRT && (u.pathFlags & kPathFlagCoatTraced) != 0u) {
+        half eA = gEmission.read(gid).a;
+        if (eA > 0.001h) coatWRT = float(eA);
+        if (!mlRT.any) {
+            float r = 0.08;
+            if (gid.x < gMaterialRT.get_width() && gid.y < gMaterialRT.get_height()) {
+                float m = float(gMaterialRT.read(gid).a);
+                if (m > 0.0) r = m;
+            }
+            coatRRT = max(r, 0.02);
+        }
+    }
     float3 dielF0RT = coatWRT > 0.0 ? illumiDielectricF0UnderCoat(mlRT, coatWRT) : illumiDielectricF0(mlRT);
     float3 F0rt = mix(dielF0RT, albedo, metallicRT);
     if (filmRT && mlRT.film) {   // DH-1014 — the film's tint on the primary's reflection Fresnel
@@ -2686,6 +2703,9 @@ kernel void illumi_rt_lighting_tlas(
     // ramp still ran over 0.88–1.0 — exactly where flat paint lives (0.94 ± its roller breakup) — so the traced
     // reflection switched on and off with the paint's roughness texture: the Sunset Gallery ceiling's mottle,
     // the same 'traced vs IBL-only' camouflage as above, one band higher.
+    // DH-1961 — the lobe roughness at and under which a reflection still collects a light's own glow (see the hit
+    // shading below); the glow fades out by twice this.
+    constexpr float kReflGlowKeepRough = 0.1;
     const float reflFade = u.reflRoughnessCutoff >= 1.0 ? 1.0
         : 1.0 - smoothstep(u.reflRoughnessCutoff - kReflCutoffFade, u.reflRoughnessCutoff, reflRough);
     // Daydream DH-0952 — `reflSampling` (0 ⇒ byte-identical): bit 0 draws the cone from the pixel's progressive
@@ -2701,7 +2721,12 @@ kernel void illumi_rt_lighting_tlas(
     const uint reflStrideLimit = (u.reflSampling >> 16u) & 0xFFu;
     const uint reflStrideFLimit = (u.reflSampling >> 24u) & 0xFFu;
     const float reflFLuma = dot(F0rt + (float3(1.0) - F0rt) * pow(1.0 - NdotVrt, 5.0), float3(0.2126, 0.7152, 0.0722));
-    const uint reflStride = (reflStrideLimit == 0u || reflRough * 255.0 <= float(reflStrideLimit))
+    // DH-1961 — never stride a pixel whose COAT the trace replaces (`kPathFlagCoatTraced`): a strided frame writes
+    // max(prev − S·sky + S·reflection, 0), and a glazed coat's sky share is large enough that the clamp bites —
+    // biased up on exactly the texels the roughness/Fresnel limits admit, it drew contour rings across a bathtub.
+    const bool coatOwnsReflection = (u.pathFlags & kPathFlagCoatTraced) != 0u && coatWRT > 0.0;
+    const uint reflStride = !coatOwnsReflection
+                         && (reflStrideLimit == 0u || reflRough * 255.0 <= float(reflStrideLimit))
                          && (reflStrideFLimit == 0u || reflFLuma * 255.0 <= float(reflStrideFLimit))
                           ? max(1u, (u.reflSampling >> 8u) & 0xFFu) : 1u;
     uint reflIndex = u.giProgressiveIndex;
@@ -2736,6 +2761,9 @@ kernel void illumi_rt_lighting_tlas(
         // DH-1014 — with the layered model on, the split-sum env BRDF the specular IBL this
         // reflection replaces is weighted by (`lw.reflection`); `fres` itself otherwise.
         if ((u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u || coatWRT > 0.0) fres = lw.reflection;
+        // DH-1961 — and the coat's environment lobe, whose sky share the deferred pass handed over with the base's.
+        // Traced at the base's roughness: one ray cannot be both lobes, and a thin coat's level is what matters.
+        if ((u.pathFlags & kPathFlagCoatTraced) != 0u && coatWRT > 0.0) fres += lw.coatReflection;
         // Glossy cone widens with roughness² (GGX α scales as roughness²); mirror
         // surfaces stay tight. Harmonised with the soup-path kernel in
         // IlluminatoramaRT.metal (#60 task 5) — was the linear `roughness * 0.5`,
@@ -2772,14 +2800,42 @@ kernel void illumi_rt_lighting_tlas(
         uint hits = 0u;
         float3 accSky = float3(0.0); uint skyMisses = 0u;   // DH-1953 — `kPathFlagReflSkyOnMiss`
         isect.accept_any_intersection(false);
+        // DH-1961 — with the coat traced (`kPathFlagCoatTraced`) each ray picks ONE lobe, the coat or the base, in
+        // proportion to its weight, traces at THAT lobe's roughness and carries `w_lobe / p_lobe` (as a ratio to
+        // `fres`, which multiplies the average below) — unbiased, one ray per lobe pick. A heavy polished coat
+        // (a bathtub's 0.6 @ 0.08) traced at its rough base's 0.45 read the radiance cache's 5 cm cells as
+        // blotches across the tub front; at its own roughness it sees the room sharp, as Cycles does.
+        float pCoat = 0.0; float3 rwCoat = float3(1.0), rwBase = float3(1.0);
+        const float coatTraceRough = max(0.045, coatRRT);
+        float3 Nc = N, Rc = R;   // the coat's normal and mirror direction (its smooth normal when the G-buffer has it)
+        if ((u.pathFlags & kPathFlagCoatTraced) != 0u && coatWRT > 0.0) {
+            half4 mc = (gid.x < gMaterialRT.get_width() && gid.y < gMaterialRT.get_height())
+                     ? gMaterialRT.read(gid) : half4(0.0h);   // the live lane binds a 1×1 stand-in
+            if (mc.r < -0.5h) { Nc = octDecode(float2(mc.gb)); Rc = reflect(-V, Nc); }
+            const float3 lum = float3(0.2126, 0.7152, 0.0722);
+            float3 fBase = max(fres - lw.coatReflection, float3(0.0));
+            float lc = dot(lw.coatReflection, lum), lb = dot(fBase, lum);
+            pCoat = lc / max(lc + lb, 1e-6);
+            float3 inv = 1.0 / max(fres, float3(1e-6));
+            rwCoat = lw.coatReflection / max(pCoat, 1e-4) * inv;
+            rwBase = fBase / max(1.0 - pCoat, 1e-4) * inv;
+        }
         for (uint i = 0; i < rrays; ++i) {
-            float3 dir = R;
-            if (secondaryConeVisible(reflRough, kReflConeK)) {
+            float rRough = reflRough; float3 rw = float3(1.0);
+            float3 Rr = R, Nr = N;
+            if (pCoat > 0.0) {
+                bool pickCoat = rnd(seed) < pCoat;
+                rRough = pickCoat ? coatTraceRough : reflRough;
+                rw = pickCoat ? rwCoat : rwBase;
+                if (pickCoat) { Rr = Rc; Nr = Nc; }
+            }
+            float3 dir = Rr;
+            if (secondaryConeVisible(rRough, kReflConeK)) {
                 if ((u.reflSampling & 1u) != 0u) {   // DH-0952 — the pixel's progressive Sobol stream
                     float2 cq = illumiSobolOwen2DShuffled(reflIndex * rrays + i, reflSobolSeed);
-                    dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), cq.x, cq.y);
+                    dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), cq.x, cq.y);
                 } else {
-                    dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), rnd(seed), rnd(seed));
+                    dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), rnd(seed), rnd(seed));
                 }
             }
             // DH-1961 — a cone sample below the surface is FOLDED back above it, not dropped. A dropped sample
@@ -2791,8 +2847,8 @@ kernel void illumi_rt_lighting_tlas(
             // Folded: bath clay 1.79x -> 1.37x Cycles, specular 1.9x; the daylit kitchen is unchanged (clay
             // +0.08 -> +0.05 st, full +0.34 -> +0.34). Mirroring about the surface keeps the sample in the
             // lobe's own hemisphere: the room it would have seen.
-            float dn = dot(dir, N);
-            if (dn < 0.0) { dir = dir - 2.0 * dn * N; dn = -dn; }
+            float dn = dot(dir, Nr);
+            if (dn < 0.0) { dir = dir - 2.0 * dn * Nr; dn = -dn; }
             if (dn <= 1e-4) continue;
             ray r; r.origin = Pofs; r.direction = dir;
             r.min_distance = max(u.rayTMin, 1e-3); r.max_distance = u.reflMaxDist;
@@ -2809,7 +2865,7 @@ kernel void illumi_rt_lighting_tlas(
                 constexpr sampler skySampR(filter::linear, address::repeat);
                 float3 sky = skyEquirect.sample(skySampR, dirToEquirectUV(dir)).rgb;
                 if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
-                accSky += sky * u.skyIntensity;
+                accSky += sky * u.skyIntensity * rw;
                 skyMisses += 1u;
                 continue;
             }
@@ -2834,7 +2890,7 @@ kernel void illumi_rt_lighting_tlas(
                         isect.accept_any_intersection(false);
                         hitRad += cA * (1.0 / M_PI_F) * u.sunColor * hN * sv;
                     }
-                    acc += hitRad;
+                    acc += hitRad * rw;
                     hits += 1u;
                 }
                 continue;
@@ -2903,7 +2959,7 @@ kernel void illumi_rt_lighting_tlas(
             // A narrower lobe shades the hit like a directly seen surface: textured albedo, the sun and
             // lamps exact, one traced bounce that reads the cache at ITS vertex (the branch below).
             const bool lobeCoversCell = (u.pathFlags & kPathFlagReflCacheAllLobes) != 0u
-                || res.distance * 2.0 * secondaryConeRad(reflRough, kReflConeK) >= -u.radCacheCell;
+                || res.distance * 2.0 * secondaryConeRad(rRough, kReflConeK) >= -u.radCacheCell;
             if (tracedHit && u.radCacheCell < 0.0 && lobeCoversCell
                 && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
                 float3 Lo;
@@ -2911,7 +2967,7 @@ kernel void illumi_rt_lighting_tlas(
                 if (rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo)) {
                     float3 mean = insts[res.instance_id].albedoTriBase.xyz;
                     float3 detail = clamp(secondaryAlbedo(h, secFull, sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
-                    acc += Lo * detail;
+                    acc += Lo * detail * rw;
                     continue;
                 }
             }
@@ -2936,10 +2992,21 @@ kernel void illumi_rt_lighting_tlas(
                 pHit.areaLightCount = 0u;
             }
             if (!ablReflShade)
-            acc += shadeSecondarySurface(isect, accel, h, pHit, sec, irrCube, albedoAtlas, seed,
+            acc += rw * shadeSecondarySurface(isect, accel, h, pHit, sec, irrCube, albedoAtlas, seed,
                                          tracedHit || cardState == SURF_STAT_CACHED || cardState == SURF_STAT_FALLBACK,
                                          cacheIrr, cacheTerm);
-            if (!tracedHit) cacheRefl += cacheTerm;
+            // DH-1961 — a lamp's glowing surface whose light a LIGHT already delivers (`secondaryGlowCounted`): the
+            // deferred pass drew that lamp's highlight on this surface analytically, smooth, so a glossy lobe that
+            // also collects the glow counts the lamp twice — and the second copy arrives as the rare ray that
+            // lands on a small, very bright bulb: the white glitter on the bath's glazed tile (85 % of the
+            // speck energy, by a per-ray source census). A lobe that is near a mirror keeps it: there the
+            // analytic highlight is a pinpoint and the bulb's own shape is the picture. Faded, not stepped
+            // (DH-1537: a roughness texture straddling a step draws camouflage).
+            if (!ablReflShade && secondaryGlowCounted(res.instance_id, insts)) {
+                const float glowDrop = smoothstep(kReflGlowKeepRough, 2.0 * kReflGlowKeepRough, rRough);
+                acc -= rw * secondaryEmission(res.instance_id, insts) * glowDrop;
+            }
+            if (!tracedHit) cacheRefl += cacheTerm * rw;
         }
         acc += accSky; hits += skyMisses;
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;

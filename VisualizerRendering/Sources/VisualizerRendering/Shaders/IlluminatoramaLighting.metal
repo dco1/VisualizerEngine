@@ -2452,6 +2452,7 @@ kernel void illumi_lighting(
     // share as written before the hand-off flags rewrite `diffSkyInComposite`, and the ENVIRONMENT
     // halves of the two coat lobes, whose sun halves are `direct`.
     float3 aovEnvDiffuse = float3(0.0), aovCoatEnv = float3(0.0);
+    float3 aovCoatHanded = float3(0.0);   // DH-1961 — the coat env share handed to the trace (already in aovCoatEnv)
     float  baseAttenForAOV = 1.0;                                   // the clearcoat's base attenuation, if any
     float  aovAirT = 1.0; float3 aovAirlight = float3(0.0);         // aerial perspective's transmittance + airlight
     // DH-1567 — the diffuse base's weight, for the live GI below (the IBL branch refines it).
@@ -2846,11 +2847,23 @@ kernel void illumi_lighting(
         if (kLightingIBLEnabled) {
             constexpr sampler ccSampler(filter::linear, mip_filter::linear);
             float  mips = float(max(frame.iblPrefilteredMipCount, 1u));
-            float3 env  = float3(prefilteredCube.sample(ccSampler, reflect(-V, N),
+            // DH-1961 — under `kFrameFlagCoatTraced` the coat reflects about its own smooth normal.
+            float3 Nc = N;
+            if ((frameFlags & kFrameFlagCoatTraced) != 0u && frame.extendedGBuffer != 0.0) {
+                half4 mc = gMaterial.read(gid);
+                if (illumiMaterialHasCoatNormal(mc)) Nc = octDecode(float2(mc.gb));
+            }
+            float3 env  = float3(prefilteredCube.sample(ccSampler, reflect(-V, Nc),
                                                         level(le.coatRoughness * (mips - 1.0))).rgb);
             clearcoat = env * (le.coatWeight * le.coatEnvAlbedo) * frame.iblIntensity * ao * interiorIBLK;
             if (layeredSheen) clearcoat *= le.baseUnderSheen;
             if (kLightingAOVEnabled) aovCoatEnv += clearcoat;   // DH-1304
+            // DH-1961 — with `kFrameFlagCoatTraced` the traced reflection replaces the coat's environment too:
+            // hand its sky share over with the base's (the kernel removes `hits / rays` of it and adds the trace).
+            if ((frameFlags & kFrameFlagCoatTraced) != 0u) {
+                specIBLInComposite += clearcoat;
+                if (kLightingAOVEnabled) aovCoatHanded = clearcoat;
+            }
             // DH-0896 — the traced reflection still replaces the BASE's specular share (traced at the
             // base's roughness, weighted by the same `1 − w·E_coat` — `layeredRTWeights`): a lacquered
             // door keeps the lamp it reflects through its finish. The coat's own sharp share stays the
@@ -3012,7 +3025,7 @@ kernel void illumi_lighting(
     // At the physically-plausible σ ≈ 1e-4 an interior (< 20 m) sits at T > 0.998 —
     // invisible — so this is a statement about the far field, not a fog look.
     float3 aovSpecPre = float3(0.0), aovDiffSkyPre = float3(0.0);
-    if (kLightingAOVEnabled) { aovSpecPre = specIBLInComposite; aovDiffSkyPre = diffSkyInComposite; }   // DH-1304
+    if (kLightingAOVEnabled) { aovSpecPre = specIBLInComposite - aovCoatHanded; aovDiffSkyPre = diffSkyInComposite; }   // DH-1304 (DH-1961: the coat is counted once, in aovCoatEnv)
     if (lf(kLFAerial) && frame.aerialPerspectiveDensity > 0.0 && frame.debugTerm == 0u && kLightingIBLEnabled) {
         float viewDist = length(frame.cameraWorldPos - worldPos);
         float t = exp(-frame.aerialPerspectiveDensity * viewDist);

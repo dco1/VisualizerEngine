@@ -55,6 +55,15 @@ using namespace metal;
 /// FrameUniforms.frameFlags bit 18 — interior fragments take no diffuse environment light
 /// (`IlluminatoramaRenderer.interiorDiffuseFillEnabled` off).
 #define kFrameFlagNoInteriorFill   262144u
+/// Daydream DH-1961 — the traced reflection replaces the COAT's environment lobe too (`rtCoatTracedReflection`,
+/// path-flag twin `kPathFlagCoatTraced`). The G-buffer also stores a coated pixel's SMOOTH normal (below), which
+/// the coat reflects about: a coat is a separate polished layer, and Blender's Principled coat likewise ignores
+/// the base's bump. Reflected about the bumped normal, a bathtub's sharp 0.6 coat turned its glaze bump into
+/// contour rings once the trace showed the room in it.
+#define kFrameFlagCoatTraced 524288u
+/// `material.r` < −0.5 marks `material.gb` as `octEncode(smooth normal)` in place of a grain direction (written only
+/// for a coated, ungrained, opaque pixel under `kFrameFlagCoatTraced`; every `.r` reader saturates it to 0).
+static inline bool illumiMaterialHasCoatNormal(half4 m) { return m.r < -0.5h; }
 
 struct FrameUniforms {
     float4x4 viewProjection;

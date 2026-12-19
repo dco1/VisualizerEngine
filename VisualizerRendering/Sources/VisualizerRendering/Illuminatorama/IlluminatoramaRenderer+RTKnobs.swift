@@ -81,6 +81,8 @@ extension IlluminatoramaRenderer {
     public var rtReflectionCacheReadsSharpLobes: Bool { get { kRT.rtReflectionCacheReadsSharpLobes } set { kRT.rtReflectionCacheReadsSharpLobes = newValue } _modify { yield &kRT.rtReflectionCacheReadsSharpLobes } }
     /// Daydream DH-1953 — see `IlluminatoramaRTKnobs.rtMetalNoDiffuseGI`.
     public var rtMetalNoDiffuseGI: Bool { get { kRT.rtMetalNoDiffuseGI } set { kRT.rtMetalNoDiffuseGI = newValue } _modify { yield &kRT.rtMetalNoDiffuseGI } }
+    /// Daydream DH-1961 — see `IlluminatoramaRTKnobs.rtCoatTracedReflection`.
+    public var rtCoatTracedReflection: Bool { get { kRT.rtCoatTracedReflection } set { kRT.rtCoatTracedReflection = newValue } _modify { yield &kRT.rtCoatTracedReflection } }
     public var rtTracedReflectionSpecularOcclusion: Bool { get { kRT.rtTracedReflectionSpecularOcclusion } set { kRT.rtTracedReflectionSpecularOcclusion = newValue } _modify { yield &kRT.rtTracedReflectionSpecularOcclusion } }
     public var rtReflRays: Int { get { kRT.rtReflRays } set { kRT.rtReflRays = newValue } _modify { yield &kRT.rtReflRays } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }

@@ -219,6 +219,14 @@ static inline __attribute__((always_inline)) GBufferOut illumiGBufferPack(
         // .a per-material clearcoat roughness (slice 1); 0 = "not written" → the kernel's 0.08.
         o.material = half4(half(saturate(inst.thinTransmission)), half(grainEnc.x), half(grainEnc.y),
                            half(inst.clearcoat > 0.0 ? inst.clearcoatRoughness : 0.0));
+        // DH-1961 — a coated, ungrained, opaque pixel keeps its SMOOTH (un-bumped) normal for the coat
+        // (`kFrameFlagCoatTraced`, `illumiMaterialHasCoatNormal`), faced like the normal it shades with.
+        if ((frame.frameFlags & kFrameFlagCoatTraced) != 0u && inst.clearcoat > 0.0 && inst.anisotropy == 0.0
+            && all(grainEnc == float2(0.0)) && inst.thinTransmission <= 0.0) {
+            float3 ns = normalize(in.worldNormal);
+            if (dot(ns, n) < 0.0) ns = -ns;
+            o.material = half4(-1.0h, half2(octEncode(ns)), o.material.a);
+        }
     }
     // Screen-space motion vector. NDC.y is up, UV.y is down → Y is flipped.
     // The result is (currentUV - previousUV), so history reprojection in the
