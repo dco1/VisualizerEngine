@@ -83,6 +83,18 @@ extension IlluminatoramaRenderer {
     public var rtMetalNoDiffuseGI: Bool { get { kRT.rtMetalNoDiffuseGI } set { kRT.rtMetalNoDiffuseGI = newValue } _modify { yield &kRT.rtMetalNoDiffuseGI } }
     /// Daydream DH-1961 — see `IlluminatoramaRTKnobs.rtCoatTracedReflection`.
     public var rtCoatTracedReflection: Bool { get { kRT.rtCoatTracedReflection } set { kRT.rtCoatTracedReflection = newValue } _modify { yield &kRT.rtCoatTracedReflection } }
+    /// DH-1961 — whether this frame's trace takes over the coat: only where it reflects EVERY roughness (cutoff ≥ 1,
+    /// the export lanes). The deferred pass then leaves the coat's environment out entirely, so a frame whose trace
+    /// would fade a rough base out (the live canvas's 0.25 cutoff) must keep the deferred coat.
+    /// DH-1961 — the export's path lane: the lighting pass leaves the diffuse hand-off out of the frame and the
+    /// trace adds back what it does not replace (`kFrameFlagDiffSkyLeftOut`), instead of writing a stand-in
+    /// that can be ~250x the pixel's light and subtracting it in half float. `VIZ_ILLUMI_DIFFSKY_SUBTRACT=1`
+    /// keeps the old subtraction for an A/B.
+    var diffSkyLeftOutThisFrame: Bool {
+        !Self.diffSkySubtractLever && rtPathTracedGI && diffSkyHandoffActive && taaStillAccumulation
+    }
+    static let diffSkySubtractLever = getenv("VIZ_ILLUMI_DIFFSKY_SUBTRACT").map { String(cString: $0) == "1" } ?? false
+    var coatTracedThisFrame: Bool { rtCoatTracedReflection && rtReflectionsEnabled && rtReflRoughnessCutoff >= 1 }
     public var rtTracedReflectionSpecularOcclusion: Bool { get { kRT.rtTracedReflectionSpecularOcclusion } set { kRT.rtTracedReflectionSpecularOcclusion = newValue } _modify { yield &kRT.rtTracedReflectionSpecularOcclusion } }
     public var rtReflRays: Int { get { kRT.rtReflRays } set { kRT.rtReflRays = newValue } _modify { yield &kRT.rtReflRays } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }

@@ -585,6 +585,8 @@ constant uint kPathPortalCache = 32u;   // per-vertex aperture-weight cache (thr
 /// (the pre-DH-1965 picture). Clear ⇒ only a lobe at least one cell wide at the hit reads it.
 /// (`rtReflectionCacheReadsSharpLobes`, A/B lever, default off.)
 #define kPathFlagReflCacheAllLobes (1u << 23)
+// DH-1961 — the deferred pass left the diffuse hand-off out of the frame (`kFrameFlagDiffSkyLeftOut`).
+#define kPathFlagDiffSkyLeftOut (1u << 21)
 /// Daydream DH-1965 — gathers averaged at a sharp reflection's hit on the cache-reading frames (the lobe too narrow to
 /// read the cache sees the hit's lighting unfiltered).
 #ifndef kReflSharpGathers
@@ -2800,11 +2802,15 @@ kernel void illumi_rt_lighting_tlas(
         uint hits = 0u;
         float3 accSky = float3(0.0); uint skyMisses = 0u;   // DH-1953 — `kPathFlagReflSkyOnMiss`
         isect.accept_any_intersection(false);
-        // DH-1961 — with the coat traced (`kPathFlagCoatTraced`) each ray picks ONE lobe, the coat or the base, in
-        // proportion to its weight, traces at THAT lobe's roughness and carries `w_lobe / p_lobe` (as a ratio to
-        // `fres`, which multiplies the average below) — unbiased, one ray per lobe pick. A heavy polished coat
-        // (a bathtub's 0.6 @ 0.08) traced at its rough base's 0.45 read the radiance cache's 5 cm cells as
-        // blotches across the tub front; at its own roughness it sees the room sharp, as Cycles does.
+        // DH-1961 — with the coat traced (`kPathFlagCoatTraced`) each sample traces BOTH lobes, the base and the coat,
+        // each at its own roughness and carrying its own weight (as a ratio to `fres`, which multiplies the average
+        // below). A heavy polished coat (a bathtub's 0.6 @ 0.08) traced at its rough base's 0.45 read the radiance
+        // cache's 5 cm cells as blotches across the tub front; at its own roughness it sees the room sharp, as Cycles
+        // does. Not one lobe at random: a base lobe traced on a fraction of the frames sees too few of the cache's
+        // jittered cells (blotches again), and a base hit standing in for 1 / p_base of the sky subtracted more than
+        // the pixel held (clamped at 0, the glazed tile went white). The coat ray takes ONE gather where a sharp lobe
+        // takes `kReflSharpGathers` — eight per coat ray on every tiled pixel tripped the GPU watchdog — and the
+        // still's frames average it. Only the base's hits replace the deferred sky; the coat is not in it.
         float pCoat = 0.0; float3 rwCoat = float3(1.0), rwBase = float3(1.0);
         const float coatTraceRough = max(0.045, coatRRT);
         float3 Nc = N, Rc = R;   // the coat's normal and mirror direction (its smooth normal when the G-buffer has it)
@@ -2817,14 +2823,17 @@ kernel void illumi_rt_lighting_tlas(
             float lc = dot(lw.coatReflection, lum), lb = dot(fBase, lum);
             pCoat = lc / max(lc + lb, 1e-6);
             float3 inv = 1.0 / max(fres, float3(1e-6));
-            rwCoat = lw.coatReflection / max(pCoat, 1e-4) * inv;
-            rwBase = fBase / max(1.0 - pCoat, 1e-4) * inv;
+            rwCoat = lw.coatReflection * inv;
+            rwBase = fBase * inv;
         }
-        for (uint i = 0; i < rrays; ++i) {
+        const uint lobes = pCoat > 0.0 ? 2u : 1u;
+        uint baseHits = 0u;
+        for (uint i = 0; i < rrays * lobes; ++i) {
             float rRough = reflRough; float3 rw = float3(1.0);
             float3 Rr = R, Nr = N;
+            bool pickCoat = false;
             if (pCoat > 0.0) {
-                bool pickCoat = rnd(seed) < pCoat;
+                pickCoat = (i % 2u) == 1u;
                 rRough = pickCoat ? coatTraceRough : reflRough;
                 rw = pickCoat ? rwCoat : rwBase;
                 if (pickCoat) { Rr = Rc; Nr = Nc; }
@@ -2832,7 +2841,7 @@ kernel void illumi_rt_lighting_tlas(
             float3 dir = Rr;
             if (secondaryConeVisible(rRough, kReflConeK)) {
                 if ((u.reflSampling & 1u) != 0u) {   // DH-0952 — the pixel's progressive Sobol stream
-                    float2 cq = illumiSobolOwen2DShuffled(reflIndex * rrays + i, reflSobolSeed);
+                    float2 cq = illumiSobolOwen2DShuffled(reflIndex * rrays + i / lobes, reflSobolSeed);
                     dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), cq.x, cq.y);
                 } else {
                     dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), rnd(seed), rnd(seed));
@@ -2861,12 +2870,22 @@ kernel void illumi_rt_lighting_tlas(
             auto res = isect.intersect(r, accel, 0x01u);
             reflDistAcc += (res.type == intersection_type::none) ? u.reflMaxDist : res.distance;   // DH-0539
             reflDistN += 1.0;
+            // DH-1961 — the deferred pass left the coat out (`kFrameFlagCoatTraced`), so a coat ray that leaves the room
+            // brings the sky itself. It replaces nothing, so it is not a hit.
+            if (res.type == intersection_type::none && pickCoat) {
+                constexpr sampler skySampC(filter::linear, address::repeat);
+                float3 sky = skyEquirect.sample(skySampC, dirToEquirectUV(dir)).rgb;
+                if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
+                acc += sky * u.skyIntensity * rw;
+                continue;
+            }
             if (res.type == intersection_type::none && (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u) {   // DH-1953
                 constexpr sampler skySampR(filter::linear, address::repeat);
                 float3 sky = skyEquirect.sample(skySampR, dirToEquirectUV(dir)).rgb;
                 if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
                 accSky += sky * u.skyIntensity * rw;
                 skyMisses += 1u;
+                if (!pickCoat) baseHits += 1u;
                 continue;
             }
             if (kRTCurvesEnabled && res.type == intersection_type::curve) {
@@ -2892,11 +2911,13 @@ kernel void illumi_rt_lighting_tlas(
                     }
                     acc += hitRad * rw;
                     hits += 1u;
+                    if (!pickCoat) baseHits += 1u;
                 }
                 continue;
             }
             if (res.type != intersection_type::triangle) continue;
             hits += 1u;
+            if (!pickCoat) baseHits += 1u;
             // Re-shade through the ONE secondary-ray surface shader (see
             // IlluminatoramaSecondary.h), cached or not. This is where this path used to
             // shade a reflected surface with the instance's MEAN albedo under a flat
@@ -2960,7 +2981,11 @@ kernel void illumi_rt_lighting_tlas(
             // lamps exact, one traced bounce that reads the cache at ITS vertex (the branch below).
             const bool lobeCoversCell = (u.pathFlags & kPathFlagReflCacheAllLobes) != 0u
                 || res.distance * 2.0 * secondaryConeRad(rRough, kReflConeK) >= -u.radCacheCell;
-            if (tracedHit && u.radCacheCell < 0.0 && lobeCoversCell
+            // DH-1961 — never on a pixel whose coat the trace owns: once the coat's sky glare leaves the deferred pass,
+            // the cells this lobe reads show through as blotches across a glazed tub front (the same at every lobe
+            // split — they were always there, under +1.9 stops of reflected sky). Its hits are shaded as directly
+            // seen surfaces are, with one traced bounce.
+            if (tracedHit && u.radCacheCell < 0.0 && lobeCoversCell && pCoat <= 0.0
                 && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
                 float3 Lo;
                 float2 jitter = float2(rnd(seed), rnd(seed));
@@ -2978,11 +3003,11 @@ kernel void illumi_rt_lighting_tlas(
                 float3 envPart = float3(0.0);
                 // DH-1965 — a sharp lobe that skipped the cache shows this hit's light as a PICTURE, one gather per
                 // pixel per frame and no filter after it: average `kReflSharpGathers` of them (mirror pixels only).
-                const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell) ? kReflSharpGathers : 1u;
+                const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? kReflSharpGathers : 1u;
                 cacheIrr = float3(0.0);
                 for (uint g = 0u; g < gathers; ++g) {
                     cacheIrr += illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits,
-                                                        (u.giProgressiveIndex * rrays + i) * gathers + g,
+                                                        (u.giProgressiveIndex * rrays * lobes + i) * gathers + g,
                                                         gid + uint2(7919u, 3571u), u, sec, secFull, skyEquirect, irrCube,
                                                         albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr)
                               + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
@@ -3011,7 +3036,7 @@ kernel void illumi_rt_lighting_tlas(
         acc += accSky; hits += skyMisses;
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;
         reflFresS = max(fres * u.reflStrength, float3(0.02));
-        reflHitFraction = saturate(float(hits) / float(rrays) * u.reflStrength) * reflFade * reflWeight;
+        reflHitFraction = saturate(float(lobes > 1u ? baseHits : hits) / float(rrays) * u.reflStrength) * reflFade * reflWeight;
         reflTraced = reflDistN > 0.0;
         cacheTerms += (cacheRefl / float(rrays)) * fres * u.reflStrength * reflFade;
     }
@@ -3067,10 +3092,17 @@ kernel void illumi_rt_lighting_tlas(
         skySeenThrough = float3(specIBL.read(gid).rgb) * reflHitFraction;
     }
     // The traced GI owns the diffuse sky wherever it ran: the deferred share comes out.
+    // DH-1961 — on the export's path lane the deferred pass never wrote it (`kPathFlagDiffSkyLeftOut`): nothing
+    // to take out, and where the GI does not run this frame it goes back in whole.
     float3 diffSkyReplaced = float3(0.0);
+    half3  diffSkyRestored = half3(0.0h);
+    const bool diffSkyLeftOut = (u.pathFlags & kPathFlagDiffSkyLeftOut) != 0u && u.giReplacesDiffuseSky != 0u;
     if (u.giReplacesDiffuseSky != 0u && u.giRays > 0 && u.giStrength > 0.0) {
-        diffSkyReplaced = float3(diffSky.read(gid).rgb);
+        if (!diffSkyLeftOut) diffSkyReplaced = float3(diffSky.read(gid).rgb);
+    } else if (diffSkyLeftOut) {
+        diffSkyRestored = diffSky.read(gid).rgb;
     }
+    prev.rgb += diffSkyRestored;
     if (u.specDenoise != 0u && reflTraced) {
         // DH-0539 — the reflection and the sky it replaces BOTH leave the HDR here and travel together, as one
         // signed delta, through the specular chain; the composite adds the cleaned delta back. Taking only the
@@ -3098,8 +3130,8 @@ kernel void illumi_rt_lighting_tlas(
         aovAdd(aovOut, kAOVIndirect,    indirect - indirectEnv, w, gid);
         aovAdd(aovOut, kAOVEnvironment, indirectEnv, w, gid);
         aovAdd(aovOut, kAOVSpecular,    specDelta, w, gid);
-        aovAdd(aovOut, kAOVHandoff,     -diffSkyReplaced, w, gid);
-        aovAdd(aovOut, kAOVBeauty,      direct + indirect + specDelta - diffSkyReplaced, w, gid);
+        aovAdd(aovOut, kAOVHandoff,     float3(diffSkyRestored) - diffSkyReplaced, w, gid);   // DH-1961 — restored where left out
+        aovAdd(aovOut, kAOVBeauty,      direct + indirect + specDelta + float3(diffSkyRestored) - diffSkyReplaced, w, gid);
     }
 }
 

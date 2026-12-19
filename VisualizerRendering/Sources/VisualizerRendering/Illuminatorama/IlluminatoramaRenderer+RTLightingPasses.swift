@@ -86,9 +86,10 @@ extension IlluminatoramaRenderer {
         u.pathFlags |= rtTracedReflectionSpecularOcclusion ? 0 : 0x1000_0000   // DH-1932 — `kPathFlagNoReflSpecOcclusion`
         u.pathFlags |= rtReflectionSplitSumWeight && dfgLUTEnabled ? 0x4000_0000 : 0   // DH-1949 — `kPathFlagReflSplitSum`
         u.pathFlags |= rtReflectionSkyOnMiss ? 0x2000_0000 : 0          // DH-1953 — `kPathFlagReflSkyOnMiss`
+        u.pathFlags |= diffSkyLeftOutThisFrame ? 0x0020_0000 : 0   // DH-1961 — `kPathFlagDiffSkyLeftOut`
         u.pathFlags |= rtReflectionCacheReadsSharpLobes ? 0x0080_0000 : 0   // DH-1965 — `kPathFlagReflCacheAllLobes`
         u.pathFlags |= rtMetalNoDiffuseGI ? 0x8000_0000 : 0   // DH-1953 — `kPathFlagMetalNoDiffuseGI`
-        u.pathFlags |= rtCoatTracedReflection ? 0x0040_0000 : 0   // DH-1961 — `kPathFlagCoatTraced`
+        u.pathFlags |= coatTracedThisFrame ? 0x0040_0000 : 0   // DH-1961 — `kPathFlagCoatTraced`
         u.pathGlossyMinRoughness = pathOn ? max(0, rtPathGlossyMinRoughness) : 0
         u.pathGlossyLampSize = pathOn ? max(0, rtPathGlossyLampSize) : 1   // DH-1395
         u.layerInstanceCount = UInt32(instances.count)                       // DH-1300

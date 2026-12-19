@@ -61,6 +61,9 @@ using namespace metal;
 /// the base's bump. Reflected about the bumped normal, a bathtub's sharp 0.6 coat turned its glaze bump into
 /// contour rings once the trace showed the room in it.
 #define kFrameFlagCoatTraced 524288u
+// DH-1961 — the lighting pass leaves the diffuse hand-off (`diffSkyInComposite`) out of the frame; the traced
+// pass adds it back where it does not replace it (`kPathFlagDiffSkyLeftOut`). The export's path lane only.
+#define kFrameFlagDiffSkyLeftOut 1048576u
 /// `material.r` < −0.5 marks `material.gb` as `octEncode(smooth normal)` in place of a grain direction (written only
 /// for a coated, ungrained, opaque pixel under `kFrameFlagCoatTraced`; every `.r` reader saturates it to 0).
 static inline bool illumiMaterialHasCoatNormal(half4 m) { return m.r < -0.5h; }

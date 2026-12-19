@@ -169,6 +169,7 @@ extension IlluminatoramaRenderer {
         // path-traced lane owns the diffuse indirect this frame, so the lighting pass hands ALL of
         // it over (`kFrameFlagPathOwnsIndirect`).
         if rtPathTracedGI && diffSkyHandoffActive { u.shadowEnabled |= 2 }
+        if diffSkyLeftOutThisFrame { u.shadowEnabled |= 1048576 }   // DH-1961 — `kFrameFlagDiffSkyLeftOut`
         // DH-1320 — the one-bounce lane's hand-off of the host's room-fill stand-ins (bits 16/32/64).
         if !rtPathTracedGI && rtGIReplacesDiffuseSky && diffSkyHandoffActive {
             u.shadowEnabled |= (rtGIOwnsRoomFill.rawValue & 7) << 4
@@ -192,7 +193,7 @@ extension IlluminatoramaRenderer {
         if Self.spotOpeningDiscEnvOverride ?? spotOpeningDiscEnabled { u.shadowEnabled |= 65536 }
         if sphereLightsEnabled { u.shadowEnabled |= 131072 }     // `kFrameFlagSphereLights` — deferred point lights with bulbRadius > 0 shade as spheres
         // DH-1961 — `kFrameFlagCoatTraced`: hand the coat's sky share to the traced reflection (its path-flag twin).
-        if rtCoatTracedReflection && rtReflectionsEnabled { u.shadowEnabled |= 524288 }
+        if coatTracedThisFrame { u.shadowEnabled |= 524288 }
         u.leafTransmittanceRatio = max(0, leafTransmittanceRatio)   // Signack S5
         // Tree wind (#58 #1): repurpose the two free pad floats as the vertex-
         // shader vegetation-wind knobs. _padPhase2A = strength (max canopy sway,

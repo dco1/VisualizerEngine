@@ -2452,7 +2452,6 @@ kernel void illumi_lighting(
     // share as written before the hand-off flags rewrite `diffSkyInComposite`, and the ENVIRONMENT
     // halves of the two coat lobes, whose sun halves are `direct`.
     float3 aovEnvDiffuse = float3(0.0), aovCoatEnv = float3(0.0);
-    float3 aovCoatHanded = float3(0.0);   // DH-1961 — the coat env share handed to the trace (already in aovCoatEnv)
     float  baseAttenForAOV = 1.0;                                   // the clearcoat's base attenuation, if any
     float  aovAirT = 1.0; float3 aovAirlight = float3(0.0);         // aerial perspective's transmittance + airlight
     // DH-1567 — the diffuse base's weight, for the live GI below (the IBL branch refines it).
@@ -2857,13 +2856,13 @@ kernel void illumi_lighting(
                                                         level(le.coatRoughness * (mips - 1.0))).rgb);
             clearcoat = env * (le.coatWeight * le.coatEnvAlbedo) * frame.iblIntensity * ao * interiorIBLK;
             if (layeredSheen) clearcoat *= le.baseUnderSheen;
+            // DH-1961 — with `kFrameFlagCoatTraced` the trace supplies the WHOLE coat (room where its rays hit, the sky
+            // where they leave), so the environment stays out of this pass. It must not ride the composite to be
+            // subtracted back out: the outdoor cube a lamp-lit room's coat samples is ~300× the light that ends up in
+            // the pixel, and a half-float HDR keeps it to 1/1024 of itself — the residual came back as sawtooth
+            // contour rings across a glazed bathtub.
+            if ((frameFlags & kFrameFlagCoatTraced) != 0u) clearcoat = float3(0.0);
             if (kLightingAOVEnabled) aovCoatEnv += clearcoat;   // DH-1304
-            // DH-1961 — with `kFrameFlagCoatTraced` the traced reflection replaces the coat's environment too:
-            // hand its sky share over with the base's (the kernel removes `hits / rays` of it and adds the trace).
-            if ((frameFlags & kFrameFlagCoatTraced) != 0u) {
-                specIBLInComposite += clearcoat;
-                if (kLightingAOVEnabled) aovCoatHanded = clearcoat;
-            }
             // DH-0896 — the traced reflection still replaces the BASE's specular share (traced at the
             // base's roughness, weighted by the same `1 − w·E_coat` — `layeredRTWeights`): a lacquered
             // door keeps the lamp it reflects through its finish. The coat's own sharp share stays the
@@ -3025,7 +3024,7 @@ kernel void illumi_lighting(
     // At the physically-plausible σ ≈ 1e-4 an interior (< 20 m) sits at T > 0.998 —
     // invisible — so this is a statement about the far field, not a fog look.
     float3 aovSpecPre = float3(0.0), aovDiffSkyPre = float3(0.0);
-    if (kLightingAOVEnabled) { aovSpecPre = specIBLInComposite - aovCoatHanded; aovDiffSkyPre = diffSkyInComposite; }   // DH-1304 (DH-1961: the coat is counted once, in aovCoatEnv)
+    if (kLightingAOVEnabled) { aovSpecPre = specIBLInComposite; aovDiffSkyPre = diffSkyInComposite; }   // DH-1304
     if (lf(kLFAerial) && frame.aerialPerspectiveDensity > 0.0 && frame.debugTerm == 0u && kLightingIBLEnabled) {
         float viewDist = length(frame.cameraWorldPos - worldPos);
         float t = exp(-frame.aerialPerspectiveDensity * viewDist);
@@ -3057,6 +3056,14 @@ kernel void illumi_lighting(
             }
         }
     }
+    // DH-1961 — `kFrameFlagDiffSkyLeftOut` (the export's path lane): the trace REPLACES this share, so it never
+    // enters the frame. Written and then subtracted by the trace it cancelled in half float: on 4000 Sunset's
+    // tub front the stand-in is ~250x the light the pixel ends with, and the 11-bit residue of the subtraction
+    // came out as blotches the size of the rounding steps. The trace adds the share back wherever it does
+    // not replace it. Only where the hand-off is written (same test as below), so nothing goes missing.
+    const bool diffSkyLeftOut = (frameFlags & kFrameFlagDiffSkyLeftOut) != 0u
+                             && diffSkyOut.get_width() == outHDR.get_width() && frame.debugTerm == 0u;
+    if (diffSkyLeftOut) color = max(color - diffSkyInComposite, float3(0.0));
     lightingStore(outHDR, half4(half3(color), 1.0h), gid);
     if (kLightingAOVEnabled) {
         // ── DH-1304 — the per-term split of EXACTLY the `color` written above (IlluminatoramaAOV.h) ──
@@ -3073,7 +3080,7 @@ kernel void illumi_lighting(
         float3 handedAp = ((frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsApertures)) != 0u)
                         ? apertureSum : float3(0.0);
         float3 envShare  = aovEnvDiffuse * baseAttenForAOV;
-        float3 handoff   = handed ? aovDiffSkyPre : float3(0.0);
+        float3 handoff   = (handed && !diffSkyLeftOut) ? aovDiffSkyPre : float3(0.0);   // DH-1961 — left out: never in `color`
         float3 tDirect   = directSun + (transmission - transmissionEnv) + dirFillSum + pointSum + spotSum + (areaSum - apertureSum)
                          + (clearcoat + hotdogCC - aovCoatEnv) + plushSheenTerm;
         float3 tSpecular = aovSpecPre + aovCoatEnv;
