@@ -40,6 +40,12 @@ struct LiveGIGrid {
 /// shade a hand from a wall turns from its lit side to its wall side as a falloff, not an edge.
 constant float kLiveGIBehindFade = 0.5;
 
+/// A refused corner this close in front of a surface's plane (in grid cells; 2.5 cm at the shipped spacing)
+/// is still the surface's own solid — a probe level with a counter top sits in its slab — so it counts as
+/// behind it: not light the surface lacks. The lookup point also stands this far in front of the surface,
+/// so the row in front always carries weight (DH-1969; measured: a row level with a top left it at 3 %).
+constant float kLiveGILevelBand = 0.05;
+
 /// The light arriving at `P`, on a surface facing `N`, from around the direction `D` — rgb as E/π (what
 /// `albedo ×` wants when `D` is `N`; the room a reflection sees, blurred, when `D` is the reflection
 /// vector), a = how much of the lookup the grid could answer (0 ⇒ no usable probe: the caller adds
@@ -48,13 +54,24 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
                                         float3 P, float3 N, float3 D, uint layerBits)
 {
     float spacing = g.originSpacing.w;
-    float3 q = (P - g.originSpacing.xyz) / spacing;
+    // The lookup stands a level band in front of the surface: on a surface exactly level with a row (a 62 cm
+    // table on a ground floor: rows at 0.12 + 0.5 k) that row is its own solid, and the row in front of it
+    // would otherwise carry exactly no trilinear weight — nothing left to answer (DH-1969).
+    float3 q = (P - g.originSpacing.xyz) / spacing + N * kLiveGILevelBand;
     float3 f = floor(q);
     float3 t = q - f;
     int3 base = int3(f);
     int3 dims = int3(g.dimsEnabled.xyz);
     float3 sum = float3(0.0);
     float wSum = 0.0, support = 0.0;
+    // Weight of the corners BEHIND the surface's plane that cannot answer (buried in the solid the surface
+    // is the face of, another room's, outdoors, not traced). They are not missing light: what reaches the
+    // surface comes from in front of it. Counted as missing, they faded the grid out on every counter top
+    // whose carcass swallowed the probe row a few centimetres under it — that row carries ~90 % of the
+    // trilinear weight there, so the bounce fell to 39 % and the outdoor cube took over 61 % of the
+    // reflection: a washed-out bluish rectangle over the island (Daydream DH-1969, 4000 Sunset's kitchen,
+    // top 3.8 cm over a row). A corner IN FRONT that cannot answer still fades the lookup out, as before.
+    float unanswerable = 0.0;
     for (uint i = 0u; i < 8u; ++i) {
         int3 o = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
         int3 c = base + o;
@@ -62,9 +79,13 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
         float3 tw = mix(1.0 - t, t, float3(o));
         float w = tw.x * tw.y * tw.z;
         if (w <= 1e-5) continue;
+        float ahead = dot(float3(c) - q, N);                              // in grid cells
         LiveGIProbe p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
-        if (p.dirX.w < g.params.y) continue;                              // not traced enough yet
-        if ((as_type<uint>(p.mean.w) & layerBits) == 0u) continue;        // another room's, or buried
+        if (p.dirX.w < g.params.y                                         // not traced enough yet
+            || (as_type<uint>(p.mean.w) & layerBits) == 0u) {             // another room's, or buried
+            if (ahead < kLiveGILevelBand) unanswerable += w;
+            continue;
+        }
         // In front of this surface's plane, and counted more the more squarely it stands there: a probe
         // level with the surface sees half of what the surface cannot. Behind the plane it fades out over
         // `kLiveGIBehindFade` cells — weight AND support — rather than being cut at the plane: `ahead`
@@ -73,9 +94,8 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
         // the bounce fell from full to nothing across one pixel — the shade read as two flat panels.
         // A probe outside the house is unroomed by the census and refused above, so the fade lets no
         // outdoor light in; a corner of another room is refused by the mask, as before.
-        float ahead = dot(float3(c) - q, N);                              // in grid cells
         float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
-        if (accept <= 0.0) continue;
+        if (accept <= 0.0) { unanswerable += w; continue; }
         float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
         float3 e = p.mean.xyz + 2.0 * (p.dirX.xyz * D.x + p.dirY.xyz * D.y + p.dirZ.xyz * D.z);
         // First-order ringing: opposite a strong source the fit dips under zero; no light is negative,
@@ -87,8 +107,8 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
     }
     if (wSum <= 1e-5) return float4(0.0);
     // A lookup most of whose corners were refused still answers in full (renormalised) once a fifth of
-    // its weight is there; under that it fades out rather than extrapolate one far corner.
-    return float4(sum / wSum, saturate(support * 5.0));
+    // the weight that COULD answer is there; under that it fades out rather than extrapolate one far corner.
+    return float4(sum / wSum, saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0));
 }
 
 /// The interreflected light arriving at `P` on a surface facing `N`.
