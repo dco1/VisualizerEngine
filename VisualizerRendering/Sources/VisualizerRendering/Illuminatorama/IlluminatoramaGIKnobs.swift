@@ -158,6 +158,8 @@ final class GIKnobs {
     /// Master switch. A pure skip, so ON by default; the lever is for A/B and for a host that
     /// wants the old draw-everything behaviour back.
     var visibilityCullingEnabled = true
+    /// Per-instance culling of instanced groups in the camera pass (+InstanceCull). Default ON.
+    var instanceCullingEnabled = true
     /// Mesh kinds the CAMERA does not see: the raster passes (the G-buffer and the cascade / spot / point shadow maps) skip their
     /// groups, but the ray-tracing structure is built from the same groups and keeps them — so an instance of a hidden kind
     /// still lights the scene (path-traced GI, emission) and still appears in RAY-TRACED reflections and refractions.

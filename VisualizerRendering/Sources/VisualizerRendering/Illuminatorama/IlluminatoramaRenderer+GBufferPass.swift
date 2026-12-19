@@ -236,24 +236,30 @@ extension IlluminatoramaRenderer {
             }
             enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
-            let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: off)
-            enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
-            enc.setFragmentBuffer(inst.buffer, offset: inst.offset, index: 2)
-            // DH-1300 — the group's first record in the ring, so the material-layer slot is global (the
-            // lighting / RT kernels read the ring from 0); a GPU-compacted batch is not in the ring.
-            var layerSlotBase: UInt32 = inst.buffer === currentInstanceBuffer ? UInt32(inst.offset / instStride) : UInt32.max
-            enc.setFragmentBytes(&layerSlotBase, length: 4, index: 10)
-            // Phase 2.7 — previous-frame instances at buffer(4) for the
-            // motion-vector reconstruction. Same per-group offset as
-            // current — the ping-pong buffers share the grouped layout
-            // because the host's `instances` order is stable across
-            // frames for a static scene topology.
-            let prev = mesh.instanceBinding(ring: previousInstanceBuffer, groupOffset: off)   // S6: same records
-            enc.setVertexBuffer(prev.buffer, offset: prev.offset, index: 4)
             // Issue #65 — per-vertex previous positions for the deforming-mesh
             // motion vector. Only the kUsePrevVerts pipeline reads buffer(5).
             if let prevPos { enc.setVertexBuffer(prevPos, offset: 0, index: 5) }
-            enc.drawMesh(mesh, instanceCount: group.count, withSoft: !vbs.soft.dropForTest)
+            // Per-instance culling (+InstanceCull): the runs of this group the camera can see, each
+            // drawn with the ring bound at its first record; nil = the whole group in one draw.
+            let runs = visibleInstanceRuns(group, mesh, cullClip) ?? [(0, group.count)]
+            for run in runs {
+                let runOff = off + instStride * run.first
+                let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: runOff)
+                enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
+                enc.setFragmentBuffer(inst.buffer, offset: inst.offset, index: 2)
+                // DH-1300 — the run's first record in the ring, so the material-layer slot is global (the
+                // lighting / RT kernels read the ring from 0); a GPU-compacted batch is not in the ring.
+                var layerSlotBase: UInt32 = inst.buffer === currentInstanceBuffer ? UInt32(inst.offset / instStride) : UInt32.max
+                enc.setFragmentBytes(&layerSlotBase, length: 4, index: 10)
+                // Phase 2.7 — previous-frame instances at buffer(4) for the
+                // motion-vector reconstruction. Same per-group offset as
+                // current — the ping-pong buffers share the grouped layout
+                // because the host's `instances` order is stable across
+                // frames for a static scene topology.
+                let prev = mesh.instanceBinding(ring: previousInstanceBuffer, groupOffset: runOff)   // S6: same records
+                enc.setVertexBuffer(prev.buffer, offset: prev.offset, index: 4)
+                enc.drawMesh(mesh, instanceCount: run.count, withSoft: !vbs.soft.dropForTest)
+            }
         }
 
         // ── Perfect analytic superquadric impostors ───────────────────────────

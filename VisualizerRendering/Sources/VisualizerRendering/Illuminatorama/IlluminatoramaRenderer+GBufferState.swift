@@ -91,6 +91,9 @@ final class GBufferState {
 
     /// World bounds of each entry in `meshGroups`, index-parallel to it.
     var meshGroupCullBounds: [IlluminatoramaCullBounds] = []
+    /// Each instance's own world bounding sphere (xyz centre, w radius), index-parallel to the
+    /// instance ring; w < 0 = unbounded. Rebuilt with `meshGroupCullBounds` (`computeCullBounds`).
+    var instanceCullSpheres: [SIMD4<Float>] = []
 
     var cullBoundsKey: IlluminatoramaRenderer.CullBoundsKey?
     /// Bumped whenever `uploadInstances` regroups. NOT bumped on its static-skip frames, whose
