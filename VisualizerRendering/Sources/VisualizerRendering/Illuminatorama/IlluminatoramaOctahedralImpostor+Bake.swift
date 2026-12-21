@@ -248,7 +248,11 @@ extension IlluminatoramaOctahedralImpostor {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: w0, height: w0, mipmapped: true)
             d.mipmapLevelCount = chain.levels.count
             d.usage = .shaderRead
-            d.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            #if os(macOS)
+            d.storageMode = device.hasUnifiedMemory ? .shared : .managed   // `.managed` does not exist on iOS
+            #else
+            d.storageMode = .shared
+            #endif
             let t = device.makeTexture(descriptor: d)
             t?.label = "\(label).\(name)"
             return t
