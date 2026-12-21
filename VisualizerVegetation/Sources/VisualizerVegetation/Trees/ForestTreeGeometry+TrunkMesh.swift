@@ -397,9 +397,7 @@ extension ForestTreeGeometry {
                     let cc = mixClamped(mossEdge, cCentre, 0.35) * (0.85 + 0.3 * valueNoise(a*3, Float(ci)))
                     if k > 0 {
                         // Fan triangle: centre(dome top) → prev rim → this rim.
-                        s.tri(centre, prev, rimLocal,
-                              n0: outward, n1: prevN, n2: n,
-                              c0: cCentre, c1: prevC, c2: cc)
+                        woodTri(&s, (centre, outward, cCentre), (prev, prevN, prevC), (rimLocal, n, cc))
                     }
                     prev = rimLocal; prevN = n; prevC = cc
                 }
@@ -429,10 +427,8 @@ extension ForestTreeGeometry {
             let outer0 = ringPt(a0, -0.06, skirtR * flare)    // flares onto the ground
             let outer1 = ringPt(a1, -0.06, skirtR * flare)
             let nUp = SIMD3<Float>(0, 1, 0)
-            s.tri(inner0, outer0, outer1, n0: nUp, n1: nUp, n2: nUp,
-                  c0: contact, c1: contact * 0.9, c2: contact * 0.9)
-            s.tri(inner0, outer1, inner1, n0: nUp, n1: nUp, n2: nUp,
-                  c0: contact, c1: contact * 0.9, c2: contact)
+            woodTri(&s, (inner0, nUp, contact), (outer0, nUp, contact * 0.9), (outer1, nUp, contact * 0.9))
+            woodTri(&s, (inner0, nUp, contact), (outer1, nUp, contact * 0.9), (inner1, nUp, contact))
         }
     }
 
@@ -532,6 +528,11 @@ extension ForestTreeGeometry {
     }
 
     /// Connect consecutive rings (each `radialCount` verts) into a tube.
+    ///
+    /// DH-1974: every triangle is WOUND TO AGREE WITH ITS NORMALS (`woodTri`). The trunk's rings run
+    /// +x → +z while a branch's run the other way, so the same stitch wound the trunk inward and the
+    /// branches outward. Wood draws double-sided, and the G-buffer flips a back face's normal — on
+    /// an inward-wound trunk that turned every bark normal into the trunk, and no sun ever landed.
     public static func stitchRings(_ s: inout Soup,
                                     _ rows: [[(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)]],
                                     radialCount: Int) {
@@ -539,12 +540,28 @@ extension ForestTreeGeometry {
             let lo = rows[ri], hi = rows[ri + 1]
             for i in 0..<radialCount {
                 let j = (i + 1) % radialCount
-                s.tri(lo[i].0, lo[j].0, hi[j].0, n0: lo[i].1, n1: lo[j].1, n2: hi[j].1,
-                      c0: lo[i].2, c1: lo[j].2, c2: hi[j].2)
-                s.tri(lo[i].0, hi[j].0, hi[i].0, n0: lo[i].1, n1: hi[j].1, n2: hi[i].1,
-                      c0: lo[i].2, c1: hi[j].2, c2: hi[i].2)
+                woodTri(&s, lo[i], lo[j], hi[j])
+                woodTri(&s, lo[i], hi[j], hi[i])
             }
         }
+    }
+
+    /// A/B lever (DH-1974): false emits wood in its stitch order — the pre-fix inward trunk — so the
+    /// fix can be measured in one process. Production never clears it.
+    public nonisolated(unsafe) static var woodWindsWithNormals = true
+
+    /// A wood triangle (position, normal, colour per corner) wound so its geometric normal agrees
+    /// with its authored normals — the one place the soup's bark decides its winding (DH-1974).
+    /// The renderer's front face is counter-clockwise, and a double-sided mesh shades a back face
+    /// with the normal negated, so winding against the normals inverts the lighting.
+    public static func woodTri(_ s: inout Soup,
+                               _ a: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>),
+                               _ b: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>),
+                               _ c: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)) {
+        let g = simd_cross(b.0 - a.0, c.0 - a.0)
+        let flip = woodWindsWithNormals && simd_dot(g, a.1 + b.1 + c.1) < 0
+        let (q, r) = flip ? (c, b) : (b, c)
+        s.tri(a.0, q.0, r.0, n0: a.1, n1: q.1, n2: r.1, c0: a.2, c1: q.2, c2: r.2)
     }
 
 }
