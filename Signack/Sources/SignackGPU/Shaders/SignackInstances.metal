@@ -47,7 +47,7 @@ struct SignackInstanceUniforms {        // mirror of Swift SignackGPUInstanceUni
     float  maxDistance;                 // beyond this a plant is not drawn at all (0 = no limit)
     uint   viewCount;                   // DH-1493 — shadow views (0 = none: exactly the two lists)
     uint   impostorIndexStart;          // DH-1470 — the impostor's first index (0 = its own index buffer)
-    uint   _pad2;
+    uint   emptyImpostor;               // Daydream DH-1973 — 1 = an impostor bucket that draws nothing
 };
 static_assert(sizeof(SignackInstanceUniforms) == 256, "mirror of Swift SignackGPUInstanceUniforms");
 
@@ -56,6 +56,12 @@ struct SignackInstanceBounds {          // per instance, world space (32 B)
     float  scale;                       // object → world scale (rung errors are object-space)
     float  _pad0, _pad1, _pad2;
 };
+
+/// Whether the batch has an impostor bucket: its own indices, or (DH-1973) an empty one — a part a
+/// sibling's impostor already pictures stops drawing at the impostor's distance.
+static inline bool signack_has_impostor(constant SignackInstanceUniforms& U) {
+    return U.impostorIndexCount > 0 || U.emptyImpostor != 0;
+}
 
 /// DH-1493 — the shadow views, world space (mirror of Swift `SignackGPUInstanceShadowViews`, 768 B):
 /// view v's planes at [6v, 6v+6), inside where dot(xyz, p) + w ≥ 0.
@@ -143,9 +149,9 @@ kernel void signack_instances_classify(
     float dist = U.isOrthographic != 0 ? 1.0f : max(precise::sqrt(dot(U.camera.xyz - c, U.camera.xyz - c)) - r, 1.0e-3f);
     if (U.maxDistance > 0.0f && dist > U.maxDistance) return;
     float pxPerUnit = U.camera.w / dist;                     // ortho: camera.w is px per unit, dist = 1
-    uint buckets = U.rungCount + (U.impostorIndexCount > 0 ? 1u : 0u);
+    uint buckets = U.rungCount + (signack_has_impostor(U) ? 1u : 0u);
     uint bucket = 0;
-    if (U.impostorIndexCount > 0 && 2.0f * r * pxPerUnit < U.impostorPixels) {
+    if (signack_has_impostor(U) && 2.0f * r * pxPerUnit < U.impostorPixels) {
         bucket = U.rungCount;
     } else {
         for (uint k = 1; k < U.rungCount; ++k) {
@@ -196,7 +202,7 @@ kernel void signack_instances_views_prefix(
     uint t                                      [[thread_position_in_grid]])
 {
     if (t != 0) return;
-    uint buckets = U.rungCount + (U.impostorIndexCount > 0 ? 1u : 0u);
+    uint buckets = U.rungCount + (signack_has_impostor(U) ? 1u : 0u);
     uint nv = min(U.viewCount, SIGNACK_INST_MAX_VIEWS);
     for (uint v = 0; v < nv; ++v) {
         uint base = 0;
@@ -222,7 +228,7 @@ kernel void signack_instances_views_write(
     uint word = instView[i];
     uint bucket = word & 0xFFu, mask = word >> 8;
     if (bucket == 0xFFu || mask == 0) return;
-    uint buckets = U.rungCount + (U.impostorIndexCount > 0 ? 1u : 0u);
+    uint buckets = U.rungCount + (signack_has_impostor(U) ? 1u : 0u);
     uint words = U.instanceStride / 16u;
     device const uint4* src = source + i * words;
     for (uint v = 0; v < SIGNACK_INST_MAX_VIEWS; ++v) {
@@ -241,7 +247,7 @@ kernel void signack_instances_finalize(
     device uint*                       viewBook [[buffer(8)]],   // DH-1493
     uint b                                      [[thread_position_in_grid]])
 {
-    uint buckets = U.rungCount + (U.impostorIndexCount > 0 ? 1u : 0u);
+    uint buckets = U.rungCount + (signack_has_impostor(U) ? 1u : 0u);
     if (b >= buckets || b >= SIGNACK_MAX_BUCKETS) return;
     bool impostor = b == U.rungCount;
     for (uint list = 0; list < 2u; ++list) {

@@ -172,6 +172,7 @@ extension IlluminatoramaRenderer {
         var prevVertsBound = false
         var interiorBound = false
         var cutoutBound = false   // DH-1487
+        var octaBound = false     // DH-1973
         var substrateBiased = false
         // The kind sets this loop consults, probed by each group's kind hash (`KindProbe`): a set or dictionary
         // probe hashed the group's kind string, several times a group, every frame.
@@ -212,27 +213,38 @@ extension IlluminatoramaRenderer {
             if !interiorKinds.isEmpty, interiorKinds.contains(group.kind, hash: kindHash),
                let imap = interiorMapped[group.kind], prevPos == nil,
                let ip = interiorGBufferPipeline(extended: extended) {
-                if !interiorBound { enc.setRenderPipelineState(ip) }
+                if !interiorBound || octaBound { enc.setRenderPipelineState(ip) }
                 interiorBound = true
+                octaBound = false
                 prevVertsBound = false
                 cutoutBound = false
                 var gpu = imap.gpu
                 enc.setFragmentBytes(&gpu, length: MemoryLayout<IlluminatoramaInteriorMapping.GPU>.stride, index: 9)
             } else if prevPos != nil {
-                if !prevVertsBound || interiorBound || cutoutBound { enc.setRenderPipelineState(prevPipe) }
+                if !prevVertsBound || interiorBound || cutoutBound || octaBound { enc.setRenderPipelineState(prevPipe) }
                 prevVertsBound = true
+                octaBound = false
                 interiorBound = false
                 cutoutBound = false
-            } else if mesh.leafCutout, leafCutoutEnabled, let cp = leafCutoutGBufferPipeline(extended: extended) {
-                if !cutoutBound { enc.setRenderPipelineState(cp) }   // DH-1487
-                cutoutBound = true
+            } else if let oi = mesh.octahedralImpostor, prevPos == nil, let op = octaGBufferPipeline(extended: extended) {
+                if !octaBound { enc.setRenderPipelineState(op) }   // DH-1973
+                octaBound = true
                 prevVertsBound = false
                 interiorBound = false
-            } else if prevVertsBound || interiorBound || cutoutBound {
+                cutoutBound = false
+                Self.bindOctaImpostor(oi, enc)
+            } else if mesh.leafCutout, leafCutoutEnabled, let cp = leafCutoutGBufferPipeline(extended: extended) {
+                if !cutoutBound || octaBound { enc.setRenderPipelineState(cp) }   // DH-1487
+                cutoutBound = true
+                octaBound = false
+                prevVertsBound = false
+                interiorBound = false
+            } else if prevVertsBound || interiorBound || cutoutBound || octaBound {
                 enc.setRenderPipelineState(basePipe)
                 prevVertsBound = false
                 interiorBound = false
                 cutoutBound = false
+                octaBound = false
             }
             enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
@@ -258,6 +270,7 @@ extension IlluminatoramaRenderer {
                 // frames for a static scene topology.
                 let prev = mesh.instanceBinding(ring: previousInstanceBuffer, groupOffset: runOff)   // S6: same records
                 enc.setVertexBuffer(prev.buffer, offset: prev.offset, index: 4)
+                if octaBound { enc.setFragmentBuffer(prev.buffer, offset: prev.offset, index: 4) }   // DH-1973 velocity
                 enc.drawMesh(mesh, instanceCount: run.count, withSoft: !vbs.soft.dropForTest)
             }
         }

@@ -83,6 +83,10 @@ final class GBufferState {
     var leafCutoutEnabled = true
     var leafCutoutShadowCascades = 1
     var gbufferPipelineCutoutExt: MTLRenderPipelineState?
+    // DH-1973 — the octahedral-impostor variants (live / photo lane); nil until first asked for.
+    var gbufferPipelineOcta: MTLRenderPipelineState?
+    var gbufferPipelineOctaExt: MTLRenderPipelineState?
+    var gbufferPipelineOctaFailed = false
 
     var depthState: MTLDepthStencilState!
     var lightingPipeline: MTLComputePipelineState!

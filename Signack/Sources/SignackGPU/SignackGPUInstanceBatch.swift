@@ -30,7 +30,11 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
     /// impostor is its own mesh, the rungs' index count when a host packs every bucket into ONE buffer
     /// (one raster mesh drawing every bucket's record — see `IlluminatoramaMesh.additionalIndirectRecords`).
     public let impostorIndexStart: Int
-    public var bucketCount: Int { rungs.count + (impostorIndexCount > 0 ? 1 : 0) }
+    /// Daydream DH-1973 — an impostor bucket with NO indices: instances past the impostor distance
+    /// draw nothing (a part another batch's impostor already pictures — a tree's wood under its
+    /// crown's octahedral impostor). Its records exist and are empty draws.
+    public let emptyImpostor: Bool
+    public var bucketCount: Int { rungs.count + (impostorIndexCount > 0 || emptyImpostor ? 1 : 0) }
     /// The host's instance records (capacity × stride), written by `setInstances`.
     public let source: MTLBuffer
     public let bounds: MTLBuffer
@@ -56,8 +60,9 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
     public static let maxBuckets = 8
 
     public init?(device: MTLDevice, rungs: SignackRungs, impostorIndexCount: Int, impostorIndexStart: Int = 0,
+                 emptyImpostor: Bool = false,
                  capacity: Int, instanceStride: Int, label: String = "Signack.instances") {
-        let buckets = rungs.rungs.count + (impostorIndexCount > 0 ? 1 : 0)
+        let buckets = rungs.rungs.count + (impostorIndexCount > 0 || emptyImpostor ? 1 : 0)
         guard capacity > 0, instanceStride % 16 == 0, !rungs.rungs.isEmpty, buckets <= Self.maxBuckets,
               let src = device.makeBuffer(length: capacity * instanceStride, options: .storageModeShared),
               let bnd = device.makeBuffer(length: capacity * MemoryLayout<SignackGPUInstanceBounds>.stride,
@@ -81,6 +86,7 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
         self.rungs = rungs.rungs
         self.impostorIndexCount = impostorIndexCount
         self.impostorIndexStart = max(0, impostorIndexStart)
+        self.emptyImpostor = emptyImpostor
         source = src; bounds = bnd; lists = lst; drawArgs = args; counters = cnt
     }
 

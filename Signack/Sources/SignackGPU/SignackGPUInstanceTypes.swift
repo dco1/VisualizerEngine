@@ -60,7 +60,7 @@ struct SignackGPUInstanceUniforms {
     var maxDistance: Float
     var viewCount: UInt32 = 0          // DH-1493
     var impostorIndexStart: UInt32 = 0 // DH-1470
-    var pad2: UInt32 = 0
+    var emptyImpostor: UInt32 = 0   // DH-1973
 
     init(view: SignackInstanceView, batch: SignackGPUInstanceBatch) {
         let p = view.frustum?.planes ?? []
@@ -79,6 +79,7 @@ struct SignackGPUInstanceUniforms {
         rungCount = UInt32(r.count)
         impostorIndexCount = UInt32(batch.impostorIndexCount)
         impostorIndexStart = UInt32(batch.impostorIndexStart)
+        emptyImpostor = batch.emptyImpostor && batch.impostorIndexCount == 0 ? 1 : 0
         instanceCount = UInt32(batch.instanceCount)
         instanceStride = UInt32(batch.instanceStride)
         isOrthographic = view.isOrthographic ? 1 : 0
@@ -129,6 +130,7 @@ extension SignackGPUInstanceBatch {
         if v.maxDistance > 0, dist > v.maxDistance { return nil }
         let px = v.pixelScale / dist
         var bucket = 0
+        // `impostor`: the batch has an impostor bucket — its own cards, or an empty one (DH-1973).
         if impostor, 2 * r * px < v.impostorPixels { bucket = rungs.count } else {
             for k in 1..<max(1, rungs.count) where rungs[k].error * v.errorScale(k) * b.scale * px <= v.threshold { bucket = k }
         }

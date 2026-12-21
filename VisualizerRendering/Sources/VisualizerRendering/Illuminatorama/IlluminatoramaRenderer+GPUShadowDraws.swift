@@ -177,7 +177,7 @@ extension IlluminatoramaRenderer {
             if !hiddenKinds.isEmpty, hiddenKinds.contains(group.kind, hash: kindHash) { hidden += 1; continue }
             if mesh.indirectDrawBuffer != nil || mesh.gpuInstanceBuffer != nil
                 || (!repacked.isEmpty && repacked.contains(group.kind, hash: kindHash))
-                || (mesh.leafCutout && key.leafCutout) || mesh.indexCount < 1 {
+                || (mesh.leafCutout && key.leafCutout) || mesh.octahedralImpostor != nil || mesh.indexCount < 1 {
                 fallback.append(gi)
                 continue
             }

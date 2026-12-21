@@ -137,6 +137,8 @@ public final class IlluminatoramaMesh {
     /// visibility buffer. The ray tracer still sees the whole card. Ignored when the renderer's
     /// `leafCutoutEnabled` is off.
     public var leafCutout: Bool = false
+    /// Daydream DH-1973 — backing store of `octahedralImpostor` (IlluminatoramaOctahedralImpostor.swift).
+    var octaImpostorStorage: IlluminatoramaOctahedralImpostor?
     /// Optional per-triangle cluster id buffer parallel to `indexBuffer` (Signack's GPU cut writes
     /// it) — only the visibility buffer's cluster debug view reads it.
     public var visBufferClusterIDs: MTLBuffer?

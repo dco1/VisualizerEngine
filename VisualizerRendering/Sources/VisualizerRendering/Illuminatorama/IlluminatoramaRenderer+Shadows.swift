@@ -971,6 +971,8 @@ final class ShadowState {
     var shadowPipeline: MTLRenderPipelineState!
     /// DH-1487 — the leaf-cutout depth stage (a fragment that discards outside the card's leaf).
     var shadowPipelineCutout: MTLRenderPipelineState?
+    /// DH-1973 — the octahedral impostor's shadow stage (a light-facing card, coverage-discarded).
+    var shadowPipelineOcta: MTLRenderPipelineState?
     var shadowPipelinePositions: MTLRenderPipelineState?   // DH-1625
     var positionStreamDraws = 0
     /// DH-1668 — scissored far-plane clear for partial cascade re-renders (nil = unavailable).
@@ -1290,6 +1292,15 @@ extension IlluminatoramaRenderer {
         if cdesc.vertexFunction != nil, cdesc.fragmentFunction != nil {
             s.shadowPipelineCutout = try? device.makeRenderPipelineState(descriptor: cdesc)
         }
+        // DH-1973 — the octahedral impostor's shadow stage. Optional: without it an impostor casts nothing.
+        let odesc = MTLRenderPipelineDescriptor()
+        odesc.label = "Illuminatorama.shadow.octaImpostor"
+        odesc.vertexFunction = library.makeFunction(name: "illumi_octa_shadow_vs")
+        odesc.fragmentFunction = library.makeFunction(name: "illumi_octa_shadow_fs")
+        odesc.depthAttachmentPixelFormat = .depth32Float
+        if odesc.vertexFunction != nil, odesc.fragmentFunction != nil {
+            s.shadowPipelineOcta = try? device.makeRenderPipelineState(descriptor: odesc)
+        }
         // DH-1668 — the scissored far-plane clear a PARTIAL cascade re-render starts with. Optional:
         // without it every touched cascade re-renders whole, the pre-DH-1668 behaviour.
         let kdesc = MTLRenderPipelineDescriptor()
@@ -1318,6 +1329,12 @@ extension IlluminatoramaRenderer {
     /// positions draws from that with the positions stage (the cutout stage needs `cardUV`).
     func bindShadowCaster(_ mesh: IlluminatoramaMesh, _ enc: MTLRenderCommandEncoder, stage: inout ShadowStage,
                           cutoutAllowed: Bool) {
+        if let oi = mesh.octahedralImpostor, let op = shd.shadowPipelineOcta {   // DH-1973
+            enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
+            if stage != .octa { stage = .octa; enc.setRenderPipelineState(op) }
+            Self.bindOctaImpostor(oi, enc)
+            return
+        }
         var want = ShadowStage.full
         var verts = mesh.vertexBuffer
         if cutoutAllowed && mesh.leafCutout && leafCutoutEnabled && shd.shadowPipelineCutout != nil {
@@ -1333,6 +1350,7 @@ extension IlluminatoramaRenderer {
         case .full: enc.setRenderPipelineState(shd.shadowPipeline)
         case .cutout: enc.setRenderPipelineState(shd.shadowPipelineCutout!)
         case .positions: enc.setRenderPipelineState(shd.shadowPipelinePositions!)
+        case .octa: break   // bound above
         }
     }
 
@@ -1341,7 +1359,7 @@ extension IlluminatoramaRenderer {
     public var shadowPositionStreamDraws: Int { shd.positionStreamDraws }
 
     /// Which shadow vertex stage an encoder has bound.
-    enum ShadowStage { case full, cutout, positions }
+    enum ShadowStage { case full, cutout, positions, octa }
 
     /// `mesh`'s packed positions when the shadow passes may draw from them (DH-1625).
     func shadowPositions(of mesh: IlluminatoramaMesh) -> MTLBuffer? {
