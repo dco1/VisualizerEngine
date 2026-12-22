@@ -1520,6 +1520,18 @@ constant uint kLightingFeat = is_function_constant_defined(kLightingFeatureMaskF
 #define kLFCoat         (1u << 20)   // clearcoat (positive emission alpha)
 static inline bool lf(uint bit) { return (kLightingFeat & bit) != 0u; }
 
+// ── Split lighting (Daydream DH-1985) ────────────────────────────────────────────────────────────
+// The same kernel compiled as TWO small ones, run back to back: `locals` (1) shades only the tiled
+// point / spot / area lights and stores their sum; `base` (2) has those loops compiled out and reads
+// the sum back where the loops stood. Term for term the monolithic answer (the sum passes through one
+// half-float store). Why: a tile GPU sizes every thread for the kernel's widest path, so the loops and
+// the sun + sky + bounce code each slow the other down by merely being compiled together. Undefined
+// (every host that does not opt in) ⇒ 0 ⇒ the one kernel it always was.
+constant uint kLightingSplitFC [[function_constant(15)]];
+constant uint kLightingSplit = is_function_constant_defined(kLightingSplitFC) ? kLightingSplitFC : 0u;
+constant bool kLightingSplitLocals = kLightingSplit == 1u;
+constant bool kLightingSplitBase   = kLightingSplit == 2u;
+
 kernel void illumi_lighting(
     texture2d<half,  access::read>          gAlbedoMet      [[texture(0)]],
     texture2d<half,  access::read>          gNormalRgh      [[texture(1)]],
@@ -1613,6 +1625,8 @@ kernel void illumi_lighting(
     // variants, which the host builds and binds for only while capturing.
     texture2d_array<float, access::read_write> aovOut       [[texture(25), function_constant(kLightingAOVEnabled)]],
     constant AOVUniforms&                   aovU            [[buffer(10), function_constant(kLightingAOVEnabled)]],
+    // DH-1985 — the `locals` pass's sum of the tiled lights, read by the `base` pass (split lighting).
+    texture2d<half,  access::read>          localLightsIn   [[texture(27), function_constant(kLightingSplitBase)]],
     uint2                                   gidIn           [[thread_position_in_grid]]
 ) {
     uint w = outHDR.get_width();
@@ -1634,6 +1648,7 @@ kernel void illumi_lighting(
     // through this pixel and sample the equirect HDR sky.
     float2 ndc = (float2(gid) + 0.5) / float2(w, h) * 2.0 - 1.0;
     ndc.y = -ndc.y;
+    if (kLightingSplitLocals && depth >= 0.99999) return;   // DH-1985 — sky: the base pass never reads this pixel's sum
     if (depth >= 0.99999) {
         // Unproject a far-plane point and subtract the camera to get the
         // world-space view ray. (Cheaper than running invViewProj twice.)
@@ -1853,7 +1868,7 @@ kernel void illumi_lighting(
     // EVERY sun-driven term below (direct BRDF, leaf/plush transmission, the
     // casing clearcoat, plush sheen) darkens consistently at object contacts.
     // Off-by-default: `contactShadowStrength == 0` skips the march entirely.
-    if (lf(kLFContact) && frame.contactShadowStrength > 0.0 && visibility > 0.0) {
+    if (lf(kLFContact) && !kLightingSplitLocals && frame.contactShadowStrength > 0.0 && visibility > 0.0) {   // (the locals pass never reads the sun)
         float3 viewPos = (frame.view * float4(worldPos, 1.0)).xyz;
         float3 LviewN  = normalize((frame.view * float4(Ld, 0.0)).xyz);
         float  occ = illumiContactShadow(gDepth, frame, viewPos, LviewN,
@@ -2032,7 +2047,7 @@ kernel void illumi_lighting(
     // synthesised emissive-as-light points from the extractor, Phase 4.27.)
     const bool sphereOn = (frameFlags & kFrameFlagSphereLights) != 0u;
     for (uint i = lightTileNext(lightTile, 0u, frame.pointLightCount);   // DH-1625 — only this tile's lights
-         lf(kLFPoint) && i < frame.pointLightCount; i = lightTileNext(lightTile, i + 1u, frame.pointLightCount)) {
+         lf(kLFPoint) && !kLightingSplitBase && i < frame.pointLightCount; i = lightTileNext(lightTile, i + 1u, frame.pointLightCount)) {
         PointLight pl = pointLights[i];
         // Light-layer mask: skip lights that don't share a bit with this fragment's
         // layer. Default 0xFFFFFFFF on both sides ⇒ always passes (no change).
@@ -2124,7 +2139,7 @@ kernel void illumi_lighting(
                                         address::clamp_to_edge);
     const uint spotBit0 = frame.pointLightCount, spotBitEnd = spotBit0 + frame.spotLightCount;
     for (uint sn = lightTileNext(lightTile, spotBit0, spotBitEnd);   // DH-1625 — only this tile's lights
-         lf(kLFSpot) && sn < spotBitEnd; sn = lightTileNext(lightTile, sn + 1u, spotBitEnd)) {
+         lf(kLFSpot) && !kLightingSplitBase && sn < spotBitEnd; sn = lightTileNext(lightTile, sn + 1u, spotBitEnd)) {
         const uint i = sn - spotBit0;
         const device SpotLight& sl = spotLights[i];   // DH-1977: read in place, not copied (the kernel ran 1 ms faster: measured, cause not established)
         // Light-layer mask (same rule as point lights). Default all-bits ⇒ passes.
@@ -2233,7 +2248,7 @@ kernel void illumi_lighting(
         && lf(kLFInterior) && frame.interiorMask != 0u && fragLayer != 0xFFFFFFFFu && (fragLayer & frame.interiorMask) != 0u;
     const uint areaBit0 = frame.pointLightCount + frame.spotLightCount, areaBitEnd = areaBit0 + frame.areaLightCount;
     for (uint an = lightTileNext(lightTile, areaBit0, areaBitEnd);   // DH-1625 — only this tile's lights
-         lf(kLFArea) && an < areaBitEnd; an = lightTileNext(lightTile, an + 1u, areaBitEnd)) {
+         lf(kLFArea) && !kLightingSplitBase && an < areaBitEnd; an = lightTileNext(lightTile, an + 1u, areaBitEnd)) {
         const uint i = an - areaBit0;
         const device AreaLight& al = areaLights[i];
         if (skipHandedApertures && al.isAperture > 0.5) continue;
@@ -2321,6 +2336,14 @@ kernel void illumi_lighting(
     // with the SAME `brdf` the sun uses — real diffuse + GGX specular — just
     // without a shadow map (SCN fill/back lights are `castsShadow = false`; the
     // primary keeps the cascade rig). `dir` is pre-normalized toward the light.
+    // DH-1985 — split lighting: the locals pass ends here with the loops' sum (bound as its `outHDR`); the base
+    // pass, whose loops above are compiled out, takes that sum in their place. The host splits only frames in
+    // which nothing else reads the loops (no SSS, AOV, debug term or aperture hand-off).
+    if (kLightingSplitLocals) {
+        outHDR.write(half4(half3(pointSum + spotSum + areaSum), 1.0h), gid);
+        return;
+    }
+    if (kLightingSplitBase) spotSum = float3(localLightsIn.read(gid).rgb);
     float3 dirFillSum = float3(0.0);
     for (uint i = 0; lf(kLFDirs) && i < frame.directionalLightCount; ++i) {
         DirectionalLight dl = extraDirectionals[i];

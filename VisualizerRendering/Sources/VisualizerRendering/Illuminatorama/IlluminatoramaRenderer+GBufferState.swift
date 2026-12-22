@@ -190,6 +190,11 @@ final class GBufferState {
     var leanMasks: SIMD2<UInt32>?
     /// The lean masks `lastLightingPipeline` was built for.
     var lastLightingLean: SIMD2<UInt32>?
+    /// Split lighting (DH-1985): the locals pass's sum of the tiled lights, and the pair of kernels built for
+    /// `splitLightingKey` (IlluminatoramaRenderer+SplitLighting.swift).
+    var splitLocalTexture: MTLTexture?
+    var splitLightingKey: String?
+    var splitLightingPair: (locals: MTLComputePipelineState, base: MTLComputePipelineState)?
     /// The lighting twin probe's copies (IlluminatoramaRenderer+LightingTwinProbe.swift); nil unless a test turned it on.
     var lightingTwin: IlluminatoramaLightingTwin?
     /// Non-nil = the tonemap twin probe is on (`tonemapTwinProbeEnabled`).

@@ -257,6 +257,25 @@ extension IlluminatoramaRenderer {
             enc.setComputePipelineState(variants.skip)
             dispatch(enc, pipeline: variants.skip, width: width, height: height)
         } else {
+            // DH-1985 — split lighting: the tiled lights in a kernel of their own, then everything else.
+            if twin == nil, diffSkyTarget == nil,
+               let split = splitLightingPipelines(rtSun: rtSunShadowLightingActive), let local = splitLocalTexture() {
+                let part = Self.splitLightingDiagnosticPart   // 0 = both (the feature); 1 / 2 = time one kernel alone
+                if part != 2 {
+                    enc.setComputePipelineState(split.locals)
+                    enc.setTexture(local, index: 4)
+                    dispatch(enc, pipeline: split.locals, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                }
+                if part != 1 {
+                    enc.setComputePipelineState(split.base)
+                    enc.setTexture(gbs.hdrTexture, index: 4)
+                    enc.setTexture(local, index: 27)
+                    dispatch(enc, pipeline: split.base, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                }
+                Self.lightingThreadgroupSeen = SIMD2(UInt32(split.locals.maxTotalThreadsPerThreadgroup), UInt32(split.base.maxTotalThreadsPerThreadgroup))
+                enc.endEncoding()
+                return
+            }
             let twinned = twin.map { lightingTwinDispatchUber(enc, $0, lean: pipe, rtSun: rtSunShadowLightingActive) } ?? false
             Self.lightingThreadgroupSeen = SIMD2(UInt32(pipe.threadExecutionWidth), UInt32(pipe.maxTotalThreadsPerThreadgroup))
             dispatch(enc, pipeline: pipe, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
