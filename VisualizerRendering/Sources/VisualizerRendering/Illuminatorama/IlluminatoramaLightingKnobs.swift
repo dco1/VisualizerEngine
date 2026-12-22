@@ -33,6 +33,9 @@ final class LightingKnobs {
     /// buffer right after the G-buffer pass, before glass/particles touch `gbufferDepthTexture` — a
     /// host reads this frame's opaque depth here (Signack's Hi-Z pyramid).
     var onEncodeAfterGBuffer: ((_ cb: MTLCommandBuffer) -> Void)?
+    /// Daydream DH-1977 — this frame's occluder depth (`encodeOccluderDepth`), and how many groups it drew.
+    var occluderDepth: MTLTexture?
+    var occluderGroupsDrawn = 0
     var pointLights: [IlluminatoramaPointLight] = []
     var spotLights: [IlluminatoramaSpotLight] = []
     /// Rectangular LTC area lights (#60 task 5). Populated by the extractor from
