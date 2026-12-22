@@ -1277,7 +1277,9 @@ static inline float3 illumiDepthNormal(
     return dot(n, viewPos) > 0.0 ? -n : n;      // face the eye
 }
 
-static inline float illumiContactShadow(
+// DH-1977 — NOT inlined: 1.3 % of an interior's pixels march, yet inlined into the lighting kernel the block cost
+// every pixel ~3 ms a frame (csteps 1/4/24 all the same). Out of line, only the pixels that call it pay.
+__attribute__((noinline)) static float illumiContactShadow(
     depth2d<float, access::read> gDepth,
     constant FrameUniforms&      frame,
     float3                       viewPos,    // fragment position, view space
