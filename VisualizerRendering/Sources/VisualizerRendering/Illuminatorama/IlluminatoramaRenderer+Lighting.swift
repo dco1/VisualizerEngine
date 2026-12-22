@@ -6,6 +6,13 @@ import simd
 import VisualizerCore
 
 extension IlluminatoramaRenderer {
+    /// DH-1977 — cap on the lighting kernel's threads per threadgroup (nil = the pipeline's own maximum, 384 on
+    /// an M1 Max: 32 × 12), and what the last lighting pipeline reported (execution width, max threads).
+    /// Measured on a 98-light interior at 2112 × 1188, lighting 13.4 ms at 384: 32 threads +0.60, 64 −0.83,
+    /// 128 −0.95, 256 −0.98, 512 (= 384) 0.00. Same pixels, same arithmetic: only how they are grouped.
+    nonisolated(unsafe) public static var lightingThreadgroupMax: Int? = 256
+    nonisolated(unsafe) public static var lightingThreadgroupSeen = SIMD2<UInt32>(0, 0)
+
 
     // MARK: - Lighting kernel specialization (WWDC23 #10127)
 
@@ -251,7 +258,8 @@ extension IlluminatoramaRenderer {
             dispatch(enc, pipeline: variants.skip, width: width, height: height)
         } else {
             let twinned = twin.map { lightingTwinDispatchUber(enc, $0, lean: pipe, rtSun: rtSunShadowLightingActive) } ?? false
-            dispatch(enc, pipeline: pipe, width: width, height: height)
+            Self.lightingThreadgroupSeen = SIMD2(UInt32(pipe.threadExecutionWidth), UInt32(pipe.maxTotalThreadsPerThreadgroup))
+            dispatch(enc, pipeline: pipe, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
             enc.endEncoding()
             if twinned, let twin { lightingTwinEnd(cb, twin) }
             return
