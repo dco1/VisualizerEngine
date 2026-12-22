@@ -872,6 +872,7 @@ public final class VolumetricCloudRenderer {
         // `skipUnchangedDome`: a throttle tick whose sky is bit-identical to the last bake's is
         // not a bake — the dome would come out the same (see `domeKey`).
         let key = skipUnchangedDome ? domeKey(uniforms) : nil
+        var askedOutright = domeDirty                 // `markDomeDirty()`: the host says the sky's inputs moved
         if domeDirtyIfChanged {
             domeDirtyIfChanged = false
             if key == nil || key != lastBakedDomeKey { domeDirty = true }
@@ -883,6 +884,10 @@ public final class VolumetricCloudRenderer {
         domeDirty = false
         lastDomeRenderTime = now
         lastBakedDomeKey = key
+        // Is this bake a different SKY, or the same sky seen from where the camera now stands?
+        let content = domeContentKey(uniforms)
+        if content != lastDomeContentKey { askedOutright = true; lastDomeContentKey = content }
+        if askedOutright { domeContentOwed = true }
         // A THROTTLED bake may be spread over several calls (`domeBakeStrips`); a forced one never is.
         if domeBakeStrips > 1, !forced, let tile = tilePipeline(for: params) {
             domeStripRows = max(1, (resolution.y + domeBakeStrips - 1) / domeBakeStrips)
@@ -892,6 +897,7 @@ public final class VolumetricCloudRenderer {
             return
         }
         domeGeneration &+= 1
+        noteDomeWhole()
         if !dispatchKernel(target: outputTexture,
                            resolution: resolution,
                            label: "volSkyRender.dome",
@@ -901,9 +907,32 @@ public final class VolumetricCloudRenderer {
         }
     }
 
-    /// Counts every dispatch that writes the dome (`outputTexture`): a host that keeps something derived
-    /// from the dome's CONTENT (Daydream's live bounce solve, DH-1842) compares this to know it moved.
+    /// Counts every dispatch that writes the dome (`outputTexture`), whatever it wrote.
     public private(set) var domeGeneration = 0
+
+    /// Counts the dome's changes of SKY (Daydream DH-1977): it moves when a bake whose inputs differ from
+    /// the last bake's in anything but the camera's position has been written WHOLE (the last strip of a
+    /// spread-out bake), and on a bake the host asked for outright (`markDomeDirty()`, `renderNow`). A
+    /// host that keeps something derived from the sky's light — Daydream's live bounce solve, DH-1842 —
+    /// compares this one. `domeGeneration` is not that number: the dome is also re-drawn, strip by strip,
+    /// every time the camera moves `domeCameraQuantum` (the clouds' parallax), and a room is lit the same
+    /// from wherever it is looked at — following it re-solved the bounce all through an orbit.
+    public private(set) var domeContentGeneration = 0
+    private var lastDomeContentKey: [UInt8]?
+    private var domeContentOwed = false
+    /// The dome now holds one whole bake.
+    private func noteDomeWhole() {
+        if domeContentOwed { domeContentOwed = false; domeContentGeneration &+= 1 }
+    }
+    /// `domeKey` with the camera's position left out.
+    private func domeContentKey(_ uniforms: SkyUniforms) -> [UInt8] {
+        var u = uniforms
+        u.cameraPos = .zero
+        var key = withUnsafeBytes(of: &u) { Array($0.prefix(SkyUniforms.hostPrefixLength)) }
+        var h = sculpt.enabled ? sculpt.host : CloudSculptParamsHost()
+        withUnsafeBytes(of: &h) { key.append(contentsOf: $0) }
+        return key
+    }
 
     /// Encode and commit one volSkyRender dispatch into `target`. Returns
     /// `true` if the buffer was committed (caller does NOT signal `sem` —
@@ -1065,6 +1094,7 @@ public final class VolumetricCloudRenderer {
         lastDomeRenderTime = CACurrentMediaTime()
         lastBakedDomeKey = nil   // a capture bake: the next throttled tick compares afresh
         domeGeneration &+= 1
+        domeContentOwed = true; noteDomeWhole()
     }
 
     // ── Reuse surface for an in-view (perspective) cloud pass ────────
@@ -1193,7 +1223,7 @@ public final class VolumetricCloudRenderer {
         if dispatchKernel(target: outputTexture, resolution: resolution, label: "volSkyRender.dome.strip",
                           pipeline: tile, sem: domeSem, rows: from..<to) {
             domeNextRow = to
-            if to >= resolution.y { domeBakeActive = false }
+            if to >= resolution.y { domeBakeActive = false; noteDomeWhole() }
         } else {
             domeSem.signal()
             domeBakeActive = false

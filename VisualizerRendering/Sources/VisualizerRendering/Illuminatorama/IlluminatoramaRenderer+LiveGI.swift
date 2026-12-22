@@ -174,6 +174,7 @@ final class LiveGIState {
     /// Every opening the house has onto the outdoors (`liveGIOpenings`), and its copy for the kernels.
     var openings: [IlluminatoramaAreaLight] = []
     var skyGeneration = 0
+    var skyGenerationSeen = 0
     var openingsBuffer: MTLBuffer?
     var pendingFrames = 0
     var pendingPatience = 900
@@ -424,7 +425,7 @@ extension IlluminatoramaRenderer {
               Float(pointLights.count), Float(spotLights.count), Float(areaLights.count)]
         if lgi.instant {                                              // the sky the openings show, and the openings
             f += [iblIntensity, ambientColor.x, ambientColor.y, ambientColor.z, Float(lgi.openings.count),
-                  Float(lgi.skyGeneration & 0xFFFFF), scotopicDesaturation]
+                  scotopicDesaturation]
             for o in lgi.openings { f += [o.center.x, o.center.y, o.center.z, o.ex.x, o.ex.z, o.ey.y, o.apertureOpacity] }
         }
         f += ordered(pointLights.map { l in [l.position.x, l.position.y, l.position.z, l.radius, l.color.x, l.color.y, l.color.z] })
@@ -446,6 +447,10 @@ extension IlluminatoramaRenderer {
         let now = liveGILightingFingerprint()
         let was = lgi.lightingSeen
         var sun = false, lights = now.count != was.count
+        // The sky's generation is a COUNTER, compared exactly and on its own (DH-1977). Among the floats
+        // under the 2 % rule it was a change whenever it had grown by 2 % of itself: a solve every few
+        // bakes early in a session, and none at all for a real change of sky late in one.
+        if lgi.instant, lgi.skyGeneration != lgi.skyGenerationSeen { lgi.skyGenerationSeen = lgi.skyGeneration; lights = true }
         if !lights {
             for i in now.indices where abs(now[i] - was[i]) > 0.02 * max(1, abs(was[i])) {
                 if i < 6 { sun = true } else { lights = true; break }

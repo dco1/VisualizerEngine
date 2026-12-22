@@ -71,8 +71,9 @@ extension IlluminatoramaRenderer {
         get { lgi.openings }
         set { lgi.openings = newValue }
     }
-    /// The sky texture's content, as a number that moves when it is drawn again (the host's dome bake
-    /// count): the openings show that sky, so a new one is a change of light.
+    /// The sky texture's content, as a number that moves when the SKY changes (the host's
+    /// `VolumetricCloudRenderer.domeContentGeneration`, not its count of bakes: the dome is re-drawn as the
+    /// camera moves too). The openings show that sky, so a new one is a change of light. Compared exactly.
     public var liveGISkyGeneration: Int { get { lgi.skyGeneration } set { lgi.skyGeneration = newValue } }
     /// The grid has an answer the frame may read (the one-frame mode: it has been solved at least once).
     public var liveGISolved: Bool { liveGIWanted && (!lgi.instant || lgi.status.solves > 0) }
