@@ -2124,7 +2124,7 @@ kernel void illumi_lighting(
     for (uint sn = lightTileNext(lightTile, spotBit0, spotBitEnd);   // DH-1625 — only this tile's lights
          lf(kLFSpot) && sn < spotBitEnd; sn = lightTileNext(lightTile, sn + 1u, spotBitEnd)) {
         const uint i = sn - spotBit0;
-        SpotLight sl = spotLights[i];
+        const device SpotLight& sl = spotLights[i];   // DH-1977: read in place, not copied (the kernel ran 1 ms faster: measured, cause not established)
         // Light-layer mask (same rule as point lights). Default all-bits ⇒ passes.
         if ((sl.layerMask & fragLayer) == 0u) continue;
         float3 L;
@@ -2233,7 +2233,7 @@ kernel void illumi_lighting(
     for (uint an = lightTileNext(lightTile, areaBit0, areaBitEnd);   // DH-1625 — only this tile's lights
          lf(kLFArea) && an < areaBitEnd; an = lightTileNext(lightTile, an + 1u, areaBitEnd)) {
         const uint i = an - areaBit0;
-        AreaLight al = areaLights[i];
+        const device AreaLight& al = areaLights[i];
         if (skipHandedApertures && al.isAperture > 0.5) continue;
         // Daydream DH-1842 — the one-frame live GI grid traces the openings itself (to the sky and the yard
         // they actually show): where it answers, a window aperture is not added here as well.

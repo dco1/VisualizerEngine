@@ -1476,6 +1476,10 @@ public struct IlluminatoramaPerfAB: Sendable {
         if flags.contains("noggx") { r.ggxRelativeGuardEnabled = false }
         if flags.contains("nospots") { r.spotLights = [] }
         if flags.contains("nopoints") { r.pointLights = [] }
+        // DH-1977 — the lists kept (so the kernel compiled is the same one) but no light reaches anything: every
+        // tile refuses them. Tells a loop's per-light work from what its mere presence in the kernel costs.
+        if flags.contains("spotreach0") { r.spotLights = r.spotLights.map { var l = $0; l.radius = 1e-4; return l } }
+        if flags.contains("areareach0") { r.areaLights = r.areaLights.map { var l = $0; l.radius = 1e-4; return l } }
         if flags.contains("noarea") { r.areaLights = [] }
         if flags.contains("nospotshadow") { r.spotShadowsEnabled = false }
         if flags.contains("noareashadow") { r.areaLights = r.areaLights.map { var a = $0; a.castsShadow = 0; a.shadowSliceIndex = -1; return a } }
