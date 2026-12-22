@@ -731,14 +731,30 @@ static inline float3 liveGIOutdoor(thread Isect& isect, instance_acceleration_st
     return s * u.sunDir.w;
 }
 
+/// Does the ray (o, d) leave through one of the house's openings, from its room side, before `tHit`?
+static inline bool liveGILeavesByAnOpening(const device RTAreaLight* areaLights, uint count, float3 o, float3 d, float tHit) {
+    for (uint i = 0u; i < count; ++i) {
+        float tc = liveGIApertureCrossing(areaLights[i], o, d);
+        if (tc > 0.0 && tc < tHit) return true;
+    }
+    return false;
+}
+
 /// THE CENSUS — one thread per probe of the whole grid, when the rooms themselves may have changed: which
 /// room a probe stands in (its sixteen centre rays vote), or none. Writes the masks only.
+///
+/// A ray that leaves through an opening from the room's side says nothing about whether the probe is
+/// outdoors: only a probe that is indoors can send one. Counted as an escape, four of the eight downward
+/// rays going out through a big window read as "no floor under it", and the probe was refused — and as the
+/// grid owns the window's light indoors, the ceiling over it got neither: a dark diamond on 4000 Sunset's
+/// kitchen ceiling (Danny, 2026-12-21).
 kernel void illumi_live_gi_solve_census(
     instance_acceleration_structure        accel         [[buffer(0)]],
     const device RTInstanceData*           insts         [[buffer(1)]],
     const device float4*                   objNormal     [[buffer(2)]],
     constant LiveGISolveUniforms&          u             [[buffer(3)]],
     device LiveGIProbe*                    probes        [[buffer(4)]],
+    const device RTAreaLight*              areaLights    [[buffer(9)]],
     uint idx [[thread_position_in_grid]])
 {
     if (idx >= uint(u.misc.z)) return;
@@ -755,6 +771,7 @@ kernel void illumi_live_gi_solve_census(
         ry.min_distance = 1e-3; ry.max_distance = u.skyAmbient.w;
         auto res = isect.intersect(ry, accel, u.masks.y);
         if (res.type == intersection_type::none) {
+            if (liveGILeavesByAnOpening(areaLights, u.counts.w, P, ry.direction, INFINITY)) continue;
             escaped++;
             if (i >= kLiveGIBins / 2u) escapedDown++; else skyAbove++;
             continue;
@@ -763,6 +780,7 @@ kernel void illumi_live_gi_solve_census(
         if (dot(N, ry.direction) > 0.0) { back++; continue; }
         uint bits = secondaryLayerBits(res.instance_id, insts);
         if (bits == 0xFFFFFFFFu || (bits & u.masks.x) == 0u) {
+            if (liveGILeavesByAnOpening(areaLights, u.counts.w, P, ry.direction, res.distance)) continue;
             escaped++;
             if (i >= kLiveGIBins / 2u) escapedDown++;
             continue;
