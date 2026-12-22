@@ -823,6 +823,11 @@ public final class IlluminatoramaRenderer {
     /// GPU time (ms) of the most recently COMPLETED frame — a host-side hitch hunt without the
     /// pass profiler (per-frame, thread-safe; 0 before the first frame completes).
     public var lastGPUFrameMs: Double { pfx.presentSync.lastGpuMs }
+    /// That frame's EXCLUSIVE GPU time (ms): from the previous frame's end, when the two overlapped. It is what
+    /// one more frame costs the GPU, and what the latency guard reads (`frameCompletedAdaptive`).
+    public var lastExclusiveGPUFrameMs: Double { pfx.presentSync.lastExclusiveGpuMs }
+    /// Frames the latency guard currently lets be in flight (1 or `maxFramesInFlight`).
+    public var pipelineDepth: Int { pfx.presentSync.currentDepth }
     /// #60 task 4 — occupancy-tuning override for the RT lighting pass's
     /// threadgroup total thread count (`VIZ_ILLUMI_RT_TG`, e.g. 64/128/256). nil =
     /// the full threadgroup (default). Reproducible tuning hook for the

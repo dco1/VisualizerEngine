@@ -230,7 +230,7 @@ extension IlluminatoramaRenderer {
             // without raising throughput (GPU frame >> tick). In that case HOLD the
             // permit, shrinking the effective in-flight depth from 2 to 1 so heavy RT
             // scenes stay responsive. Converges back to 2 when frames get light again.
-            sync.frameCompletedAdaptive(gpuMs: gpuMs, semaphore: sem)
+            sync.frameCompletedAdaptive(gpuMs: gpuMs, gpuStart: buf.gpuStartTime, gpuEnd: buf.gpuEndTime, semaphore: sem)
             // LAST, and after `markCompleted` above: an awaiter resumes into
             // `promoteCompletedBuffer()`, which can only find this frame once `writeIdx` is
             // published. Same ordering `waitUntilCompleted()` gives the blocking path.

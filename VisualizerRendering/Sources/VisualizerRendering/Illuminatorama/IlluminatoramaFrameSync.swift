@@ -149,17 +149,37 @@ final class IlluminatoramaPresentSync: @unchecked Sendable {
     /// under `lock` by `frameCompletedAdaptive` (completion-handler thread).
     var lastGpuMs: Double { lock.lock(); defer { lock.unlock() }; return _lastGpuMs }
     var _lastGpuMs: Double = 0
+    /// `gpuEndTime` of the latest completed frame, and that frame's exclusive GPU time (what the guard reads).
+    var lastGpuEnd: Double = 0
+    var _lastExclusiveGpuMs: Double = 0
+    var lastExclusiveGpuMs: Double { lock.lock(); defer { lock.unlock() }; return _lastExclusiveGpuMs }
+    var currentDepth: Int { lock.lock(); defer { lock.unlock() }; return depth }
 
     /// Called from the GPU completion handler in place of `semaphore.signal()`.
     /// Updates the GPU-time EMA, recomputes the target depth, and either releases
     /// this frame's permit normally or HOLDS it to converge the effective in-flight
     /// capacity to that depth. Deadlock-free: `heldPermits` is capped at
     /// `maxFramesInFlight - 1`, so a permit always remains in circulation.
-    func frameCompletedAdaptive(gpuMs: Double, semaphore: DispatchSemaphore) {
+    ///
+    /// **The guard is driven by the frame's EXCLUSIVE GPU time** — `gpuEnd − max(gpuStart, the previous
+    /// frame's gpuEnd)` — not by `gpuEnd − gpuStart` (Daydream DH-1977 / DH-1982). With two frames in flight
+    /// a frame's GPU clock starts while its predecessor is still running, so the raw span counts the
+    /// neighbour's work too: a 31 ms frame read 38 ms, tripped the 36 ms exit, then read 31 ms alone — above
+    /// the 30 ms re-entry — and stayed at depth 1 for good. How much the raw span over-reads also depends on
+    /// what the frame's first pass is (a raster pass at its head read +17 ms for no more work). The exclusive
+    /// span is what one more frame costs the GPU at either depth. `gpuMs` (raw) is still what hosts read.
+    func frameCompletedAdaptive(gpuMs: Double, gpuStart: Double = 0, gpuEnd: Double = 0,
+                                semaphore: DispatchSemaphore) {
         lock.lock()
         _lastGpuMs = gpuMs
-        if gpuMs > 0 {
-            gpuMsEMA = gpuMsEMA == 0 ? gpuMs : gpuMsEMA * 0.9 + gpuMs * 0.1
+        var guardMs = gpuMs
+        if gpuEnd > 0, gpuEnd > gpuStart {
+            guardMs = (gpuEnd - max(gpuStart, min(lastGpuEnd, gpuEnd))) * 1000.0
+            lastGpuEnd = max(lastGpuEnd, gpuEnd)
+        }
+        _lastExclusiveGpuMs = guardMs
+        if guardMs > 0 {
+            gpuMsEMA = gpuMsEMA == 0 ? guardMs : gpuMsEMA * 0.9 + guardMs * 0.1
         }
         if let forced = Self.forcedDepth {
             depth = min(max(forced, 1), IlluminatoramaRenderer.maxFramesInFlight)
