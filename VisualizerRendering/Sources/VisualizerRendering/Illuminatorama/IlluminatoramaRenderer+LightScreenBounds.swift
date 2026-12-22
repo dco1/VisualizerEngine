@@ -14,6 +14,9 @@ extension IlluminatoramaRenderer {
     /// A/B lever (DH-1977): the tile masks also apply the light layers. Off ⇒ reach only, as before.
     nonisolated(unsafe) public static var lightTileLayersEnabled = true
 
+    /// Threads per threadgroup for the light-tile kernel (nil = the pipeline's maximum). A/B lever.
+    nonisolated(unsafe) public static var lightTileThreadgroupMax: Int? = 256
+
     /// Encode the tile kernel into `cb`, ahead of the lighting pass. Always leaves `shd.lightBoundsBuffer`
     /// holding a mask for every tile of the internal frame, so the lighting kernel binds it unconditionally.
     func encodeLightScreenBounds(_ cb: MTLCommandBuffer) {
@@ -61,7 +64,9 @@ extension IlluminatoramaRenderer {
         }
         enc.setBytes(&enabled, length: MemoryLayout<UInt32>.stride, index: 13)
         enc.setTexture(depth, index: 3)
-        dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh)
+        // DH-1977 — 256 threads a group, not the pipeline's maximum: 0.88 -> 0.52 ms on a 132 x 75 tile grid
+        // (128 and 64 measure the same as 256; the same cap the lighting kernel takes).
+        dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh, maxThreadsOverride: Self.lightTileThreadgroupMax)
         enc.endEncoding()
     }
 }

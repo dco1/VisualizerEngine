@@ -328,6 +328,9 @@ extension IlluminatoramaRenderer {
         return (draws, claimed)
     }
 
+    /// DH-1977 — a cap for every dispatch that names none (`VIZ_ILLUMI_TG_MAX`, diagnostic; nil = the pipeline's own).
+    nonisolated(unsafe) public static var defaultThreadgroupMax: Int? = getenv("VIZ_ILLUMI_TG_MAX").flatMap { Int(String(cString: $0)) }
+
     func dispatch(_ enc: MTLComputeCommandEncoder,
                           pipeline: MTLComputePipelineState,
                           width: Int, height: Int,
@@ -338,7 +341,7 @@ extension IlluminatoramaRenderer {
         // threadgroups resident per core. `maxThreadsOverride` lets a specific
         // pass cap the total threads (#60 task 4 occupancy tuning).
         let cap = pipeline.maxTotalThreadsPerThreadgroup
-        let total = max(tgw, min(cap, maxThreadsOverride ?? cap))
+        let total = max(tgw, min(cap, maxThreadsOverride ?? Self.defaultThreadgroupMax ?? cap))
         let tgh = max(1, total / tgw)
         let threadgroup = MTLSize(width: tgw, height: tgh, depth: 1)
         let groups = MTLSize(
