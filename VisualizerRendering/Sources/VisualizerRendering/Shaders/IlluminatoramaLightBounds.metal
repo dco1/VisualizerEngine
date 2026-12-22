@@ -39,6 +39,7 @@ kernel void illumi_light_tiles(
     device uint*                  tileMasks   [[buffer(12)]],
     constant uint&                enabled     [[buffer(13)]],
     depth2d<float, access::sample> gDepth     [[texture(3)]],
+    texture2d<uint, access::sample> gLayer    [[texture(4)]],
     uint2                         tile        [[thread_position_in_grid]])
 {
     uint w = gDepth.get_width(), h = gDepth.get_height();
@@ -46,7 +47,7 @@ kernel void illumi_light_tiles(
     uint tilesHigh = (h + kLightTileSize - 1u) / kLightTileSize;
     if (tile.x >= tilesWide || tile.y >= tilesHigh) return;
     uint base = (tile.y * tilesWide + tile.x) * kLightTileWords;
-    if (enabled == 0u) {
+    if ((enabled & 1u) == 0u) {
         for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = 0xFFFFFFFFu;
         return;
     }
@@ -108,6 +109,24 @@ kernel void illumi_light_tiles(
     float3 bc = 0.5 * (lo + hi);
     float  br = 0.5 * length(hi - lo);
 
+    // The light LAYERS the tile's pixels carry, OR-ed (Daydream DH-1977). The lighting kernel drops a light
+    // from a fragment when `(light.layerMask & fragLayer) == 0` — a lamp in another room, within reach
+    // through the wall. Its reach test above cannot see walls, so in a house a tile kept about half of all
+    // the lights (79 cones, 19 portals: the two loops 8.0 ms of a 16 ms lighting pass, 17 ms with no masks
+    // at all), nearly every one of them to be refused by that one comparison, per pixel. A light sharing no
+    // bit with ANY pixel of the tile is refused by every one of them: the same test, once a tile. (Every
+    // pixel is read, sky included: a superset is conservative.) Bit 1 of `enabled`: the layer plane is bound.
+    uint tileLayers = 0xFFFFFFFFu;
+    if ((enabled & 2u) != 0u) {
+        tileLayers = 0u;
+        // Four texels a call, as the depth scan above (and for its reason).
+        for (uint y = p0.y; y < p1.y; y += 2u) {
+            for (uint x = p0.x; x < p1.x; x += 2u) {
+                uint4 l = gLayer.gather(tileDepthSampler, (float2(x, y) + 1.0) * invSize);
+                tileLayers |= l.x | l.y | l.z | l.w;
+            }
+        }
+    }
     uint nP = frame.pointLightCount, nS = frame.spotLightCount, nA = frame.areaLightCount;
     uint n = min(nP + nS + nA, kLightTileBits);
     for (uint i = 0u; i < n; ++i) {
@@ -115,6 +134,8 @@ kernel void illumi_light_tiles(
         if (i < nP) {
             float r = pointLights[i].radius;
             reach = !(lightTileDist2(pointLights[i].position, lo, hi) > r * r);
+            // (a SHADOWED point light ignores the layers in the lighting kernel: so here)
+            if (pointLights[i].castsShadow == 0u && (pointLights[i].layerMask & tileLayers) == 0u) reach = false;
         } else if (i < nP + nS) {
             uint s = i - nP;
             float3 pos = spotLights[s].position, d = spotLights[s].direction;
@@ -125,6 +146,7 @@ kernel void illumi_light_tiles(
             float3 c = pos + ax * off;   // the opening disc's centre (the disc law's range origin)
             // (a) range: inside the apex law's ball OR the disc law's.
             reach = !(lightTileDist2(pos, lo, hi) > R * R) || !(lightTileDist2(c, lo, hi) > R * R);
+            if ((spotLights[s].layerMask & tileLayers) == 0u) reach = false;
             // (b) cone, where the angle bounds anything.
             if (reach && dl > 1e-6 && oc > 0.05 && oc < 0.99999) {
                 float sn = sqrt(max(1.0 - oc * oc, 0.0));
@@ -142,6 +164,7 @@ kernel void illumi_light_tiles(
             float3 c = areaLights[a].center;
             float  r = areaLights[a].radius;
             reach = !(lightTileDist2(c, lo, hi) > r * r);
+            if ((areaLights[a].layerMask & tileLayers) == 0u) reach = false;
             if (reach && areaLights[a].twoSided <= 0.5) {
                 float3 nL = cross(areaLights[a].ex, areaLights[a].ey);
                 float  nl = length(nL);

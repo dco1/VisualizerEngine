@@ -11,6 +11,9 @@ extension IlluminatoramaRenderer {
     /// Keep in step with `kLightTileSize` / `kLightTileWords` (IlluminatoramaLightTiles.h).
     static let lightTileSize = 16, lightTileWords = 4
 
+    /// A/B lever (DH-1977): the tile masks also apply the light layers. Off ⇒ reach only, as before.
+    nonisolated(unsafe) public static var lightTileLayersEnabled = true
+
     /// Encode the tile kernel into `cb`, ahead of the lighting pass. Always leaves `shd.lightBoundsBuffer`
     /// holding a mask for every tile of the internal frame, so the lighting kernel binds it unconditionally.
     func encodeLightScreenBounds(_ cb: MTLCommandBuffer) {
@@ -47,7 +50,15 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(spotLightBuffer, offset: 0, index: 3)
         enc.setBuffer(areaLightBuffer, offset: 0, index: 4)
         enc.setBuffer(masks, offset: 0, index: 12)
+        // Bit 1: the light-layer plane is bound, and the tile refuses the lights none of its pixels share a
+        // layer with (DH-1977). `lightTileLayersEnabled` is the A/B lever.
         var enabled: UInt32 = lightScreenCullEnabled ? 1 : 0
+        if Self.lightTileLayersEnabled, let layer = gbs.gbufferLayer, layer.width == depth.width, layer.height == depth.height {
+            enabled |= 2
+            enc.setTexture(layer, index: 4)
+        } else {
+            enc.setTexture(gbs.gbufferLayer, index: 4)
+        }
         enc.setBytes(&enabled, length: MemoryLayout<UInt32>.stride, index: 13)
         enc.setTexture(depth, index: 3)
         dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh)
