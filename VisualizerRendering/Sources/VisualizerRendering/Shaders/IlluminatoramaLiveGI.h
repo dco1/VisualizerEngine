@@ -111,6 +111,54 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
     return float4(sum / wSum, saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0));
 }
 
+/// Daydream DH-1977 — `liveGISampleToward` for TWO directions in one walk of the eight probes: the lighting
+/// kernel wants the grid toward the normal (diffuse) and toward the reflection vector (specular) at the same
+/// point, and the cell, the weights and the probes read are the same for both. Returns the answer toward
+/// `D1`; `*toward2` gets the one toward `D2`. Each is, term for term, what `liveGISampleToward` returns.
+static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, LiveGIGrid g,
+                                            float3 P, float3 N, float3 D1, float3 D2, uint layerBits,
+                                            thread float4 *toward2)
+{
+    float spacing = g.originSpacing.w;
+    float3 q = (P - g.originSpacing.xyz) / spacing + N * kLiveGILevelBand;
+    float3 f = floor(q);
+    float3 t = q - f;
+    int3 base = int3(f);
+    int3 dims = int3(g.dimsEnabled.xyz);
+    float3 sum1 = float3(0.0), sum2 = float3(0.0);
+    float wSum = 0.0, support = 0.0;
+    float unanswerable = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        int3 o = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+        int3 c = base + o;
+        if (any(c < int3(0)) || any(c >= dims)) continue;
+        float3 tw = mix(1.0 - t, t, float3(o));
+        float w = tw.x * tw.y * tw.z;
+        if (w <= 1e-5) continue;
+        float ahead = dot(float3(c) - q, N);
+        LiveGIProbe p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
+        if (p.dirX.w < g.params.y || (as_type<uint>(p.mean.w) & layerBits) == 0u) {
+            if (ahead < kLiveGILevelBand) unanswerable += w;
+            continue;
+        }
+        float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
+        if (accept <= 0.0) { unanswerable += w; continue; }
+        float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
+        float3 e1 = p.mean.xyz + 2.0 * (p.dirX.xyz * D1.x + p.dirY.xyz * D1.y + p.dirZ.xyz * D1.z);
+        float3 e2 = p.mean.xyz + 2.0 * (p.dirX.xyz * D2.x + p.dirY.xyz * D2.y + p.dirZ.xyz * D2.z);
+        e1 = max(e1, p.mean.xyz * 0.15);
+        e2 = max(e2, p.mean.xyz * 0.15);
+        sum1 += e1 * (w * facing);
+        sum2 += e2 * (w * facing);
+        wSum += w * facing;
+        support += w * accept;
+    }
+    if (wSum <= 1e-5) { *toward2 = float4(0.0); return float4(0.0); }
+    float a = saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0);
+    *toward2 = float4(sum2 / wSum, a);
+    return float4(sum1 / wSum, a);
+}
+
 /// The interreflected light arriving at `P` on a surface facing `N`.
 static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g,
                                   float3 P, float3 N, uint layerBits)

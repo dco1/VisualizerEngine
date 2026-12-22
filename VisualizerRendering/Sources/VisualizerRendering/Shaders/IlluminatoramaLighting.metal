@@ -2352,6 +2352,8 @@ kernel void illumi_lighting(
     float interiorIBLK = 1.0;
     float interiorAmbK = 1.0;
     bool interiorFrag = false;
+    float4 giTowardN = float4(0.0);   // DH-1977: the grid toward N, when the specular lobe already walked it
+    bool   haveGiTowardN = false;
     // Interior irradiance-band blend weight (FrameUniforms.interiorIrrUp.w). 0 for
     // every exterior fragment and every scene that never sets the bands — the diffuse
     // path below is then the exact cube sample it always was.
@@ -2670,7 +2672,10 @@ kernel void illumi_lighting(
         // times the export's and made the live view 0.9 stops the brighter of the two. Real radiance,
         // so it is carried past `iblIntensity` and the cube-era interior factor like the bands are.
         if (gridOwnsApertures) {
-            float4 giR = liveGISampleToward(liveGIProbes, liveGI, worldPos, N, R, fragLayer);
+            // DH-1977 — one walk of the eight probes for both lobes: the diffuse answer (toward N) is kept for
+            // the live-GI block below, which used to walk the same cell again.
+            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giTowardN);
+            haveGiTowardN = true;
             float gridSpecW = giR.a * liveGI.params.x;
             specEnv = mix(specEnv, giR.rgb / max(frame.iblIntensity, 1e-4), gridSpecW);
             specBandW = max(specBandW, gridSpecW);
@@ -2820,7 +2825,7 @@ kernel void illumi_lighting(
     // Daydream DH-1567 — LIVE GI: the room's own interreflected light, from the probe grid, where the
     // host's stand-in fill used to be. Real radiance (not × `iblIntensity`), under the same AO.
     if (lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && interiorFrag) {
-        float4 gi = liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
+        float4 gi = haveGiTowardN ? giTowardN : liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
         float3 giDiffuse = giKD * albedo * gi.rgb * (ao * gi.a * liveGI.params.x);
         indirect += giDiffuse;
         dbgDiffuseIBL += giDiffuse;
