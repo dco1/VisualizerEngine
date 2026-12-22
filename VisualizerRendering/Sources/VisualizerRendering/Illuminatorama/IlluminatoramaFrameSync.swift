@@ -139,6 +139,9 @@ final class IlluminatoramaPresentSync: @unchecked Sendable {
     var latencyTolerant = false
     func setLatencyTolerant(_ on: Bool) { lock.lock(); latencyTolerant = on; lock.unlock() }
     /// Hysteresis band (~2 ticks): pipeline only while the GPU frame is light.
+    /// Diagnostic (DH-1977): `VIZ_ILLUMI_PIPELINE_DEPTH=1|2` pins the in-flight depth, to read a frame's GPU time
+    /// with no neighbour overlapping it (1) or the throughput with one always queued (2).
+    static let forcedDepth: Int? = getenv("VIZ_ILLUMI_PIPELINE_DEPTH").flatMap { Int(String(cString: $0)) }
     static let pipelineEnterMs = 30.0   // drop to 1→2 when EMA below this
     static let pipelineExitMs  = 36.0   // rise to 2→1 when EMA above this
 
@@ -158,7 +161,9 @@ final class IlluminatoramaPresentSync: @unchecked Sendable {
         if gpuMs > 0 {
             gpuMsEMA = gpuMsEMA == 0 ? gpuMs : gpuMsEMA * 0.9 + gpuMs * 0.1
         }
-        if latencyTolerant {
+        if let forced = Self.forcedDepth {
+            depth = min(max(forced, 1), IlluminatoramaRenderer.maxFramesInFlight)
+        } else if latencyTolerant {
             depth = IlluminatoramaRenderer.maxFramesInFlight
         } else if depth >= IlluminatoramaRenderer.maxFramesInFlight {
             if gpuMsEMA > Self.pipelineExitMs { depth = 1 }

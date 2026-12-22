@@ -38,6 +38,7 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
     /// passes timed, ~80 % of a frame's GPU time landed in the untimed remainder
     /// and the breakdown couldn't answer "which pass owns the frame".
     private static let capacity = 96
+    private static let reportGaps = getenv("VIZ_ILLUMI_PASS_GAPS") != nil
     /// With the timeline on (`VIZ_ILLUMI_PASS_TIMELINE`), render passes also sample their vertex stage.
     private static let timelineCapacity = 512
     private let capacity: Int
@@ -215,6 +216,28 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
                 let ms = Double(end - start) * nsPerTick / 1_000_000.0
                 times[label, default: 0] += ms
                 sum += ms
+            }
+            // DH-1977 — where the UNTIMED time sits: the gaps between one timed pass ending and the next one
+            // starting, named by the passes either side (`VIZ_ILLUMI_PASS_GAPS=1`; not added to `sum`).
+            if Self.reportGaps {
+                // ENCODE order, not timestamp order: frames overlap and share this sample buffer, so a slot can
+                // hold a neighbouring frame's stamp. A gap longer than the frame is such a mix-up and is dropped.
+                let limit = UInt64(max(frameGpuMs, 0) * 1_000_000.0 / nsPerTick)
+                var prev: (label: String, end: UInt64)?
+                var first: UInt64?, last: UInt64 = 0
+                for e in usedEntries {
+                    let a = ts[e.slot].timestamp, b = ts[e.slot + 1].timestamp
+                    guard b > a else { continue }
+                    if let p = prev, a > p.end, a - p.end < limit {
+                        times["gap · \(p.label) → \(e.label)", default: 0] += Double(a - p.end) * nsPerTick / 1_000_000.0
+                    }
+                    if first == nil { first = a }
+                    last = max(last, b); prev = (e.label, b)
+                }
+                if let first, last > first, last - first < limit {
+                    times["gap · before the first pass + after the last", default: 0] +=
+                        frameGpuMs - Double(last - first) * nsPerTick / 1_000_000.0
+                }
             }
         }
         // Cross-check the tick→ms conversion against the command buffer's own
