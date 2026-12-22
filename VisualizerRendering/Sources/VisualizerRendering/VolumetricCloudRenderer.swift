@@ -890,7 +890,9 @@ public final class VolumetricCloudRenderer {
         if askedOutright { domeContentOwed = true }
         // A THROTTLED bake may be spread over several calls (`domeBakeStrips`); a forced one never is.
         if domeBakeStrips > 1, !forced, let tile = tilePipeline(for: params) {
-            domeStripRows = max(1, (resolution.y + domeBakeStrips - 1) / domeBakeStrips)
+            // The same sky from a new camera cell is in no hurry (`domeParallaxStripScale`).
+            let strips = domeBakeStrips * (askedOutright ? 1 : max(1, domeParallaxStripScale))
+            domeStripRows = max(1, (resolution.y + strips - 1) / strips)
             domeNextRow = 0
             domeBakeActive = true
             bakeDomeStrip(tile, params: params)   // releases `domeSem` via its completion handler
@@ -918,6 +920,12 @@ public final class VolumetricCloudRenderer {
     /// every time the camera moves `domeCameraQuantum` (the clouds' parallax), and a room is lit the same
     /// from wherever it is looked at — following it re-solved the bounce all through an orbit.
     public private(set) var domeContentGeneration = 0
+    /// A spread-out bake that only follows the CAMERA into a new cell (the same sky; the clouds' parallax,
+    /// 1.4° for a 25 m cell under a 1 km deck) is spread over this many times `domeBakeStrips`. 1 = as any
+    /// other bake. Daydream DH-1977: at 4096×2048 a strip of 32 is ~25 ms of GPU beside the frame, and an
+    /// orbit of a lot crosses a cell every second or two — every picture carried one (orbit GPU p95 65 ms
+    /// against 28 ms at a quarter the strip). A change of SKY keeps `domeBakeStrips`: it has to be seen.
+    public var domeParallaxStripScale = 1
     private var lastDomeContentKey: [UInt8]?
     private var domeContentOwed = false
     /// The dome now holds one whole bake.
