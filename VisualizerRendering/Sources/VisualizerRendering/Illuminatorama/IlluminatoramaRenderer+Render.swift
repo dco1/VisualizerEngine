@@ -31,6 +31,16 @@ extension IlluminatoramaRenderer {
     /// `inFlightSemaphore` path) or bailed on a transient failure. Callers
     /// use the result to count FPS against *rendered* frames rather than the
     /// fixed Timer cadence, and to skip re-presenting a stale `outputTexture`.
+    /// Would a non-blocking `render()` be DROPPED right now (every in-flight slot still on the GPU)? A host
+    /// asks before it prepares a frame it would only throw away (Daydream DH-1977: a display ticks several
+    /// times per finished picture, and each dropped tick had built the instance list and encoded its own
+    /// tree-cut and planting passes for a frame that was never rendered). Main thread, like `render`.
+    public var frameWouldBeDropped: Bool {
+        guard gbs.inFlightSemaphore.wait(timeout: .now()) == .success else { return true }
+        gbs.inFlightSemaphore.signal()
+        return false
+    }
+
     @discardableResult
     public func render(blocking: Bool = false) -> Bool {
         Self.perfAB.apply(to: self)   // env-gated perf bisect (VIZ_PERF_AB); inert when unset
