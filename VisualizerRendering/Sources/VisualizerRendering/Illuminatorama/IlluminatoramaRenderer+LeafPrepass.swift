@@ -6,8 +6,11 @@ import Metal
 /// A cutout leaf card defeats the tile's hidden-surface removal: the fragment must run to learn whether it
 /// is leaf or hole, so the full material ran for every layer of a crown that passed the depth test at the
 /// moment it was drawn. With the prepass on, the G-buffer pass first draws every leaf-cutout group with a
-/// fragment that only tests the cutout (no colour written), then draws them again with `lessEqual`: only
-/// the layer that owns the pixel runs the material. Same vertex function in both, so the depths agree.
+/// fragment that only tests the cutout (no colour written), then draws them again with the ORDINARY fragment
+/// under `equal`: no discard, so the tile defers it, and only the layer that owns the pixel runs the material.
+/// Measured against the alternatives: keeping the discard in the second draw (`lessEqual`) saved 1 ms where
+/// this saves 2.5; one pipeline for both draws (a flag in the cutout fragment) COST 2.3 ms, its vertex stage
+/// carrying every varying twice.
 extension IlluminatoramaRenderer {
     /// Host lever. Env `ILLUMINATORAMA_LEAF_PREPASS=0` / `=1` overrides the default either way.
     nonisolated(unsafe) public static var leafDepthPrepassEnabled: Bool = {
@@ -21,10 +24,6 @@ extension IlluminatoramaRenderer {
         guard let v = getenv("ILLUMINATORAMA_PUNCH_THROUGH_LAST") else { return true }
         return String(cString: v) != "0"
     }()
-
-    /// Depth bias (units) given to the material draw of a prepassed group, toward the camera. 0 while the
-    /// two draws share a vertex function and agree bit for bit; a lever in case a GPU disagrees.
-    nonisolated(unsafe) public static var leafDepthPrepassBias: Float = 0
 
     /// The depth-only pipeline for this lane (built once; nil if it fails to compile: no prepass then).
     func leafPrepassPipeline(extended: Bool) -> MTLRenderPipelineState? {
@@ -65,11 +64,11 @@ extension IlluminatoramaRenderer {
         return p
     }
 
-    /// `lessEqual`, depth written: what a prepassed group's material draw tests with.
+    /// `equal`: what a prepassed group's material draw tests with (it draws without the cutout's discard).
     func leafPrepassEqualDepthState() -> MTLDepthStencilState? {
         if let s = gbs.leafPrepassDepthState { return s }
         let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .lessEqual
+        d.depthCompareFunction = .equal
         d.isDepthWriteEnabled = true
         gbs.leafPrepassDepthState = device.makeDepthStencilState(descriptor: d)
         return gbs.leafPrepassDepthState

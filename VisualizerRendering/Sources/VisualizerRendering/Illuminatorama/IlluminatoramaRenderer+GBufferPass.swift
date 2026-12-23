@@ -281,7 +281,9 @@ extension IlluminatoramaRenderer {
                 cutoutBound = false
                 Self.bindOctaImpostor(oi, enc)
             } else if mesh.leafCutout, leafCutoutEnabled, let cp = leafCutoutGBufferPipeline(extended: extended) {
-                if !cutoutBound || octaBound { enc.setRenderPipelineState(cp) }   // DH-1487
+                // DH-1989 — a prepassed leaf already owns its pixel's depth: it draws with the ORDINARY fragment (no
+                // discard, so the tile can defer it) under `equal`, and exactly the winning layer runs the material.
+                if !cutoutBound || octaBound { enc.setRenderPipelineState(leafPrepassed ? basePipe : cp) }   // DH-1487
                 cutoutBound = true
                 octaBound = false
                 prevVertsBound = false
@@ -293,14 +295,11 @@ extension IlluminatoramaRenderer {
                 cutoutBound = false
                 octaBound = false
             }
-            // DH-1989 — a prepassed leaf group already owns its depth: test `lessEqual` so only the winning layer shades.
+            // DH-1989 — a prepassed leaf group already owns its depth: test `equal` so only the winning layer shades.
             let wantEqual = leafPrepassed && cutoutBound
             if wantEqual != leafEqualBound {
                 leafEqualBound = wantEqual
                 enc.setDepthStencilState(wantEqual ? leafPrepassEqualDepthState() : gbs.depthState)
-                if Self.leafDepthPrepassBias != 0, !substrateBiased {
-                    enc.setDepthBias(wantEqual ? -Self.leafDepthPrepassBias : 0, slopeScale: 0, clamp: 0)
-                }
             }
             enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
@@ -339,7 +338,7 @@ extension IlluminatoramaRenderer {
         // analytic depth + analytic motion vectors. The param buffer is bound at
         // the same per-group offset as the instance buffer (grouped-order aligned).
         }   // phase
-        if leafEqualBound { enc.setDepthStencilState(gbs.depthState); enc.setDepthBias(0, slopeScale: 0, clamp: 0) }
+        if leafEqualBound { enc.setDepthStencilState(gbs.depthState) }
         if substrateBiased { substrateBiased = false; enc.setDepthBias(0, slopeScale: 0, clamp: 0) }
 
         if let sqPipe = gbs.superquadricImpostorPipeline, !gbs.impostorMeshKinds.isEmpty {
