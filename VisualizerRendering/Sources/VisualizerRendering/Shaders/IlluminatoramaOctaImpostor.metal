@@ -33,6 +33,11 @@ static inline float3 octaCardPoint(uint vid, OctaBlend bl, constant OctaImpostor
     return P.sphere.xyz + (b.right * ab.x + b.up * ab.y) * (P.sphere.w * P.extent);
 }
 
+/// How far toward the eye, in sphere radii, the card's rasterised depth leads its plane. The surface lies
+/// inside the sphere and the plane passes through its centre, tilted from the ray by at most the frame
+/// grid's spacing: 1.5 radii covers the entry point of every ray through the card.
+constant float kOctaDepthLead = 1.5f;
+
 vertex OctaVSOut illumi_octa_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
                                 constant FrameUniforms& frame [[buffer(1)]],
                                 const device Instance* instances [[buffer(2)]],
@@ -49,6 +54,13 @@ vertex OctaVSOut illumi_octa_vs(uint vid [[vertex_id]], uint iid [[instance_id]]
     float3 p = octaCardPoint(vid, bl, P, polygons);
     OctaVSOut o;
     o.clipPos = frame.viewProjection * (inst.modelMatrix * float4(p, 1));
+    // DH-1989 — the card is RASTERISED at the near side of the tree's sphere, so the depth the fragment
+    // writes (the recorded surface, always inside the sphere) is never nearer than the rasterised one:
+    // `depth(greater)` then lets the depth test refuse a hidden card pixel BEFORE its fragment runs.
+    // (With `depth(any)` every pixel of every card ran the whole blend and material, hidden or not.)
+    float3 towardEye = ortho ? -objDir : normalize(objCam - p);
+    float4 nearClip = frame.viewProjection * (inst.modelMatrix * float4(p + towardEye * (kOctaDepthLead * P.sphere.w), 1));
+    if (nearClip.w > 1e-6f) o.clipPos.z = max(nearClip.z / nearClip.w, 0.0f) * o.clipPos.w;
     o.objPos = p; o.objCam = objCam; o.objDir = objDir; o.ortho = ortho ? 1u : 0u;
     o.ids = bl.ids; o.w = bl.w; o.instanceID = iid;
     return o;
@@ -63,7 +75,7 @@ struct OctaGBufferOut {
     uint  layer            [[color(4)]];
     half4 material         [[color(5), function_constant(kExtendedGBuffer)]];
     uint  materialLayer    [[color(7)]];
-    float depth            [[depth(any)]];
+    float depth            [[depth(greater)]];
 };
 
 /// The three frames blended along one ray: coverage, and (when `shade`) the covered mean of each term.
@@ -119,6 +131,14 @@ fragment OctaGBufferOut illumi_octa_fs(
     Instance prev = prevInstances[in.instanceID];
     float3 objSurface = b.cov > 1e-5f ? origin + dir * b.t : in.objPos;
     float4 world = inst.modelMatrix * float4(objSurface, 1);
+    // Derivatives first (uniform control flow), then leave: a hole in the card costs the blend, not the material.
+    float3 fw = fwidth(world.xyz), dx = dfdx(world.xyz), dy = dfdy(world.xyz);
+    if (b.cov < P.cutoff) {
+        discard_fragment();
+        OctaGBufferOut none;
+        none.depth = in.clipPos.z;
+        return none;
+    }
 
     VSOut v;
     v.clipPos = in.clipPos;
@@ -148,7 +168,6 @@ fragment OctaGBufferOut illumi_octa_fs(
     v.vertexColor = float4(own / max(inst.albedo.rgb, float3(1e-4f)), b.flag);
     v.cardUV = 0;
 
-    float3 fw = fwidth(v.worldPos), dx = dfdx(v.worldPos), dy = dfdy(v.worldPos);
     InteriorMapParams ip = {};
     GBufferOut g = illumiGBufferShade(v, true, float2(0), float2(0), fw, dx, dy, instances, frame,
                                       albedoUVScale, nonColorUVScale, albedoSliceMean, nonColorSliceMean,
@@ -164,7 +183,6 @@ fragment OctaGBufferOut illumi_octa_fs(
     o.velocity = g.velocity; o.layer = g.layer; o.materialLayer = g.materialLayer;
     if (kExtendedGBuffer) { o.material = g.material; }
     o.depth = saturate(v.currentClip.z / v.currentClip.w);
-    if (b.cov < P.cutoff) discard_fragment();
     return o;
 }
 

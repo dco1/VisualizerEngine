@@ -181,6 +181,49 @@ extension IlluminatoramaRenderer {
         let substrateKinds = KindProbe(substrateMeshKinds)
         let interiorMapped = interiorMappedMeshKinds
         let interiorKinds = KindProbe(interiorMapped.keys), prevPosKinds = KindProbe(prevPosByKind.keys)
+        // DH-1989 — the leaf depth prepass: every cutout group this loop will draw with the cutout pipeline, drawn
+        // first with the cutout test alone, so the material below runs for the winning layer only.
+        var leafPrepassed = false
+        func encodeLeafPrepass() {
+        if Self.leafDepthPrepassEnabled, leafCutoutEnabled, leafCutoutGBufferPipeline(extended: extended) != nil,
+           let pre = leafPrepassPipeline(extended: extended), leafPrepassEqualDepthState() != nil {
+            for (gi, group) in gbs.meshGroups.enumerated() {
+                if !deferred.isEmpty, deferred.contains(gi) { continue }
+                let kindHash = kindHashes[gi]
+                if !skipKinds.isEmpty, skipKinds.contains(group.kind, hash: kindHash) { continue }
+                guard let mesh = groupMesh(gi, group), mesh.leafCutout, mesh.octahedralImpostor == nil, !mesh.tracedOnly else { continue }
+                if !interiorKinds.isEmpty, interiorKinds.contains(group.kind, hash: kindHash) { continue }
+                if !prevPosKinds.isEmpty, prevPosKinds.contains(group.kind, hash: kindHash) { continue }
+                if !cameraHiddenKinds.isEmpty, cameraHiddenKinds.contains(group.kind) { continue }
+                if let cullClip, gi < gbs.meshGroupCullBounds.count, cullClip.excludes(gbs.meshGroupCullBounds[gi]) { continue }
+                if !leafPrepassed { enc.setRenderPipelineState(pre); leafPrepassed = true }
+                let want: MTLCullMode = mesh.doubleSided ? .none : .back
+                if cull != want { cull = want; enc.setCullMode(want) }
+                enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
+                enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
+                let off = instStride * group.start
+                for run in visibleInstanceRuns(group, mesh, cullClip) ?? [(0, group.count)] {
+                    let runOff = off + instStride * run.first
+                    let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: runOff)
+                    enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
+                    let prev = mesh.instanceBinding(ring: previousInstanceBuffer, groupOffset: runOff)
+                    enc.setVertexBuffer(prev.buffer, offset: prev.offset, index: 4)
+                    enc.drawMesh(mesh, instanceCount: run.count, withSoft: !vbs.soft.dropForTest)
+                }
+            }
+            if leafPrepassed {   // back to the state the material loop believes is bound
+                enc.setRenderPipelineState(basePipe)
+                prevVertsBound = false; interiorBound = false; cutoutBound = false; octaBound = false
+            }
+        }
+        }
+        var leafEqualBound = false
+        // DH-1989 — SOLID geometry first, then cutout leaves, then stand-in cards. A fragment that may discard
+        // is tested only against the depth already written when it is drawn (the tile's hidden-surface removal
+        // cannot defer it), so drawn before the house and the ground it shaded everything they later covered.
+        let phases = Self.punchThroughDrawsLast ? 3 : 1
+        for phase in 0..<phases {
+        if phase == 1 || phases == 1 { encodeLeafPrepass() }
         for (gi, group) in gbs.meshGroups.enumerated() {
             if !deferred.isEmpty, deferred.contains(gi) { continue }   // the visibility buffer draws it (culled above)
             let kindHash = kindHashes[gi]
@@ -189,6 +232,10 @@ extension IlluminatoramaRenderer {
             // lighting occluders that draw solely into the shadow maps. All skipped here.
             if !skipKinds.isEmpty, skipKinds.contains(group.kind, hash: kindHash) { continue }
             guard let mesh = groupMesh(gi, group) else { continue }
+            if phases > 1 {
+                let p = mesh.octahedralImpostor != nil ? 2 : (mesh.leafCutout && leafCutoutEnabled ? 1 : 0)
+                if p != phase { continue }
+            }
             if shouldCull(gi, group, mesh, cullClip, drawn: \.gbufferDrawn, culled: \.gbufferCulled) { continue }
             // Two-sided meshes (open / dynamic MC fluid surfaces) render cull
             // `.none` so they don't go hollow when their back side faces the
@@ -246,6 +293,15 @@ extension IlluminatoramaRenderer {
                 cutoutBound = false
                 octaBound = false
             }
+            // DH-1989 — a prepassed leaf group already owns its depth: test `lessEqual` so only the winning layer shades.
+            let wantEqual = leafPrepassed && cutoutBound
+            if wantEqual != leafEqualBound {
+                leafEqualBound = wantEqual
+                enc.setDepthStencilState(wantEqual ? leafPrepassEqualDepthState() : gbs.depthState)
+                if Self.leafDepthPrepassBias != 0, !substrateBiased {
+                    enc.setDepthBias(wantEqual ? -Self.leafDepthPrepassBias : 0, slopeScale: 0, clamp: 0)
+                }
+            }
             enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
             // Issue #65 — per-vertex previous positions for the deforming-mesh
@@ -282,6 +338,8 @@ extension IlluminatoramaRenderer {
         // the fragment ray-traces the analytic surface, writing the G-buffer +
         // analytic depth + analytic motion vectors. The param buffer is bound at
         // the same per-group offset as the instance buffer (grouped-order aligned).
+        }   // phase
+        if leafEqualBound { enc.setDepthStencilState(gbs.depthState); enc.setDepthBias(0, slopeScale: 0, clamp: 0) }
         if substrateBiased { substrateBiased = false; enc.setDepthBias(0, slopeScale: 0, clamp: 0) }
 
         if let sqPipe = gbs.superquadricImpostorPipeline, !gbs.impostorMeshKinds.isEmpty {
