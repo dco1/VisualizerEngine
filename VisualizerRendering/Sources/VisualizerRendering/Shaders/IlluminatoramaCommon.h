@@ -68,8 +68,16 @@ using namespace metal;
 /// shaded for the average of the turn (`IlluminatoramaNormalFootprint.h`). A lane with no history only.
 #define kFrameFlagNormalFootprint 2097152u
 /// `material.r` < −0.5 marks `material.gb` as `octEncode(smooth normal)` in place of a grain direction (written only
-/// for a coated, ungrained, opaque pixel under `kFrameFlagCoatTraced`; every `.r` reader saturates it to 0).
+/// for a coated, opaque pixel under `kFrameFlagCoatTraced`; every `.r` reader saturates it to 0). Below −1 it also
+/// carries the grain direction it displaced: `.r = −1 − turn`, turn = the doubled grain angle over 2π in (0, 1].
 static inline bool illumiMaterialHasCoatNormal(half4 m) { return m.r < -0.5h; }
+/// The per-texel grain direction as (cos 2φ, sin 2φ), whichever way the pixel stores it; length² outside 0.5…1.5 = none.
+static inline float2 illumiMaterialGrain(half4 m) {
+    if (!illumiMaterialHasCoatNormal(m)) return float2(m.gb) * 2.0 - 1.0;
+    float turn = -1.0 - float(m.r);
+    if (turn < 0.0005) return float2(0.0);
+    return float2(cos(turn * 2.0 * M_PI_F), sin(turn * 2.0 * M_PI_F));
+}
 
 struct FrameUniforms {
     float4x4 viewProjection;

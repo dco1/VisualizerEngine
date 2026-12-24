@@ -219,13 +219,20 @@ static inline __attribute__((always_inline)) GBufferOut illumiGBufferPack(
         // .a per-material clearcoat roughness (slice 1); 0 = "not written" → the kernel's 0.08.
         o.material = half4(half(saturate(inst.thinTransmission)), half(grainEnc.x), half(grainEnc.y),
                            half(inst.clearcoat > 0.0 ? inst.clearcoatRoughness : 0.0));
-        // DH-1961 — a coated, ungrained, opaque pixel keeps its SMOOTH (un-bumped) normal for the coat
+        // DH-1961 — a coated, opaque pixel keeps its SMOOTH (un-bumped) normal for the coat
         // (`kFrameFlagCoatTraced`, `illumiMaterialHasCoatNormal`), faced like the normal it shades with.
-        if ((frame.frameFlags & kFrameFlagCoatTraced) != 0u && inst.clearcoat > 0.0 && inst.anisotropy == 0.0
-            && all(grainEnc == float2(0.0)) && inst.thinTransmission <= 0.0) {
+        // DH-2004 — a GRAINED one too: every varnished wood has a grain, so its coat reflected about the wood's fine
+        // bump and a deck's sheen broke up into sand. The grain is one angle; it moves to `.r` (`illumiMaterialGrain`).
+        if ((frame.frameFlags & kFrameFlagCoatTraced) != 0u && inst.clearcoat > 0.0
+            && inst.thinTransmission <= 0.0) {
             float3 ns = normalize(in.worldNormal);
             if (dot(ns, n) < 0.0) ns = -ns;
-            o.material = half4(-1.0h, half2(octEncode(ns)), o.material.a);
+            float turn = 0.0;
+            if (any(grainEnc != float2(0.0))) {
+                turn = atan2(grainEnc.y * 2.0 - 1.0, grainEnc.x * 2.0 - 1.0) / (2.0 * M_PI_F);
+                if (turn < 0.001) turn += 1.0;      // (0, 1]: exactly −1 means "no grain written"
+            }
+            o.material = half4(half(-1.0 - turn), half2(octEncode(ns)), o.material.a);
         }
     }
     // Screen-space motion vector. NDC.y is up, UV.y is down → Y is flipped.

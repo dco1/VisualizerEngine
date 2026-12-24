@@ -426,6 +426,9 @@ final class RTKnobs {
     /// Daydream DH-0952 — draw the reflection cone from the pixel's progressive Sobol stream (frame-contiguous,
     /// like the GI's) instead of an independent PCG draw per frame. Same cost; an averaged still converges faster.
     var rtReflProgressiveCone: Bool = false
+    /// Daydream DH-2004 — how a thinly coated pixel's reflection hits are lit (`kReflThinCoat`): from the radiance
+    /// cache, or (`false`, the A/B lever) by a fresh gather each, as a heavy glaze's.
+    var rtReflThinCoatReadsCache: Bool = true
     /// Daydream DH-0952 — in a frozen-camera still (`taaStillAccumulation`, raw add only) trace each 32-px row's
     /// reflections on one frame in N, at N× weight. Same mean, 1/N of the rays. 1 = every frame (byte-identical).
     var rtReflStillStride: Int = 1

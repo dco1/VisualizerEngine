@@ -2708,6 +2708,10 @@ kernel void illumi_rt_lighting_tlas(
     // DH-1961 — the lobe roughness at and under which a reflection still collects a light's own glow (see the hit
     // shading below); the glow fades out by twice this.
     constexpr float kReflGlowKeepRough = 0.1;
+    constexpr float kReflThinCoat = 0.25;   // DH-2004 — see the radiance-cache read below
+    constexpr float kReflThinCoatSpread = 1.0;   // cells
+    constexpr uint  kReflThinCoatSamples = 16u;
+    constexpr float kReflThinCoatOutlier = 3.0;
     const float reflFade = u.reflRoughnessCutoff >= 1.0 ? 1.0
         : 1.0 - smoothstep(u.reflRoughnessCutoff - kReflCutoffFade, u.reflRoughnessCutoff, reflRough);
     // Daydream DH-0952 — `reflSampling` (0 ⇒ byte-identical): bit 0 draws the cone from the pixel's progressive
@@ -2985,11 +2989,38 @@ kernel void illumi_rt_lighting_tlas(
             // the cells this lobe reads show through as blotches across a glazed tub front (the same at every lobe
             // split — they were always there, under +1.9 stops of reflected sky). Its hits are shaded as directly
             // seen surfaces are, with one traced bounce.
-            if (tracedHit && u.radCacheCell < 0.0 && lobeCoversCell && pCoat <= 0.0
+            // DH-2004 — a THIN coat (varnished wood, 0.10–0.15; a glaze is 0.55–0.6) reads them again, in both lobes. Its
+            // sheen is a few percent of the pixel, far too faint to show a 5 cm cell, while one fresh gather per ray left
+            // every wooden deck and ceiling sandy at the end of the still. The coat is an instance's constant, so the
+            // limit draws no edge inside a surface.
+            // (Only at hits out of the sun, or over a 20 cm disc: both further from a 4-ray still than this.)
+            const bool thinCoat = pCoat > 0.0 && coatWRT < kReflThinCoat && ((u.reflSampling >> 1u) & 1u) == 0u;
+            if (tracedHit && u.radCacheCell < 0.0 && (lobeCoversCell || thinCoat) && (pCoat <= 0.0 || thinCoat)
                 && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
                 float3 Lo;
                 float2 jitter = float2(rnd(seed), rnd(seed));
-                if (rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo)) {
+                bool cached;
+                if (thinCoat) {
+                    // DH-2004 — a coat's lobe is far narrower than a cell, so one noisy cell showed as a dot in a
+                    // varnished ceiling: read around the hit instead, twice, a cell's radius out. Where the two are
+                    // far apart, either a freak path was averaged into one of them (nothing caps what is written) or
+                    // a sun patch ends there: the ray is shaded afresh, which is right for both. (Taking the darker
+                    // lost 9 % of a ceiling's level.)
+                    float3 t = normalize(cross(h.N, abs(h.N.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
+                    float3 b = cross(h.N, t), pair[2];
+                    bool got[2];
+                    for (uint k = 0u; k < 2u; ++k) {
+                        float rad = kReflThinCoatSpread * -u.radCacheCell * sqrt(rnd(seed)), phi = 2.0 * M_PI_F * rnd(seed);
+                        got[k] = rcLeaving(rcKeys, rcData, h.P + rad * (cos(phi) * t + sin(phi) * b), h.N,
+                                           -u.radCacheCell, jitter, pair[k], kReflThinCoatSamples);
+                    }
+                    float la = got[0] ? pathLuma(pair[0]) : 0.0, lb = got[1] ? pathLuma(pair[1]) : 0.0;
+                    cached = got[0] && got[1] && max(la, lb) <= kReflThinCoatOutlier * min(la, lb);
+                    if (cached) Lo = 0.5 * (pair[0] + pair[1]);
+                } else {
+                    cached = rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo);
+                }
+                if (cached) {
                     float3 mean = insts[res.instance_id].albedoTriBase.xyz;
                     float3 detail = clamp(secondaryAlbedo(h, secFull, sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
                     acc += Lo * detail * rw;

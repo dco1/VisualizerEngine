@@ -42,9 +42,11 @@ static inline uint rcFind(device atomic_uint* keys, uint2 key, bool insert) {
 
 /// The mean light leaving the cached patch at `P`, if its cell holds enough samples. `jitter` (two
 /// uniforms) moves the lookup within the surface plane, so a still's frames average neighbouring cells
-/// into a filtered read; a jittered miss falls back to the patch itself.
+/// into a filtered read; a jittered miss falls back to the patch itself. `minCount`: a read the camera sees all but
+/// directly asks for more, or one lucky path in a cell of eight shows as a dot (Daydream DH-2004).
 static inline bool rcLeaving(device atomic_uint* keys, device atomic_float* data,
-                             float3 P, float3 N, float cell, float2 jitter, thread float3& Lo)
+                             float3 P, float3 N, float cell, float2 jitter, thread float3& Lo,
+                             uint minCount = kRCMinCount)
 {
     float3 t = normalize(cross(N, abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
     float3 b = cross(N, t);
@@ -53,7 +55,7 @@ static inline bool rcLeaving(device atomic_uint* keys, device atomic_float* data
         uint s = rcFind(keys, rcKey(attempt == 0u ? Pj : P, N, cell), false);
         if (s == 0xFFFFFFFFu) continue;
         float cnt = atomic_load_explicit(&data[s * 4u + 3u], memory_order_relaxed);
-        if (cnt < float(kRCMinCount)) continue;
+        if (cnt < float(minCount)) continue;
         Lo = float3(atomic_load_explicit(&data[s * 4u + 0u], memory_order_relaxed),
                     atomic_load_explicit(&data[s * 4u + 1u], memory_order_relaxed),
                     atomic_load_explicit(&data[s * 4u + 2u], memory_order_relaxed)) / cnt;

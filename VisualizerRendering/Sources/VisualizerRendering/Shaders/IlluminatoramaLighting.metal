@@ -1917,7 +1917,7 @@ kernel void illumi_lighting(
             // sign-agnostic and wrap-free. A texel the pass never wrote (raw 0) decodes to length
             // √2, off the unit circle, and keeps the base tangent — every ungrained or legacy
             // pixel is pixel-identical to the live lane.
-            float2 e = float2(gMaterial.read(gid).gb) * 2.0 - 1.0;
+            float2 e = illumiMaterialGrain(gMaterial.read(gid));   // DH-2004 — either way the pixel stores it
             float l2 = dot(e, e);
             if (l2 > 0.5 && l2 < 1.5) {
                 float phi = 0.5 * atan2(e.y, e.x);
