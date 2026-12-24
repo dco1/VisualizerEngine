@@ -721,6 +721,46 @@ static inline bool liveGIInTheOpen(const device LiveGIProbe* probes, LiveGIGrid 
     return open >= roomed;
 }
 
+/// An opening as a point sees it: its rectangle in a frame at the point, and the solid angle it fills (Ureña, Fajardo
+/// & King 2013, "An area-preserving parametrization for spherical rectangles").
+struct LiveGIOpeningView {
+    float3 x, y, z;
+    float x0, x1, y0, y1, z0, b0, b1, k, S;
+};
+static inline LiveGIOpeningView liveGIViewOpening(RTAreaLight al, float3 P) {
+    LiveGIOpeningView v;
+    float lx = max(length(al.ex), 1e-6), ly = max(length(al.ey), 1e-6);
+    v.x = al.ex / lx; v.y = al.ey / ly; v.z = normalize(cross(v.x, v.y));
+    float3 d = al.center - P;
+    v.z0 = dot(d, v.z);
+    if (v.z0 > 0.0) { v.z = -v.z; v.z0 = -v.z0; }
+    v.z0 = min(v.z0, -1e-3);
+    float cx = dot(d, v.x), cy = dot(d, v.y);
+    v.x0 = cx - lx; v.x1 = cx + lx; v.y0 = cy - ly; v.y1 = cy + ly;
+    float3 v00 = float3(v.x0, v.y0, v.z0), v01 = float3(v.x0, v.y1, v.z0);
+    float3 v10 = float3(v.x1, v.y0, v.z0), v11 = float3(v.x1, v.y1, v.z0);
+    float3 n0 = normalize(cross(v00, v10)), n1 = normalize(cross(v10, v11));
+    float3 n2 = normalize(cross(v11, v01)), n3 = normalize(cross(v01, v00));
+    float g0 = acos(clamp(-dot(n0, n1), -1.0, 1.0)), g1 = acos(clamp(-dot(n1, n2), -1.0, 1.0));
+    float g2 = acos(clamp(-dot(n2, n3), -1.0, 1.0)), g3 = acos(clamp(-dot(n3, n0), -1.0, 1.0));
+    v.b0 = n0.z; v.b1 = n2.z;
+    v.k = 2.0 * M_PI_F - g2 - g3;
+    v.S = max(g0 + g1 - v.k, 1e-6);
+    return v;
+}
+/// The point of the opening at (u, w) of the unit square, even over what the viewer SEES of it.
+static inline float3 liveGIOpeningPoint(LiveGIOpeningView v, float3 P, float2 uw) {
+    float au = uw.x * v.S + v.k, sa = sin(au);
+    float fu = (cos(au) * v.b0 - v.b1) / (abs(sa) < 1e-6 ? (sa < 0.0 ? -1e-6 : 1e-6) : sa);
+    float cu = clamp((fu > 0.0 ? 1.0 : -1.0) * rsqrt(fu * fu + v.b0 * v.b0), -1.0, 1.0);
+    float xu = clamp(-(cu * v.z0) / max(sqrt(max(1.0 - cu * cu, 0.0)), 1e-6), v.x0, v.x1);
+    float d2 = xu * xu + v.z0 * v.z0, d = sqrt(d2);
+    float h0 = v.y0 * rsqrt(d2 + v.y0 * v.y0), h1 = v.y1 * rsqrt(d2 + v.y1 * v.y1);
+    float hv = h0 + uw.y * (h1 - h0), hv2 = hv * hv;
+    float yv = hv2 < 1.0 - 1e-6 ? hv * d * rsqrt(1.0 - hv2) : v.y1;
+    return P + v.x * xu + v.y * clamp(yv, v.y0, v.y1) + v.z * v.z0;
+}
+
 /// Distance along (o, d) to aperture `al`'s rectangle when the ray leaves its lit side through it, or −1
 /// (`pathPortalCrossing`, the path lane's).
 static inline float liveGIApertureCrossing(RTAreaLight al, float3 o, float3 d) {
@@ -1112,6 +1152,12 @@ kernel void illumi_live_gi_solve_trace(
             q = fract(q * 0.5 + 0.5 + s * float2(0.7548777, 0.5698403)) * 2.0 - 1.0;
         }
         float3 toX = al.center + al.ex * q.x + al.ey * q.y - P;
+        // DH-2003 — spread evenly over what the point SEES of the opening, not over the opening: beside a wide one
+        // nearly all of the view is the metre nearest, and most of a hundred even samples went to the far end.
+        if (u.misc.y > 1.5) {
+            LiveGIOpeningView v = liveGIViewOpening(al, P);
+            if (v.S > 0.01) toX = liveGIOpeningPoint(v, P, q * 0.5 + 0.5) - P;   // a far one: the two are the same, and floats run out
+        }
         float dist = length(toX);
         float3 nL = cross(al.ex, al.ey);
         float3 d = toX / max(dist, 1e-6);
@@ -1223,6 +1269,44 @@ static inline void liveGIAddOpening(thread LiveGIFaces& s, LiveGIRay r, float3 P
     float omega = piece * abs(dot(nL / len, d)) / max(d2, piece);
     liveGIAddLight(s, float3(r.rest) * (omega * (1.0 / (4.0 * M_PI_F))), d);
 }
+/// The same for samples spread by solid angle (DH-2003): `from` took the sample, `v`/`P` receive it. Each counts by how
+/// much of the receiver's view it stands for, held down where the receiver would have sampled more densely itself (the
+/// balance heuristic over the two) — so a far neighbour's one sample beside a near point cannot speak for its whole view.
+static inline void liveGIAddOpeningSeen(thread LiveGIFaces& light, thread LiveGIFaces& even, LiveGIRay r, float w,
+                                        float3 P, float S, float3 from, float Sfrom, float3 nL) {
+    float3 X = float3(r.sun), a = X - P, b = X - from;
+    float a2 = max(dot(a, a), 1e-6), b2 = max(dot(b, b), 1e-6);
+    float qa = abs(dot(nL, a)) * rsqrt(a2) / a2, qb = abs(dot(nL, b)) * rsqrt(b2) / b2;     // solid angle per area
+    float pa = qa / S, pb = qb / Sfrom;
+    float g = w * qa / max(pa + pb, 1e-9) / float(r.bits);
+    float3 d = a * rsqrt(a2);
+    liveGIAddLight(light, float3(r.rest) * g, d);
+    liveGIAddLight(even, float3(g), d);
+}
+/// What a facing of direction `k` (0…5, the probe's order) at `P` receives from the whole of an evenly bright opening
+/// (E/π, 0…1): Lambert's edge sum over its rectangle, cut at the facing's own horizon. Exact, at any distance.
+static inline float liveGIOpeningSeen(RTAreaLight al, float3 P, uint k) {
+    uint axis = k >> 1u;
+    float sgn = (k & 1u) == 0u ? 1.0 : -1.0;
+    float3 c = al.center - P;
+    float3 v[4] = { c - al.ex - al.ey, c + al.ex - al.ey, c + al.ex + al.ey, c - al.ex + al.ey };
+    float3 q[5]; uint n = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        float3 a = v[i], b = v[(i + 1u) & 3u];
+        float ha = a[axis] * sgn, hb = b[axis] * sgn;
+        if (ha > 0.0 && n < 5u) q[n++] = a;
+        if ((ha > 0.0) != (hb > 0.0) && n < 5u) q[n++] = mix(a, b, ha / (ha - hb));
+    }
+    if (n < 3u) return 0.0;
+    float sum = 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        float3 a = normalize(q[i]), b = normalize(q[(i + 1u) % n]);
+        float3 x = cross(a, b);
+        float len = length(x);
+        if (len > 1e-6) sum += atan2(len, dot(a, b)) * x[axis] / len;
+    }
+    return saturate(abs(sum) / (2.0 * M_PI_F));
+}
 /// The slot of probe `idx` in the solve's list (ascending), or 0xFFFFFFFF.
 static inline uint liveGISlotOf(const device uint* liveList, uint count, uint idx) {
     uint lo = 0u, hi = count;
@@ -1279,11 +1363,13 @@ kernel void illumi_live_gi_solve_gather(
         // over the grid, and the 1-2-1 weights give each shift an eighth: every probe answers with all eight.
         bool share = u.misc.y > 1.5;
         int3 cell = int3(liveGIProbeCell(u.grid, idx)), dims = int3(u.grid.dimsEnabled.xyz);
-        LiveGIFaces open[kLiveGIAperturesPerProbe];
+        LiveGIFaces open[kLiveGIAperturesPerProbe], even[kLiveGIAperturesPerProbe];   // the light; the same samples, evenly bright
         float openW[kLiveGIAperturesPerProbe];
         uint mine[kLiveGIAperturesPerProbe];
+        float seenHere[kLiveGIAperturesPerProbe];                      // the solid angle each fills from here
         for (uint m = 0u; m < kLiveGIAperturesPerProbe; ++m) {
-            open[m] = liveGINoLight(); openW[m] = 0.0; mine[m] = picks[slot * kLiveGIAperturesPerProbe + m];
+            open[m] = liveGINoLight(); even[m] = liveGINoLight(); openW[m] = 0.0; mine[m] = picks[slot * kLiveGIAperturesPerProbe + m];
+            seenHere[m] = mine[m] < u.counts.w ? liveGIViewOpening(areaLights[mine[m]], P).S : 1.0;
         }
         for (uint k = 0u; k < 27u && !outside; ++k) {
             int3 o = int3(int(k % 3u), int((k / 3u) % 3u), int(k / 9u)) - 1;
@@ -1303,22 +1389,37 @@ kernel void illumi_live_gi_solve_gather(
             }
             float w = float((2 - abs(o.x)) * (2 - abs(o.y)) * (2 - abs(o.z)));
             uint m = kLiveGIAperturesPerProbe, last = 0xFFFFFFFFu;
+            float3 Pfrom = P + float3(o) * u.grid.originSpacing.w, faceN = float3(0.0, 1.0, 0.0);
+            float seenThere = 1.0;
             for (uint j = 0u; j < kLiveGIApertureBudget * nn; ++j) {
                 LiveGIRay r = results[from * per + H + j];
                 if (r.bits == 0u) continue;
                 if (r.sky != last) {                                   // the next opening: which of this probe's is it?
                     last = r.sky; m = 0u;
                     while (m < kLiveGIAperturesPerProbe && mine[m] != last) ++m;
-                    if (m < kLiveGIAperturesPerProbe) openW[m] += w;
+                    if (m < kLiveGIAperturesPerProbe) {
+                        openW[m] += w;
+                        RTAreaLight al = areaLights[last];
+                        faceN = normalize(cross(al.ex, al.ey));
+                        seenThere = self ? seenHere[m] : liveGIViewOpening(al, Pfrom).S;
+                    }
                 }
                 if (m >= kLiveGIAperturesPerProbe) continue;
+                if (share) { liveGIAddOpeningSeen(open[m], even[m], r, w, P, seenHere[m], Pfrom, seenThere, faceN); continue; }
                 r.rest = packed_float3(float3(r.rest) * w);
                 liveGIAddOpening(open[m], r, P, areaLights[last]);
             }
         }
         for (uint m = 0u; m < kLiveGIAperturesPerProbe; ++m) {
             if (openW[m] <= 0.0) continue;
-            for (uint k = 0u; k < 6u; ++k) sum.face[k] += open[m].face[k] / openW[m];
+            // The samples say how bright the opening is; how much of it a facing sees is known exactly (DH-2003). A point a
+            // hand from a wide opening has most of its light from the hand's breadth beside it, which a hundred samples
+            // spread over the whole opening step over: it answered with a fifth of its light, its neighbours with theirs.
+            for (uint k = 0u; k < 6u; ++k) {
+                float got = even[m].face[k].x;
+                if (share && got > 1e-6) sum.face[k] += open[m].face[k] * (liveGIOpeningSeen(areaLights[mine[m]], P, k) / got);
+                else sum.face[k] += open[m].face[k] / openW[m];
+            }
         }
         // Buried since the census (a sofa set down on it): its rays strike back faces, and it lights nothing.
         mask = back * 5u > kLiveGIBins * 2u ? 0u : roomed;
