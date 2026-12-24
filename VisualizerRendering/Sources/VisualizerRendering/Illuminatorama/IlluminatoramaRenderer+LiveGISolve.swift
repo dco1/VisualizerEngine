@@ -64,9 +64,11 @@ extension IlluminatoramaRenderer {
     nonisolated(unsafe) public static var liveGISolveLeftOut = 0
     /// Indoors a clear coat reflects the solved grid's room, as its base layer does; off ⇒ the outdoor sky (Daydream DH-1994).
     nonisolated(unsafe) public static var liveGICoatReflectsRoom = true
-    /// The rays a probe sends through the openings stand on Fibonacci lattices, most of them in the two largest openings
-    /// (n = 3, 4, 5 ⇒ 36, 63, 97 rays), instead of an n × n grid in each of four (Daydream DH-1993).
+    /// The rays a probe sends through the openings stand on Fibonacci lattices, most of them in the largest of eight openings
+    /// (n = 3, 4, 5, 6 ⇒ 36, 63, 100, 144 rays; 16 the reference), instead of an n × n grid in each of four (Daydream DH-1993).
     nonisolated(unsafe) public static var liveGIApertureFibonacci = true
+    /// Each probe reads its neighbours' opening samples beside its own (Daydream DH-1996). Off is the A/B control.
+    nonisolated(unsafe) public static var liveGIShareOpenings = true
     /// **Every opening the house has onto the outdoors** — a window, a glazed door — as the rectangle the
     /// light comes through (`center`, `ex`, `ey`, emitting side into the room, `apertureOpacity` = 1 − the
     /// pane's transmittance, `isAperture` 1; colour unused). The one-frame solve samples the sky through
@@ -129,7 +131,7 @@ extension IlluminatoramaRenderer {
         let src = probes.contents().bindMemory(to: IlluminatoramaLiveGIProbe.self, capacity: count)
         let dst = list.contents().bindMemory(to: UInt32.self, capacity: count)
         var n = 0
-        for i in 0..<count where src[i].dirY.w.bitPattern != 0 {
+        for i in 0..<count where src[i].heat != 0 {
             dst[n] = UInt32(i)
             n += 1
         }
@@ -241,7 +243,7 @@ extension IlluminatoramaRenderer {
         }
         guard let results = ensure(&lgi.rayResults, live * per * 32, "Illuminatorama.liveGI.rays"),
               let hits = ensure(&lgi.hits, live * H * 32, "Illuminatorama.liveGI.hits"),
-              let picks = ensure(&lgi.aperturePicks, live * 4 * 4, "Illuminatorama.liveGI.aperturePicks"),
+              let picks = ensure(&lgi.aperturePicks, live * 8 * 4, "Illuminatorama.liveGI.aperturePicks"),
               let lit = ensure(&lgi.litPoints, litCount * 48, "Illuminatorama.liveGI.litPoints"),
               let scratch = lgi.scratchProbes, let base = lgi.baseParts else { return }
 
@@ -257,7 +259,7 @@ extension IlluminatoramaRenderer {
         u.points = SIMD4(UInt32(litCount), UInt32(lgi.sunSide), UInt32(sunRays), 0)
         let texturing = glassHitTexturingEnabled && rts.rtObjUVBuffer != nil && rts.rtObjUVCount > 0
         u.masks = SIMD4(interiorLayerMask, Self.rtTransportRayMask, texturing ? 1 : 0, UInt32(rts.rtObjUVCount))
-        u.misc = SIMD4(diffuseRoughnessEnabled ? 1 : 0, Self.liveGIApertureFibonacci ? 1 : 0, Float(count), Float(Self.liveGISolveLeftOut))
+        u.misc = SIMD4(diffuseRoughnessEnabled ? 1 : 0, Self.liveGIApertureFibonacci ? (Self.liveGIShareOpenings ? 2 : 1) : 0, Float(count), Float(Self.liveGISolveLeftOut))
 
         guard let enc = timedComputeEncoder(cb, "liveGI") else { return }
         enc.label = "Illuminatorama.liveGI.solve"

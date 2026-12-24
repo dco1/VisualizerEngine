@@ -4,9 +4,14 @@
 // What a probe holds: the light that reaches its point after at least ONE bounce off the room — never
 // the sky or a lamp seen directly (the deferred pass already lights a pixel with its sun, its lamps and
 // its window apertures; adding them again here would count them twice). As a function of direction it
-// is kept to first order: the mean over the sphere, and the mean weighted by the direction's x, y, z.
-// With L(ω) ≈ a + b·ω (a = mean L, b = 3·mean(L ω)) the cosine-weighted hemisphere integral about a
-// normal n is  (1/π)∫ L max(0, n·ω) dω = a + (2/3) b·n = mean + 2·(dir · n).
+// is kept as what SIX FACINGS receive: E/π on a surface facing +x, −x, +y, −y, +z, −z, each the whole
+// cosine-weighted hemisphere, so a wall, a floor or a ceiling reads its answer exactly. A normal between axes
+// takes the three it leans toward, weighted by its squared components (they sum to one: even light stays even).
+//
+// It was the sphere's mean and one direction (first order) until Daydream DH-1996. That form cannot say "bright
+// behind, dark in front": beside a sun patch it dipped under zero, a floor of 15 % of the mean stood in, and the
+// mean there is the patch itself — a wall glowed round its own sun patch with light lying in its own plane, and
+// soft bands stood where the floor took over. More rays never touched it.
 //
 // Leaks: a grid knows nothing of walls. Two tests keep a probe's light on its own side of one —
 //   • the probe's ROOM MASK (the light-layer bits of the surfaces it sees most) must meet the
@@ -22,11 +27,19 @@ using namespace metal;
 
 /// One probe. Mirror of Swift `IlluminatoramaLiveGIProbe` (64 bytes).
 struct LiveGIProbe {
-    float4 mean;   // rgb = mean interreflected radiance over the sphere; w = the room mask (a bit-cast uint)
-    float4 dirX;   // rgb = mean(L · ω.x); w = updates folded in (0 ⇒ never traced)
-    float4 dirY;   // rgb = mean(L · ω.y); w = the update's sun heat per direction cell (a bit-cast uint)
-    float4 dirZ;   // rgb = mean(L · ω.z); w = updates of the sun's share folded in
+    half4 face[6];      // rgb = E/π received by a surface facing +x, −x, +y, −y, +z, −z
+    uint  room;         // the room mask (light-layer bits); 0 ⇒ buried, outdoors, or none: lights nothing
+    uint  heat;         // the update: sun heat per direction cell; the one-frame solve: the census's own room mask
+    float updates;      // updates folded in (0 ⇒ never traced)
+    float sunUpdates;   // updates of the sun's share folded in
 };
+
+/// What `p` says a surface facing `D` receives.
+static inline float3 liveGIProbeToward(const device LiveGIProbe& p, float3 D) {
+    float3 d2 = D * D;
+    return float3(p.face[D.x >= 0.0 ? 0 : 1].xyz) * d2.x + float3(p.face[D.y >= 0.0 ? 2 : 3].xyz) * d2.y
+         + float3(p.face[D.z >= 0.0 ? 4 : 5].xyz) * d2.z;
+}
 
 /// The grid. Mirror of Swift `IlluminatoramaLiveGIGrid` (48 bytes).
 struct LiveGIGrid {
@@ -80,9 +93,9 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
         float w = tw.x * tw.y * tw.z;
         if (w <= 1e-5) continue;
         float ahead = dot(float3(c) - q, N);                              // in grid cells
-        LiveGIProbe p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
-        if (p.dirX.w < g.params.y                                         // not traced enough yet
-            || (as_type<uint>(p.mean.w) & layerBits) == 0u) {             // another room's, or buried
+        const device LiveGIProbe& p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
+        if (p.updates < g.params.y                                         // not traced enough yet
+            || (p.room & layerBits) == 0u) {             // another room's, or buried
             if (ahead < kLiveGILevelBand) unanswerable += w;
             continue;
         }
@@ -97,11 +110,7 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
         float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
         if (accept <= 0.0) { unanswerable += w; continue; }
         float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
-        float3 e = p.mean.xyz + 2.0 * (p.dirX.xyz * D.x + p.dirY.xyz * D.y + p.dirZ.xyz * D.z);
-        // First-order ringing: opposite a strong source the fit dips under zero; no light is negative,
-        // and a surface never gets less than a share of the probe's mean.
-        e = max(e, p.mean.xyz * 0.15);
-        sum += e * (w * facing);
+        sum += liveGIProbeToward(p, D) * (w * facing);
         wSum += w * facing;
         support += w * accept;
     }
@@ -136,20 +145,16 @@ static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, Li
         float w = tw.x * tw.y * tw.z;
         if (w <= 1e-5) continue;
         float ahead = dot(float3(c) - q, N);
-        LiveGIProbe p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
-        if (p.dirX.w < g.params.y || (as_type<uint>(p.mean.w) & layerBits) == 0u) {
+        const device LiveGIProbe& p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
+        if (p.updates < g.params.y || (p.room & layerBits) == 0u) {
             if (ahead < kLiveGILevelBand) unanswerable += w;
             continue;
         }
         float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
         if (accept <= 0.0) { unanswerable += w; continue; }
         float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
-        float3 e1 = p.mean.xyz + 2.0 * (p.dirX.xyz * D1.x + p.dirY.xyz * D1.y + p.dirZ.xyz * D1.z);
-        float3 e2 = p.mean.xyz + 2.0 * (p.dirX.xyz * D2.x + p.dirY.xyz * D2.y + p.dirZ.xyz * D2.z);
-        e1 = max(e1, p.mean.xyz * 0.15);
-        e2 = max(e2, p.mean.xyz * 0.15);
-        sum1 += e1 * (w * facing);
-        sum2 += e2 * (w * facing);
+        sum1 += liveGIProbeToward(p, D1) * (w * facing);
+        sum2 += liveGIProbeToward(p, D2) * (w * facing);
         wSum += w * facing;
         support += w * accept;
     }

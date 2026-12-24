@@ -20,20 +20,25 @@ import simd
 
 /// Mirror of `LiveGIProbe` (IlluminatoramaLiveGI.h).
 public struct IlluminatoramaLiveGIProbe {
-    public var mean: SIMD4<Float> = .zero   // rgb mean radiance; w = room mask (bit-cast)
-    public var dirX: SIMD4<Float> = .zero   // rgb mean(L·ω.x); w = updates
-    public var dirY: SIMD4<Float> = .zero   // w = sun heat per direction cell (bit-cast)
-    public var dirZ: SIMD4<Float> = .zero   // w = updates of the sun's share
+    /// rgb = E/π received by a surface facing +x, −x, +y, −y, +z, −z.
+    public var faces: (SIMD4<Float16>, SIMD4<Float16>, SIMD4<Float16>, SIMD4<Float16>, SIMD4<Float16>, SIMD4<Float16>)
+        = (.zero, .zero, .zero, .zero, .zero, .zero)
+    public var roomMask: UInt32 = 0
+    /// The update: sun heat per direction cell. The one-frame solve: the census's own room mask.
+    var heat: UInt32 = 0
+    var updateCount: Float = 0
+    var sunUpdateCount: Float = 0
     /// Direction cells (of 16) the update is aiming extra rays at.
-    public var hotCells: Int { (0..<16).filter { (dirY.w.bitPattern >> (2 * UInt32($0))) & 3 != 0 }.count }
-    public var roomMask: UInt32 { mean.w.bitPattern }
-    public var updates: Int { Int(dirX.w) }
-    /// E/π on a surface facing `n` — the shader's evaluation.
+    public var hotCells: Int { (0..<16).filter { (heat >> (2 * UInt32($0))) & 3 != 0 }.count }
+    public var updates: Int { Int(updateCount) }
+    public var sunUpdates: Int { Int(sunUpdateCount) }
+    /// E/π on a surface facing `n` — the shader's evaluation (`liveGIProbeToward`).
     public func light(facing n: SIMD3<Float>) -> SIMD3<Float> {
-        let m = SIMD3(mean.x, mean.y, mean.z)
-        let e = m + 2 * (SIMD3(dirX.x, dirX.y, dirX.z) * n.x + SIMD3(dirY.x, dirY.y, dirY.z) * n.y
-                         + SIMD3(dirZ.x, dirZ.y, dirZ.z) * n.z)
-        return simd_max(e, m * 0.15)
+        func rgb(_ f: SIMD4<Float16>) -> SIMD3<Float> { SIMD3(Float(f.x), Float(f.y), Float(f.z)) }
+        let x: SIMD3<Float> = rgb(n.x >= 0 ? faces.0 : faces.1) * (n.x * n.x)
+        let y: SIMD3<Float> = rgb(n.y >= 0 ? faces.2 : faces.3) * (n.y * n.y)
+        let z: SIMD3<Float> = rgb(n.z >= 0 ? faces.4 : faces.5) * (n.z * n.z)
+        return x + y + z
     }
 }
 
@@ -477,7 +482,7 @@ extension IlluminatoramaRenderer {
         let src = probes.contents().bindMemory(to: IlluminatoramaLiveGIProbe.self, capacity: count)
         let dst = list.contents().bindMemory(to: UInt32.self, capacity: count)
         var n = 0
-        for i in 0..<count where lgi.census || src[i].dirX.w < 0.5 || src[i].mean.w.bitPattern != 0 {
+        for i in 0..<count where lgi.census || src[i].updateCount < 0.5 || src[i].roomMask != 0 {
             dst[n] = UInt32(i)
             n += 1
         }
