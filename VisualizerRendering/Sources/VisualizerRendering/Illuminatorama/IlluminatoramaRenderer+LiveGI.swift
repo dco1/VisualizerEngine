@@ -32,6 +32,8 @@ public struct IlluminatoramaLiveGIProbe {
     public var hotCells: Int { (0..<16).filter { (heat >> (2 * UInt32($0))) & 3 != 0 }.count }
     public var updates: Int { Int(updateCount) }
     public var sunUpdates: Int { Int(sunUpdateCount) }
+    /// It stands in the open air, in no room (the one-frame solve, Daydream DH-2000).
+    public var isOutdoors: Bool { sunUpdateCount < 0 }
     /// E/π on a surface facing `n` — the shader's evaluation (`liveGIProbeToward`).
     public func light(facing n: SIMD3<Float>) -> SIMD3<Float> {
         func rgb(_ f: SIMD4<Float16>) -> SIMD3<Float> { SIMD3(Float(f.x), Float(f.y), Float(f.z)) }
@@ -336,9 +338,21 @@ extension IlluminatoramaRenderer {
             let lo = ((box.min - off) / s).rounded(.down) * s + off, hi = ((box.max - off) / s).rounded(.up) * s + off
             box.min = SIMD3(lo.x, box.min.y, lo.z)
             box.max = SIMD3(hi.x, box.max.y, hi.z)
+            // DH-2000 — out over the yard, on the same lattice (whole PAIRS of steps: outdoors every other point is
+            // solved, and which ones may not change with a wall). The rooms come first: never at the price of their spacing.
+            var reach: Float = Self.liveGIOutdoors ? Self.liveGIOutdoorReach : 0
+            while reach > 0 {
+                let a = ((lo - off - reach) / (2 * s)).rounded(.down) * 2 * s + off, b = ((hi - off + reach) / (2 * s)).rounded(.up) * 2 * s + off
+                let top = box.max.y + min(reach, 1.5), n = (SIMD3(b.x, top, b.z) - SIMD3(a.x, box.min.y, a.z)) / s
+                if (n.x.rounded(.up) + 1) * (n.y.rounded(.up) + 1) * (n.z.rounded(.up) + 1) <= Float(lgi.maxProbes) {
+                    box.min = SIMD3(a.x, box.min.y, a.z); box.max = SIMD3(b.x, top, b.z)
+                    break
+                }
+                reach -= 1
+            }
         }
         let key: [Float] = [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z,
-                            lgi.spacing, Float(lgi.maxProbes)]
+                            lgi.spacing, Float(lgi.maxProbes), Self.liveGIOutdoors ? 1 : 0]
         if key != lgi.gridKey || lgi.probes == nil {
             let carried = liveGICarriedAnswer()
             let extent = simd_max(box.max - box.min, SIMD3<Float>(repeating: 0.01))
@@ -368,7 +382,7 @@ extension IlluminatoramaRenderer {
         }
         // The one-frame mode is read only once it has an answer: until then the frame is lit as if the grid were off.
         lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : 1
-        lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? 1 : 0, 0)
+        lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? (Self.liveGIOutdoors ? 2 : 1) : 0, 0)
     }
 
     /// The lighting kernel's two live-GI bindings (buffers 14, 15) — the grid, or a dead stand-in.

@@ -69,6 +69,11 @@ extension IlluminatoramaRenderer {
     nonisolated(unsafe) public static var liveGIApertureFibonacci = true
     /// Each probe reads its neighbours' opening samples beside its own (Daydream DH-1996). Off is the A/B control.
     nonisolated(unsafe) public static var liveGIShareOpenings = true
+    /// Daydream DH-2000 — the grid lights the OPEN AIR inside its box too (a courtyard, a deck under the eaves): the sky
+    /// the house leaves open, and the bounce off its walls. `false` ⇒ outdoor surfaces see the whole open sky, as before.
+    nonisolated(unsafe) public static var liveGIOutdoors = true
+    /// How far past the host's box the grid then reaches, in plan and above (metres); less where the probe cap is near.
+    nonisolated(unsafe) public static var liveGIOutdoorReach: Float = 3
     /// **Every opening the house has onto the outdoors** — a window, a glazed door — as the rectangle the
     /// light comes through (`center`, `ex`, `ey`, emitting side into the room, `apertureOpacity` = 1 − the
     /// pane's transmittance, `isAperture` 1; colour unused). The one-frame solve samples the sky through
@@ -131,7 +136,10 @@ extension IlluminatoramaRenderer {
         let src = probes.contents().bindMemory(to: IlluminatoramaLiveGIProbe.self, capacity: count)
         let dst = list.contents().bindMemory(to: UInt32.self, capacity: count)
         var n = 0
-        for i in 0..<count where src[i].heat != 0 {
+        // Out of doors every other point (`kLiveGIOutdoorStep`), and one left out answers nothing.
+        let d = lgi.status.dims
+        func solvedOutdoors(_ i: Int) -> Bool { (i % d.x) % 2 == 0 && (i / d.x % d.y) % 2 == 0 && (i / (d.x * d.y)) % 2 == 0 }
+        for i in 0..<count where src[i].heat != 0 || (src[i].sunUpdateCount < 0 && solvedOutdoors(i)) {
             dst[n] = UInt32(i)
             n += 1
         }

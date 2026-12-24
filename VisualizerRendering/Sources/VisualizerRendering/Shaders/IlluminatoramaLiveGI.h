@@ -31,7 +31,7 @@ struct LiveGIProbe {
     uint  room;         // the room mask (light-layer bits); 0 ⇒ buried, outdoors, or none: lights nothing
     uint  heat;         // the update: sun heat per direction cell; the one-frame solve: the census's own room mask
     float updates;      // updates folded in (0 ⇒ never traced)
-    float sunUpdates;   // updates of the sun's share folded in
+    float sunUpdates;   // updates of the sun's share folded in; the one-frame solve: < 0 ⇒ this point stands in the OPEN AIR (`room` 0)
 };
 
 /// What `p` says a surface facing `D` receives.
@@ -45,7 +45,7 @@ static inline float3 liveGIProbeToward(const device LiveGIProbe& p, float3 D) {
 struct LiveGIGrid {
     float4 originSpacing;   // xyz = world position of probe (0,0,0); w = metres between probes
     uint4  dimsEnabled;     // xyz = probes per axis; w = 1 when the grid is live (0 ⇒ never read)
-    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842); w = 1 ⇒ a clear coat reflects the grid too (DH-1994)
+    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z ≥ 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842), 2 ⇒ and lights the open air round the house (DH-2000); w = 1 ⇒ a clear coat reflects the grid too (DH-1994)
 };
 
 /// How far behind a surface's plane (in grid cells) a probe corner fades out of its lookup. The room mask,
@@ -160,6 +160,62 @@ static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, Li
     }
     if (wSum <= 1e-5) { *toward2 = float4(0.0); return float4(0.0); }
     float a = saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0);
+    *toward2 = float4(sum2 / wSum, a);
+    return float4(sum1 / wSum, a);
+}
+
+/// Out of doors only every other point of the lattice is solved (a metre apart): the sky a house leaves open changes
+/// over metres, and there is far more yard than room.
+constant int kLiveGIOutdoorStep = 2;
+/// How far past the grid's edge its outermost open-air points still speak for the ground (metres), fading to the open sky.
+constant float kLiveGIOutdoorFade = 8.0;
+
+/// Daydream DH-2000 — the same lookup OUT OF DOORS, through the points the census found in the open air: what arrives
+/// at `P` from the sky the house and the trees leave open, and off the walls and paving round it — everything but the
+/// direct sun. rgb as E/π toward `D1` (`*toward2`: toward `D2`), a = how much of the answer to use. Ground beyond the
+/// grid reads its nearest edge, fading out; ground lower than the first row reads that row.
+static inline float4 liveGISampleOutdoorPair(const device LiveGIProbe* probes, LiveGIGrid g,
+                                             float3 P, float3 N, float3 D1, float3 D2, thread float4 *toward2)
+{
+    *toward2 = float4(0.0);
+    int3 dims = int3(g.dimsEnabled.xyz);
+    float spacing = g.originSpacing.w, coarse = float(kLiveGIOutdoorStep);
+    float3 q = (P - g.originSpacing.xyz) / spacing + N * kLiveGILevelBand;
+    float3 top = float3((dims - 1) / kLiveGIOutdoorStep * kLiveGIOutdoorStep);       // the last solved point on each axis
+    float2 past = max(max(-q.xz, q.xz - top.xz), 0.0) * spacing;
+    float use = saturate(1.0 - length(past) / kLiveGIOutdoorFade)
+              * saturate((top.y - q.y) / coarse + 1.0) * saturate(2.0 + 0.5 * q.y * spacing);
+    if (use <= 0.0) return float4(0.0);
+    use = use * use * (3.0 - 2.0 * use);
+    float3 at = clamp(q, float3(0.0), top);
+    float3 f = floor(at / coarse), t = at / coarse - f;
+    int3 base = int3(f) * kLiveGIOutdoorStep;
+    float3 from = float3(at.x, q.y, at.z);
+    float3 sum1 = float3(0.0), sum2 = float3(0.0);
+    float wSum = 0.0, support = 0.0, unanswerable = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        int3 o = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+        float3 tw = mix(1.0 - t, t, float3(o));
+        float w = tw.x * tw.y * tw.z;
+        if (w <= 1e-5) continue;
+        int3 c = base + o * kLiveGIOutdoorStep;
+        if (any(c >= dims)) continue;
+        float ahead = dot(float3(c) - from, N) / coarse;
+        const device LiveGIProbe& p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
+        if (p.updates < g.params.y || p.sunUpdates >= 0.0) {
+            if (ahead < kLiveGILevelBand) unanswerable += w;
+            continue;
+        }
+        float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
+        if (accept <= 0.0) { unanswerable += w; continue; }
+        float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
+        sum1 += liveGIProbeToward(p, D1) * (w * facing);
+        sum2 += liveGIProbeToward(p, D2) * (w * facing);
+        wSum += w * facing;
+        support += w * accept;
+    }
+    if (wSum <= 1e-5) return float4(0.0);
+    float a = saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0) * use;
     *toward2 = float4(sum2 / wSum, a);
     return float4(sum1 / wSum, a);
 }

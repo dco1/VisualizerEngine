@@ -662,6 +662,9 @@ static inline uint2 liveGIApertureLattice(uint n, uint m) {
     return uint2(count, step);
 }
 
+/// The sphere rays of a point in the open air (DH-2000). 32 save 3–4 ms a solve and leave the paving up to a quarter stop uneven.
+constant uint kLiveGIOpenAirRays = 64u;
+
 static inline uint liveGIPackAlbedo(float3 a) {
     uint3 q = uint3(saturate(a) * 1023.0 + 0.5);
     return q.x | (q.y << 10u) | (q.z << 20u);
@@ -699,6 +702,23 @@ static inline bool liveGIInARoom(const device LiveGIProbe* probes, LiveGIGrid g,
         if (probes[uint(i.x) + uint(dims.x) * (uint(i.y) + uint(dims.y) * uint(i.z))].heat != 0u) return true;
     }
     return false;
+}
+/// Does a surface near `X`, met by a probe in the OPEN AIR, belong to the outdoors? The nearer points decide: a wall's
+/// outer face has open-air points in front of it and room points a hand behind, and "any corner in a room"
+/// (`liveGIInARoom`) called every outer wall and the deck along it indoors — black, seen from the yard (DH-2000).
+static inline bool liveGIInTheOpen(const device LiveGIProbe* probes, LiveGIGrid g, float3 X) {
+    float3 c = (X - g.originSpacing.xyz) / g.originSpacing.w;
+    int3 dims = int3(g.dimsEnabled.xyz);
+    float3 f = floor(c), t = c - f;
+    float open = 0.0, roomed = 0.0;
+    for (int k = 0; k < 8; ++k) {
+        int3 o = int3(k & 1, (k >> 1) & 1, (k >> 2) & 1), i = int3(f) + o;
+        if (any(i < int3(0)) || any(i >= dims)) continue;
+        float3 tw = mix(1.0 - t, t, float3(o));
+        const device LiveGIProbe& p = probes[uint(i.x) + uint(dims.x) * (uint(i.y) + uint(dims.y) * uint(i.z))];
+        if (p.heat != 0u) roomed += tw.x * tw.y * tw.z; else if (p.sunUpdates < 0.0) open += tw.x * tw.y * tw.z;
+    }
+    return open >= roomed;
 }
 
 /// Distance along (o, d) to aperture `al`'s rectangle when the ray leaves its lit side through it, or −1
@@ -872,12 +892,15 @@ kernel void illumi_live_gi_solve_census(
     }
     LiveGIProbe p = probes[idx];
     uint was = p.heat;
-    if (mask == 0u || (was & mask) == 0u) {                           // out of a room, or into another: its light is not its own
+    // In the open air: in no room, buried in nothing, and the sky is in sight above (DH-2000).
+    bool open = u.grid.params.z > 1.5 && mask == 0u && back * 5u <= kLiveGIBins * 2u && skyAbove > 0u;
+    if (open ? p.sunUpdates >= 0.0 : (mask == 0u || (was & mask) == 0u)) {                           // out of a room, or into another: its light is not its own
         for (uint k = 0u; k < 6u; ++k) p.face[k] = half4(0.0h);
         p.updates = 0.0; p.sunUpdates = 0.0;
     }
     p.room = mask;
     p.heat = mask;
+    if (open) p.sunUpdates = -1.0; else if (p.sunUpdates < 0.0) { p.sunUpdates = 0.0; }
     probes[idx] = p;
 }
 
@@ -1042,6 +1065,7 @@ kernel void illumi_live_gi_solve_trace(
     if (tid >= u.counts.x * per) return;
     uint slot = tid / per, i = tid % per;
     uint idx = liveList[slot];
+    if (i >= min(H, kLiveGIOpenAirRays) && probes[idx].sunUpdates < 0.0) { results[tid].bits = 0u; return; }   // the open air looks through no window
     float3 P = liveGIProbePoint(u.grid, idx);
     uint seed = pcgHash(idx * 0x9E3779B9u ^ ((i + 1u) * 0x85EBCA6Bu));
 
@@ -1111,6 +1135,7 @@ kernel void illumi_live_gi_solve_trace(
     hits[slot * H + i] = hit;
     float3 d = liveGISolveDirection(i);
     ry.direction = d; ry.max_distance = u.skyAmbient.w;
+    bool inTheOpen = probes[idx].sunUpdates < 0.0;                    // this probe stands outside (DH-2000)
     auto res = isect.intersect(ry, accel, u.masks.y);
     // WHERE A RAY ENDS decides what it brings back, and "outdoors" is a place, not a kind of surface:
     //   • the sky, or a surface standing where no room is (the yard, a balcony open to the sky — whatever
@@ -1128,13 +1153,14 @@ kernel void illumi_live_gi_solve_trace(
         if (dot(hitN, d) > 0.0) { out.bits = kLiveGIBackFace; results[tid] = out; return; }   // the inside of a solid
         bits = secondaryLayerBits(iid, insts);
         bits = bits == 0xFFFFFFFFu ? 0u : (bits & u.masks.x);
-        outdoors = !liveGIInARoom(probes, u.grid, P + d * res.distance + hitN * (0.6 * u.grid.originSpacing.w));
+        float3 beside = P + d * res.distance + hitN * (0.6 * u.grid.originSpacing.w);
+        outdoors = inTheOpen ? liveGIInTheOpen(probes, u.grid, beside) : !liveGIInARoom(probes, u.grid, beside);
         if (!outdoors && bits == 0u) { results[tid] = out; return; }
     }
     if (outdoors) {
         float tHit = missed ? INFINITY : res.distance;
         bool owned = false;                                           // an aimed-at aperture's samples cover that direction
-        for (uint m = 0u; m < kLiveGIAperturesPerProbe && !owned; ++m) {
+        for (uint m = 0u; m < kLiveGIAperturesPerProbe && !owned && !inTheOpen; ++m) {
             uint ap = picks[slot * kLiveGIAperturesPerProbe + m];
             if (ap >= u.counts.w) continue;
             float tc = liveGIApertureCrossing(areaLights[ap], P, d);
@@ -1142,7 +1168,7 @@ kernel void illumi_live_gi_solve_trace(
         }
         out.sky = missed ? 1u : 0u;
         if (!owned && (uint(u.misc.w) & 1u) == 0u) out.rest = liveGIOutdoor(isect, accel, res, P, d, u, sc, sky, irrCube, albedoAtlas, seed)
-                                                                * liveGIUnaimedShare(areaLights, u.counts.w, P, d, tHit, H);
+                                                                * (inTheOpen ? 1.0 : liveGIUnaimedShare(areaLights, u.counts.w, P, d, tHit, H));
         results[tid] = out;
         return;
     }
@@ -1227,7 +1253,9 @@ kernel void illumi_live_gi_solve_gather(
     float3 P = liveGIProbePoint(u.grid, idx);
     LiveGIProbe old = probesIn[idx];
     uint roomed = old.heat;                          // the census's answer
-    float inv = 1.0 / float(H);
+    bool outside = old.sunUpdates < 0.0;                // …or the open air (DH-2000)
+    uint sphere = outside ? min(H, kLiveGIOpenAirRays) : H;
+    float inv = 1.0 / float(sphere);
     LiveGIFaces sum = liveGINoLight();
     uint mask;
 
@@ -1235,7 +1263,7 @@ kernel void illumi_live_gi_solve_gather(
         uint back = 0u;
         uint rayBits[kLiveGIMaxRays];
         for (uint i = 0u; i < kLiveGIMaxRays; ++i) rayBits[i] = 0u;
-        for (uint i = 0u; i < H; ++i) {
+        for (uint i = 0u; i < sphere; ++i) {
             LiveGIRay r = results[slot * per + i];
             if (r.bits == kLiveGIBackFace) { if (i < kLiveGIBins) back++; continue; }
             rayBits[i] = r.bits;
@@ -1257,7 +1285,7 @@ kernel void illumi_live_gi_solve_gather(
         for (uint m = 0u; m < kLiveGIAperturesPerProbe; ++m) {
             open[m] = liveGINoLight(); openW[m] = 0.0; mine[m] = picks[slot * kLiveGIAperturesPerProbe + m];
         }
-        for (uint k = 0u; k < 27u; ++k) {
+        for (uint k = 0u; k < 27u && !outside; ++k) {
             int3 o = int3(int(k % 3u), int((k / 3u) % 3u), int(k / 9u)) - 1;
             bool self = all(o == 0);
             if (!self && !share) continue;
@@ -1294,6 +1322,7 @@ kernel void illumi_live_gi_solve_gather(
         }
         // Buried since the census (a sofa set down on it): its rays strike back faces, and it lights nothing.
         mask = back * 5u > kLiveGIBins * 2u ? 0u : roomed;
+        if (back * 5u > kLiveGIBins * 2u) outside = false;
         float minD2 = 0.25 * u.grid.originSpacing.w * u.grid.originSpacing.w;
         for (uint v = 0u; v < u.points.x && mask != 0u; ++v) {
             LiveGILampPoint lp = litPoints[v];
@@ -1319,7 +1348,7 @@ kernel void illumi_live_gi_solve_gather(
         for (uint k = 0u; k < 6u; ++k) sum.face[k] = float3(b.face[k].xyz);
         LiveGIGrid g = u.grid;
         g.params.y = 0.5;
-        for (uint i = 0u; i < H && mask != 0u; ++i) {
+        for (uint i = 0u; i < sphere && (mask != 0u || outside); ++i) {
             LiveGIHit h = hits[slot * H + i];
             if (h.bits == 0u) continue;
             float4 gi = liveGISample(probesIn, g, float3(h.P), float3(h.N), h.bits);
@@ -1329,10 +1358,10 @@ kernel void illumi_live_gi_solve_gather(
         }
     }
     LiveGIProbe o;
-    for (uint k = 0u; k < 6u; ++k) o.face[k] = mask == 0u ? half4(0.0h) : liveGIPackFace(sum.face[k]);
+    for (uint k = 0u; k < 6u; ++k) o.face[k] = mask == 0u && !outside ? half4(0.0h) : liveGIPackFace(sum.face[k]);
     o.room = mask;
     o.heat = roomed;
     o.updates = 1024.0;                                               // solved: readable at once
-    o.sunUpdates = 0.0;
+    o.sunUpdates = outside ? -1.0 : 0.0;
     probesOut[idx] = o;
 }
