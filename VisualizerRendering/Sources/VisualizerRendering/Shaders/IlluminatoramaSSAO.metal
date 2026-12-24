@@ -175,6 +175,23 @@ static inline float gtaoRingFalloff(float dist, float nearRadius, float farRadiu
     return (1.0 - gtaoFalloff(dist, nearRadius)) * gtaoFalloff(dist, farRadius);
 }
 
+/// **An occluder the picture cannot resolve grounds nothing (Daydream DH-1997).** The ring asks how high a surface
+/// within `farRadius` stands. Seen edge-on from across a yard, a ceiling's nearest half metre is two or three pixels
+/// tall: one pixel of it spans a good part of the radius, so whether a tap finds the ceiling near or far is decided by
+/// where the joint's stair-step falls, and dark streaks hung under the joint, one per step. `footprint` is how much
+/// of the tapped surface one pixel covers along the view: its width at that distance over the slope it is seen at.
+/// The occluder fades as that passes a tenth of the radius, and is gone at a third. A leg or a cabinet faces the
+/// camera and keeps its full weight at any distance the ring is drawn at.
+/// The shaded surface is held to the same rule: a pixel of that ceiling has no one distance to the wall.
+static inline float gtaoRingResolved(float slope, float z, float pixelAngle, float farRadius) {
+    return 1.0 - smoothstep(0.1, 0.33, z * pixelAngle / (max(slope, 1e-3) * farRadius));
+}
+/// The slope a tapped surface is seen at, from the G-buffer's normal.
+static inline float gtaoSlopeAt(texture2d<half, access::read> gNormalRgh, float2 p, float3 P, float4x4 view) {
+    float3 N = octDecode(float2(gNormalRgh.read(uint2(p)).rg));
+    return abs(dot(normalize((view * float4(N, 0.0)).xyz), normalize(P)));
+}
+
 // The ring's march steps per side. Its taps are spread across the band beyond the near
 // kernel, so the pass costs 48 more half-res depth reads while the ring is on, and none off.
 constant uint kGtaoFarSteps = 4;
@@ -325,7 +342,9 @@ kernel void illumi_ssao(
     // `ssaoFarIntensity` scales — at both intensities 1.0 the result is the union's
     // visibility, exactly.
     float farRadius = frame.ssaoFarRadius;
-    bool  farOn = frame.ssaoFarIntensity > 0.0 && farRadius > radius;
+    float pixelAngle = 2.0 / (focalY * float(fullH));      // a pixel's width a metre away
+    float farStrength = farRadius > radius ? frame.ssaoFarIntensity * gtaoRingResolved(dot(Ngeo, V), -Pview.z, pixelAngle, farRadius) : 0.0;
+    bool  farOn = farStrength > 0.0;
     // The ring's disjointness is in WORLD distance (its falloff), not in screen offset, so it
     // marches the WHOLE screen extent out to `farRadius`. Starting it where the near kernel's
     // march ends looks equivalent and is not: the seat of a stool standing over a floor pixel
@@ -436,11 +455,15 @@ kernel void illumi_ssao(
                 if (gtaoTap(gDepth, float2(fullGid) + off, fdim, frame.invProjection, Pview, d, dist)) {
                     float fall = gtaoRingFalloff(dist, radius, farRadius) * gtaoPlaneWeight(d, Ngeo, dist)
                                  * gtaoRingHeightWeight(d, Ngeo);
+                    if (fall > 0.0) fall *= gtaoRingResolved(gtaoSlopeAt(gNormalRgh, float2(fullGid) + off, Pview + d, frame.view),
+                                                                -(Pview.z + d.z), pixelAngle, farRadius);
                     unionPos = max(unionPos, mix(-1.0, dot(d / dist, V), fall));
                 }
                 if (gtaoTap(gDepth, float2(fullGid) - off, fdim, frame.invProjection, Pview, d, dist)) {
                     float fall = gtaoRingFalloff(dist, radius, farRadius) * gtaoPlaneWeight(d, Ngeo, dist)
                                  * gtaoRingHeightWeight(d, Ngeo);
+                    if (fall > 0.0) fall *= gtaoRingResolved(gtaoSlopeAt(gNormalRgh, float2(fullGid) - off, Pview + d, frame.view),
+                                                                -(Pview.z + d.z), pixelAngle, farRadius);
                     unionNeg = max(unionNeg, mix(-1.0, dot(d / dist, V), fall));
                 }
             }
@@ -457,7 +480,7 @@ kernel void illumi_ssao(
         // ground furniture without the near kernel's crease getting any darker.
         float unionVis = clamp(unionVisibility / float(kGtaoSlices), 0.0, 1.0);
         float ring = visibility > 1e-4 ? clamp(unionVis / visibility, 0.0, 1.0) : 1.0;
-        ao *= 1.0 - (1.0 - ring) * frame.ssaoFarIntensity;
+        ao *= 1.0 - (1.0 - ring) * farStrength;
     }
     ao = clamp(ao, 0.0, 1.0);
     outAO.write(half4(half(ao)), gid);

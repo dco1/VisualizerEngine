@@ -791,6 +791,30 @@ static inline float liveGIUnaimedShare(const device RTAreaLight* areaLights, uin
     return share;
 }
 
+/// A ray has met the FRONT of something at `t`: was it on its way out through the inside of ANOTHER solid's face, at
+/// that same spot? A picture hangs with its back flat on the wall, so from inside the wall the two are one distance
+/// away and either may be the hit; when the picture's won, the points in the wall behind it read as standing in the
+/// room, and being shut in there they put a dark rectangle on the wall around the picture — in some launches and not
+/// in others (Daydream DH-1999). Culling tells the two apart; both senses are asked, for a mirrored instance.
+/// Flush means touching AND parallel: one leaf of a houseplant behind another is neither, and the air among the
+/// leaves is the room's.
+static inline bool liveGIInsideFaceAt(instance_acceleration_structure accel, const device RTInstanceData* insts,
+                                      const device float4* objNormal, float3 o, float3 d, float t, float3 N, uint iid, uint rayMask) {
+    ray ry;
+    float reach = 0.0015 / max(abs(dot(N, d)), 0.05);                 // a millimetre and a half either side, across the face
+    ry.origin = o + d * max(t - reach, 0.0); ry.direction = d;
+    ry.min_distance = 0.0; ry.max_distance = 2.0 * reach;
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.accept_any_intersection(false);
+    for (uint k = 0u; k < 2u; ++k) {
+        isect.set_triangle_cull_mode(k == 0u ? triangle_cull_mode::front : triangle_cull_mode::back);
+        auto res = isect.intersect(ry, accel, rayMask);
+        if (res.type == intersection_type::triangle && res.instance_id != iid
+            && dot(hitWorldNormal(res.instance_id, res.primitive_id, insts, objNormal), N) < -0.9995) return true;
+    }
+    return false;
+}
+
 /// THE CENSUS — one thread per probe of the whole grid, when the rooms themselves may have changed: which
 /// room a probe stands in (its sixteen centre rays vote), or none. Writes the masks only.
 ///
@@ -828,7 +852,8 @@ kernel void illumi_live_gi_solve_census(
             continue;
         }
         float3 N = hitWorldNormal(res.instance_id, res.primitive_id, insts, objNormal);
-        if (dot(N, ry.direction) > 0.0) { back++; continue; }
+        if (dot(N, ry.direction) > 0.0
+            || liveGIInsideFaceAt(accel, insts, objNormal, P, ry.direction, res.distance, N, res.instance_id, u.masks.y)) { back++; continue; }
         uint bits = secondaryLayerBits(res.instance_id, insts);
         if (bits == 0xFFFFFFFFu || (bits & u.masks.x) == 0u) {
             if (liveGILeavesByAnOpening(areaLights, u.counts.w, P, ry.direction, res.distance)) continue;
