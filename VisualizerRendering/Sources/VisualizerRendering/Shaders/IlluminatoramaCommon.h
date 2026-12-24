@@ -64,6 +64,9 @@ using namespace metal;
 // DH-1961 — the lighting pass leaves the diffuse hand-off (`diffSkyInComposite`) out of the frame; the traced
 // pass adds it back where it does not replace it (`kPathFlagDiffSkyLeftOut`). The export's path lane only.
 #define kFrameFlagDiffSkyLeftOut 1048576u
+/// Daydream DH-1984 (`IlluminatoramaRenderer.normalFootprintShading`): a surface that turns within one pixel is
+/// shaded for the average of the turn (`IlluminatoramaNormalFootprint.h`). A lane with no history only.
+#define kFrameFlagNormalFootprint 2097152u
 /// `material.r` < −0.5 marks `material.gb` as `octEncode(smooth normal)` in place of a grain direction (written only
 /// for a coated, ungrained, opaque pixel under `kFrameFlagCoatTraced`; every `.r` reader saturates it to 0).
 static inline bool illumiMaterialHasCoatNormal(half4 m) { return m.r < -0.5h; }

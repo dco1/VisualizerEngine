@@ -42,6 +42,10 @@ final class LightBufferState {
 // MARK: - Code moved out of the main renderer file
 
 extension IlluminatoramaRenderer {
+    /// Shade a surface that turns within one pixel (a softened edge across a room) for the average of the turn
+    /// (Daydream DH-1984, IlluminatoramaNormalFootprint.h). For a lane with no history; off by default.
+    nonisolated(unsafe) public static var normalFootprintShading = false
+
     func uploadFrameUniforms() {
         advancePostFXEasing()
         let view = camera.viewMatrix
@@ -175,6 +179,7 @@ extension IlluminatoramaRenderer {
         // it over (`kFrameFlagPathOwnsIndirect`).
         if rtPathTracedGI && diffSkyHandoffActive { u.shadowEnabled |= 2 }
         if diffSkyLeftOutThisFrame { u.shadowEnabled |= 1048576 }   // DH-1961 — `kFrameFlagDiffSkyLeftOut`
+        if Self.normalFootprintShading { u.shadowEnabled |= 2097152 }   // DH-1984 — `kFrameFlagNormalFootprint`
         // DH-1320 — the one-bounce lane's hand-off of the host's room-fill stand-ins (bits 16/32/64).
         if !rtPathTracedGI && rtGIReplacesDiffuseSky && diffSkyHandoffActive {
             u.shadowEnabled |= (rtGIOwnsRoomFill.rawValue & 7) << 4

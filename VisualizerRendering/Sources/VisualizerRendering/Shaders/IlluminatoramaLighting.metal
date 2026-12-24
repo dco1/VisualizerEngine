@@ -7,6 +7,7 @@
 #include "IlluminatoramaApertureGrid.h"
 #include "IlluminatoramaSpotProfile.h"
 #include "IlluminatoramaCommon.h"
+#include "IlluminatoramaNormalFootprint.h"
 #include "IlluminatoramaLightTiles.h"
 #include "IlluminatoramaCloudShadow.h"
 #include "IlluminatoramaAOV.h"
@@ -1770,6 +1771,11 @@ kernel void illumi_lighting(
         N = (length(vp) > 1e-3) ? normalize(vp) : N;
     }
 
+    // Daydream DH-1984 — not foliage (a leaf's neighbours are other leaves) and not a fibre (its normal is the view's).
+    float envNdotV = saturate(dot(N, V));
+    if ((frameFlags & kFrameFlagNormalFootprint) != 0u && nrH.a > 0.5h && !isHair)
+        envNdotV = footprintReflectionNdotV(gNormalRgh, gDepth, gid, w, h, depth, N, V);
+
     // ── DH-1014 — the layered BSDF's per-pixel energy terms (IlluminatoramaBSDF.h) ──────────
     // One DFG LUT read at (N·V, roughness) buys every light's multiple-scattering factor and the
     // diffuse base's share; cloth reads its sheen albedo at (N·V, sheenRoughness). Host-gated:
@@ -1805,7 +1811,7 @@ kernel void illumi_lighting(
     le.filmOn = filmOn; le.filmTint = filmTint;
     if (layeredMS || layeredSheen) {
         constexpr sampler leSampler(filter::linear, address::clamp_to_edge);
-        float leNdotV = saturate(dot(N, V));
+        float leNdotV = envNdotV;
         float4 leLUT = float4(dfgLUT.sample(leSampler, float2(leNdotV, roughness)));
         float  leSheenA = (layeredSheen && sheenStrength > 0.0)
                         ? float(dfgLUT.sample(leSampler, float2(leNdotV, sheenRoughness)).a) : 0.0;
@@ -1828,7 +1834,7 @@ kernel void illumi_lighting(
     // DH-1299); its roughness the instance's own on every lane (the Phase-7 kernel used 0.08 live).
     if (layeredCoat && ccW > 0.001) {
         constexpr sampler ccLutSampler(filter::linear, address::clamp_to_edge);
-        float4 lutC = float4(dfgLUT.sample(ccLutSampler, float2(saturate(dot(N, V)), ccR)));
+        float4 lutC = float4(dfgLUT.sample(ccLutSampler, float2(envNdotV, ccR)));
         // DH-1298 — the coat's own IOR, its colour, and the base's darkening under it.
         le = layeredWithCoat(le, ccW, ccR, illumiCoatF0(ml), lutC, illumiCoatColor(ml),
                              illumiCoatDarkening(ml, albedo, ccW));
@@ -2492,7 +2498,7 @@ kernel void illumi_lighting(
         constexpr sampler cubeSampler(filter::linear, mip_filter::linear);
 
         float3 F0 = layeredBaseF0(le, albedo, metallic);   // DH-1300
-        float NdotV = saturate(dot(N, V));
+        float NdotV = envNdotV;
         float3 F  = fresnelSchlickRoughness(NdotV, F0, roughness);
         float3 kD = (1.0 - F) * (1.0 - metallic);
         // DH-1014 — the diffuse base gets what the specular layer (multiple scattering
@@ -2937,7 +2943,7 @@ kernel void illumi_lighting(
             float  mips = float(max(frame.iblPrefilteredMipCount, 1u));
             float3 env  = float3(prefilteredCube.sample(ccSampler, Rcc,
                                                         level(ccRough * (mips - 1.0))).rgb);
-            float  Fcc  = ccF0 + (1.0 - ccF0) * pow(1.0 - ccNdotV, 5.0);
+            float  Fcc  = ccF0 + (1.0 - ccF0) * pow(1.0 - envNdotV, 5.0);
             // Interior separation: a lacquered interior floor's clearcoat environment
             // reflection is the same open-top skylight the diffuse IBL is — dim it by
             // the same factor (×1.0 no-op when the feature is off).
