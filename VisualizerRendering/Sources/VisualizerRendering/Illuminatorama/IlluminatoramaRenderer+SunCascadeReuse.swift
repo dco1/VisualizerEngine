@@ -70,6 +70,7 @@ extension IlluminatoramaRenderer {
         var excludedKinds: Set<MeshKind>
         var hiddenKinds: Set<MeshKind>
         var fieldSink: Float
+        var octaNearestFrame: Bool
         var map: ObjectIdentifier?
     }
 
@@ -82,6 +83,7 @@ extension IlluminatoramaRenderer {
                          excludedKinds: directionalShadowExcludedKinds,
                          hiddenKinds: cameraHiddenKinds,
                          fieldSink: fieldSinkProgress,
+                         octaNearestFrame: Self.octaSunShadowNearestFrame,
                          map: shd.shadowMap.map { ObjectIdentifier($0) })
     }
 

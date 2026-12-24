@@ -1333,6 +1333,8 @@ extension IlluminatoramaRenderer {
             enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             if stage != .octa { stage = .octa; enc.setRenderPipelineState(op) }
             Self.bindOctaImpostor(oi, enc)
+            var nearest: UInt32 = Self.octaSunShadowNearestFrame ? 1 : 0   // DH-1989
+            enc.setVertexBytes(&nearest, length: 4, index: 13)
             return
         }
         var want = ShadowStage.full

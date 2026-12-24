@@ -217,7 +217,8 @@ vertex OctaShadowOut illumi_octa_shadow_vs(uint vid [[vertex_id]], uint iid [[in
                                            const device Instance* instances [[buffer(2)]],
                                            constant float4x4& lightVP [[buffer(3)]],
                                            constant OctaImpostorParams& P [[buffer(11)]],
-                                           const device float2* polygons [[buffer(12)]]) {
+                                           const device float2* polygons [[buffer(12)]],
+                                           constant uint& nearestFrame [[buffer(13)]]) {
     Instance inst = instances[iid];
     float4x4 inv = octaAffineInverse(inst.modelMatrix);
     float3 eye = 0, travel = float3(0, -1, 0);
@@ -230,7 +231,10 @@ vertex OctaShadowOut illumi_octa_shadow_vs(uint vid [[vertex_id]], uint iid [[in
     OctaShadowOut o;
     o.position = lightVP * (inst.modelMatrix * float4(p, 1));
     o.objPos = p; o.objLight = objLight; o.objDir = objDir; o.persp = persp ? 1u : 0u;
-    o.ids = bl.ids; o.w = bl.w;
+    // DH-1989 — on a live canvas the sun's maps take the frame nearest the light alone. Blending three keeps a
+    // crown from popping as the CAMERA goes round it; the sun does not go round it, and the blend ran for
+    // every texel a card covers.
+    o.ids = bl.ids; o.w = nearestFrame != 0u && !persp ? float3(1, 0, 0) : bl.w;
     float4x4 M = lightVP * inst.modelMatrix;
     o.zRow = float4(M[0][2], M[1][2], M[2][2], M[3][2]);
     o.wRow = float4(M[0][3], M[1][3], M[2][3], M[3][3]);

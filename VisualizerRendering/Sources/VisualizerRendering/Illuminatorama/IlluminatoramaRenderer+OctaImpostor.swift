@@ -63,3 +63,9 @@ extension IlluminatoramaRenderer {
         enc.setFragmentTexture(oi.normalDepth, index: 7)
     }
 }
+
+extension IlluminatoramaRenderer {
+    /// DH-1989 — an octahedral impostor's SUN shadow samples the one frame nearest the sun instead of blending
+    /// three (default off; a host turns it on for a live canvas). The camera's draw always blends.
+    nonisolated(unsafe) public static var octaSunShadowNearestFrame = false
+}
