@@ -22,6 +22,11 @@ final class LightBufferState {
     var interiorRoomBandRing: [MTLBuffer]!
 
     var interiorApertureCapacity: Int = 0
+    /// Daydream DH-1992 — the openings' proximity sum as a volume, and the openings it was baked from.
+    var apertureGridTexture: MTLTexture?
+    var apertureGridKey: [SIMD4<Float>] = []
+    var apertureGridParams = IlluminatoramaRenderer.ApertureGridParams()
+    var apertureGridBakes = 0
     var extraDirectionalCapacity: Int!
     var frameUniformRing: [MTLBuffer]!
 

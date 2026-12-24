@@ -622,7 +622,7 @@ struct LiveGISolveUniforms {
     uint4  lights;      // x = point lights, y = spot lights, z = rays per lamp, w = lamp rays
     uint4  points;      // x = lit points (lamp rays + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
     uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
-    float4 misc;        // x = diffuse roughness on, y = spare, z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in)
+    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in)
 };
 
 /// What a sphere ray found on a room's surface, kept for the bounce passes (32 bytes).
@@ -981,11 +981,24 @@ kernel void illumi_live_gi_solve_trace(
 
     if (i >= H) {
         // ── an aperture sample: through the opening, to whatever is out there ──
-        uint j = i - H, m = j / nn, k = j % nn;
+        // Spread by the Fibonacci lattice (the shipped arm): the budget of 4·n² goes mostly to the two openings that
+        // show the probe the most, and every sample has its own height and its own width. On an n × n grid a rail,
+        // a sill or a table edge across the view meets only n heights, so it was in or out for a third of the opening
+        // at once, and probes half a metre apart disagreed — soft patches on a plain wall (Daydream DH-1993).
+        uint j = i - H, m = j / nn, k = j % nn, count = nn, step = 0u;
+        if (u.misc.y > 0.5) {
+            uint4 N = n >= 5u ? uint4(34u, 34u, 21u, 8u) : n == 4u ? uint4(21u, 21u, 13u, 8u) : uint4(13u, 13u, 5u, 5u);
+            uint4 M = n >= 5u ? uint4(21u, 21u, 13u, 5u) : n == 4u ? uint4(13u, 13u, 8u, 5u) : uint4(8u, 8u, 3u, 3u);
+            m = 0u; k = j;
+            while (m < 4u && k >= N[m]) { k -= N[m]; ++m; }
+            if (m >= 4u) { results[tid] = out; return; }              // the budget's last few: no lattice point
+            count = N[m]; step = M[m];
+        }
         uint ap = picks[slot * kLiveGIAperturesPerProbe + m];
         if (ap >= u.counts.w || (uint(u.misc.w) & 2u) != 0u) { results[tid] = out; return; }
         RTAreaLight al = areaLights[ap];
-        float2 q = (float2(float(k % n), float(k / n)) + 0.5) / float(n) * 2.0 - 1.0;
+        float2 q = (step != 0u ? (float2(float(k), float((k * step) % count)) + 0.5) / float(count)
+                                   : (float2(float(k % n), float(k / n)) + 0.5) / float(n)) * 2.0 - 1.0;
         float3 toX = al.center + al.ex * q.x + al.ey * q.y - P;
         float dist = length(toX);
         float3 nL = cross(al.ex, al.ey);
@@ -997,7 +1010,7 @@ kernel void illumi_live_gi_solve_trace(
         auto res = isect.intersect(ry, accel, u.masks.y);
         if (res.type != intersection_type::none && res.distance < dist - 2e-3) { results[tid] = out; return; }   // something in the room is in the way
         float3 Lo = liveGIOutdoor(isect, accel, res, P, d, u, sc, sky, irrCube, albedoAtlas, seed);
-        float piece = area4 / float(nn);
+        float piece = area4 / float(count);
         float omega = piece * cosL / max(dist * dist, piece);          // the solid angle this piece shows the probe
         out.rest = Lo * ((1.0 - saturate(al.apertureOpacity)) * omega * (1.0 / (4.0 * M_PI_F)));
         out.sun = d;

@@ -155,7 +155,7 @@ final class LiveGIState {
     /// The whole grid is solved, complete, in the frame something changed; nothing is remembered.
     var instant = false
     var sphereRays = 64
-    var apertureSide = 3
+    var apertureSide = 4
     var sunSide = 4
     var bouncePasses = 4
     var instantStableFrames = 2
@@ -374,6 +374,7 @@ extension IlluminatoramaRenderer {
             if let s = lgi.standIn { memset(s.contents(), 0, s.length) }
         }
         var g = liveGIReadable ? lgi.grid : IlluminatoramaLiveGIGrid()
+        g.params.w = Self.liveGICoatReflectsRoom ? 1 : 0
         enc.setBytes(&g, length: MemoryLayout<IlluminatoramaLiveGIGrid>.stride, index: 14)
         enc.setBuffer(liveGIReadable ? lgi.probes : lgi.standIn, offset: 0, index: 15)
     }

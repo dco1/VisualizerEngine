@@ -166,6 +166,7 @@ extension IlluminatoramaRenderer {
         let rate = lightingShadingRateRequested ? encodeLightingRateTiles(cb) : nil
         encodeLightScreenBounds(cb)   // DH-1625 — tiled light masks, built on the GPU, read below at buffer(12)
         let twin = lightingTwinBegin(cb, shadingRate: rate != nil)   // test instrument; nil in every shipped frame
+        let apertureGrid = Self.splitLightingEnabled && gbs.leanMasks != nil && rate == nil && prepareApertureGrid(cb)   // DH-1992
         guard let enc = timedComputeEncoder(cb, "lighting") else { return }
         enc.label = "Illuminatorama.lighting"
         let pipe = currentLightingPipeline()
@@ -259,7 +260,7 @@ extension IlluminatoramaRenderer {
         } else {
             // DH-1985 — split lighting: the tiled lights in a kernel of their own, then everything else.
             if twin == nil, diffSkyTarget == nil,
-               let split = splitLightingPipelines(rtSun: rtSunShadowLightingActive), let local = splitLocalTexture() {
+               let split = splitLightingPipelines(rtSun: rtSunShadowLightingActive, apertureGrid: apertureGrid), let local = splitLocalTexture() {
                 let part = Self.splitLightingDiagnosticPart   // 0 = both (the feature); 1 / 2 = time one kernel alone
                 if part != 2 {
                     enc.setComputePipelineState(split.locals)
@@ -270,6 +271,7 @@ extension IlluminatoramaRenderer {
                     enc.setComputePipelineState(split.base)
                     enc.setTexture(gbs.hdrTexture, index: 4)
                     enc.setTexture(local, index: 27)
+                    if apertureGrid { bindApertureGrid(enc) }
                     dispatch(enc, pipeline: split.base, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
                 }
                 Self.lightingThreadgroupSeen = SIMD2(UInt32(split.locals.maxTotalThreadsPerThreadgroup), UInt32(split.base.maxTotalThreadsPerThreadgroup))

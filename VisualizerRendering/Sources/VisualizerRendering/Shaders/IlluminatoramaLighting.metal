@@ -4,6 +4,7 @@
 // the deferred resolve kernel, and the subsurface blur/composite that follows it.
 
 #include <metal_stdlib>
+#include "IlluminatoramaApertureGrid.h"
 #include "IlluminatoramaSpotProfile.h"
 #include "IlluminatoramaCommon.h"
 #include "IlluminatoramaLightTiles.h"
@@ -1530,7 +1531,8 @@ static inline bool lf(uint bit) { return (kLightingFeat & bit) != 0u; }
 constant uint kLightingSplitFC [[function_constant(15)]];
 constant uint kLightingSplit = is_function_constant_defined(kLightingSplitFC) ? kLightingSplitFC : 0u;
 constant bool kLightingSplitLocals = kLightingSplit == 1u;
-constant bool kLightingSplitBase   = kLightingSplit == 2u;
+constant bool kLightingSplitBase   = kLightingSplit == 2u || kLightingSplit == 3u;
+constant bool kLightingApertureGrid = kLightingSplit == 3u;   // DH-1992: the base pass, window proximity read from its volume
 
 kernel void illumi_lighting(
     texture2d<half,  access::read>          gAlbedoMet      [[texture(0)]],
@@ -1627,6 +1629,8 @@ kernel void illumi_lighting(
     constant AOVUniforms&                   aovU            [[buffer(10), function_constant(kLightingAOVEnabled)]],
     // DH-1985 — the `locals` pass's sum of the tiled lights, read by the `base` pass (split lighting).
     texture2d<half,  access::read>          localLightsIn   [[texture(27), function_constant(kLightingSplitBase)]],
+    texture3d<half,  access::sample>        apertureGrid    [[texture(28), function_constant(kLightingApertureGrid)]],
+    constant ApertureGridParams&            apertureGridP   [[buffer(16), function_constant(kLightingApertureGrid)]],
     uint2                                   gidIn           [[thread_position_in_grid]]
 ) {
     uint w = outHDR.get_width();
@@ -2379,6 +2383,7 @@ kernel void illumi_lighting(
     bool interiorFrag = false;
     float4 giTowardN = float4(0.0);   // DH-1977: the grid toward N, when the specular lobe already walked it
     bool   haveGiTowardN = false;
+    float4 giCoat = float4(0.0);      // DH-1994: the room a coat reflects (the grid toward R), a = its share of the lookup
     // Interior irradiance-band blend weight (FrameUniforms.interiorIrrUp.w). 0 for
     // every exterior fragment and every scene that never sets the bands — the diffuse
     // path below is then the exact cube sample it always was.
@@ -2618,7 +2623,10 @@ kernel void illumi_lighting(
             float apStrength = saturate(frame.interiorIrrSide.w);
             if (apCount > 0u && apStrength > 0.0) {
                 float omega = 0.0;
-                for (uint i = 0u; i < apCount; ++i) {
+                if (kLightingApertureGrid) {   // DH-1992 — the same sum, baked (IlluminatoramaApertureGrid.metal)
+                    constexpr sampler gridSampler(filter::linear, address::clamp_to_edge);
+                    omega = float(apertureGrid.sample(gridSampler, (worldPos - apertureGridP.origin.xyz) * apertureGridP.invSize.xyz).r);
+                } else for (uint i = 0u; i < apCount; ++i) {
                     InteriorAperture ap = interiorApertures[i];
                     float3 toP = worldPos - ap.center;
                     if (dot(ap.inward, toP) < -0.05) continue;   // outdoor side
@@ -2702,6 +2710,7 @@ kernel void illumi_lighting(
             float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giTowardN);
             haveGiTowardN = true;
             float gridSpecW = giR.a * liveGI.params.x;
+            if (liveGI.params.w > 0.5) giCoat = float4(giR.rgb, gridSpecW);
             specEnv = mix(specEnv, giR.rgb / max(frame.iblIntensity, 1e-4), gridSpecW);
             specBandW = max(specBandW, gridSpecW);
         }
@@ -2884,7 +2893,10 @@ kernel void illumi_lighting(
             }
             float3 env  = float3(prefilteredCube.sample(ccSampler, reflect(-V, Nc),
                                                         level(le.coatRoughness * (mips - 1.0))).rgb);
-            clearcoat = env * (le.coatWeight * le.coatEnvAlbedo) * frame.iblIntensity * ao * interiorIBLK;
+            // DH-1994 — indoors a coat reflects the ROOM, as the base under it does (DH-1842). The open sky in it
+            // turned the leaves of a fig in a corner blue, and laid a blue-grey veil over every lacquered table top.
+            env = mix(env * (frame.iblIntensity * interiorIBLK), giCoat.rgb, giCoat.a);
+            clearcoat = env * (le.coatWeight * le.coatEnvAlbedo) * ao;
             if (layeredSheen) clearcoat *= le.baseUnderSheen;
             // DH-1961 — with `kFrameFlagCoatTraced` the trace supplies the WHOLE coat (room where its rays hit, the sky
             // where they leave), so the environment stays out of this pass. It must not ride the composite to be
@@ -2937,8 +2949,9 @@ kernel void illumi_lighting(
             // marble, polished concrete, lacquered wood) would shift at once, and
             // S1.3 is scoped to the specular IBL term. Left as a follow-up rather than
             // an unmeasured side effect.
-            clearcoat += env * Fcc * frame.iblIntensity * ao * interiorIBLK;
-            if (kLightingAOVEnabled) aovCoatEnv += env * Fcc * frame.iblIntensity * ao * interiorIBLK * houseCC;   // DH-1304
+            env = mix(env * (frame.iblIntensity * interiorIBLK), giCoat.rgb, giCoat.a);   // DH-1994, as above
+            clearcoat += env * Fcc * ao;
+            if (kLightingAOVEnabled) aovCoatEnv += env * Fcc * ao * houseCC;   // DH-1304
         }
         clearcoat *= houseCC;
         // Energy conservation: clearcoat layer attenuates the base for grazing V.

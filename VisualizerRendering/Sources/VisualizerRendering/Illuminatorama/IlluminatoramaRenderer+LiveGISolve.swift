@@ -52,7 +52,7 @@ extension IlluminatoramaRenderer {
     /// Sphere rays per probe (a multiple of 16, 16…64): the room's own surfaces.
     public var liveGISphereRays: Int { get { lgi.sphereRays } set { lgi.sphereRays = max(16, min(64, (newValue / 16) * 16)) } }
     /// Samples along each side of an aperture's lattice (n² rays to each of a probe's four apertures).
-    public var liveGIApertureSide: Int { get { lgi.apertureSide } set { lgi.apertureSide = max(1, min(6, newValue)) } }
+    public var liveGIApertureSide: Int { get { lgi.apertureSide } set { lgi.apertureSide = max(1, min(16, newValue)) } }
     /// Sun rays along each side of an aperture (n² lit points per opening the sun enters).
     public var liveGISunSide: Int { get { lgi.sunSide } set { lgi.sunSide = max(1, min(8, newValue)) } }
     /// Lit points the lamps may leave between them (their rays are shared out under this cap).
@@ -62,6 +62,11 @@ extension IlluminatoramaRenderer {
     /// DIAGNOSTIC — parts of the solve left out (1 sphere rays' outdoors + glow, 2 aperture samples, 4 the
     /// sun's lit points, 8 the lamps'), to read what each one brings. 0 ships.
     nonisolated(unsafe) public static var liveGISolveLeftOut = 0
+    /// Indoors a clear coat reflects the solved grid's room, as its base layer does; off ⇒ the outdoor sky (Daydream DH-1994).
+    nonisolated(unsafe) public static var liveGICoatReflectsRoom = true
+    /// The rays a probe sends through the openings stand on Fibonacci lattices, most of them in the two largest openings
+    /// (n = 3, 4, 5 ⇒ 36, 63, 97 rays), instead of an n × n grid in each of four (Daydream DH-1993).
+    nonisolated(unsafe) public static var liveGIApertureFibonacci = true
     /// **Every opening the house has onto the outdoors** — a window, a glazed door — as the rectangle the
     /// light comes through (`center`, `ex`, `ey`, emitting side into the room, `apertureOpacity` = 1 − the
     /// pane's transmittance, `isAperture` 1; colour unused). The one-frame solve samples the sky through
@@ -252,7 +257,7 @@ extension IlluminatoramaRenderer {
         u.points = SIMD4(UInt32(litCount), UInt32(lgi.sunSide), UInt32(sunRays), 0)
         let texturing = glassHitTexturingEnabled && rts.rtObjUVBuffer != nil && rts.rtObjUVCount > 0
         u.masks = SIMD4(interiorLayerMask, Self.rtTransportRayMask, texturing ? 1 : 0, UInt32(rts.rtObjUVCount))
-        u.misc = SIMD4(diffuseRoughnessEnabled ? 1 : 0, 0, Float(count), Float(Self.liveGISolveLeftOut))
+        u.misc = SIMD4(diffuseRoughnessEnabled ? 1 : 0, Self.liveGIApertureFibonacci ? 1 : 0, Float(count), Float(Self.liveGISolveLeftOut))
 
         guard let enc = timedComputeEncoder(cb, "liveGI") else { return }
         enc.label = "Illuminatorama.liveGI.solve"

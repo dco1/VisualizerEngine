@@ -32,7 +32,7 @@ struct LiveGIProbe {
 struct LiveGIGrid {
     float4 originSpacing;   // xyz = world position of probe (0,0,0); w = metres between probes
     uint4  dimsEnabled;     // xyz = probes per axis; w = 1 when the grid is live (0 ⇒ never read)
-    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842); w = spare
+    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z = 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842); w = 1 ⇒ a clear coat reflects the grid too (DH-1994)
 };
 
 /// How far behind a surface's plane (in grid cells) a probe corner fades out of its lookup. The room mask,
