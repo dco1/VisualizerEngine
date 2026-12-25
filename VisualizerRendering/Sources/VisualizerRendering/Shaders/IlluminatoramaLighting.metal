@@ -1903,7 +1903,7 @@ kernel void illumi_lighting(
         visibility = rtSunSoftVisibility(rtSunAccel, frame, rtPos, N, Ld, gid);
     } else {
         visibility = sunVisibility(shadowMap, shadowSampler, frame,
-                                   worldPos, N, NdotL_sun, gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h) }, sunSharp);
+                                   worldPos, N, NdotL_sun, gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h), 0u, nullptr }, sunSharp);
     }
     // ── Screen-space contact shadows (issue #65) ────────────────────────────
     // Fold a short screen-space ray-march occlusion into the sun visibility so
@@ -2488,7 +2488,7 @@ kernel void illumi_lighting(
                     backVis = rtSunSoftVisibility(rtSunAccel, frame, rtPos - through, -N, Ld, gid);
                 } else {
                     backVis = sunVisibility(shadowMap, shadowSampler, frame, worldPos - through, -N, back,
-                                            gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h) }, sunSharp);
+                                            gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h), 0u, nullptr }, sunSharp);
                 }
                 backVis *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
             }
@@ -3253,6 +3253,8 @@ kernel void illumi_sun_light(
     texture2d<float, access::write>         out             [[texture(30)]],
     constant FrameUniforms&                 frame           [[buffer(0)]],
     const device float*                     cloudShadow     [[buffer(11)]],
+    const device float*                     farthest        [[buffer(17)]],   // DH-2024
+    constant uint&                          farCells        [[buffer(18)]],
     uint2                                   gid             [[thread_position_in_grid]]
 ) {
     uint2 dims = uint2(out.get_width(), out.get_height());
@@ -3276,7 +3278,7 @@ kernel void illumi_sun_light(
     if (NdotL > 0.0 || nrH.a < 1.0h || isHair) {
         constexpr sampler shadowSampler(filter::linear, compare_func::less_equal, address::clamp_to_edge);
         // Leaves and blades keep the fixed filter: they have no plane to follow.
-        SunDisc disc = { NdotL > 0.0 && nrH.a >= 0.5h ? frame.cascadeSplitsView.w : 0.0, sunDiscTurn(gid), gid, dims };
+        SunDisc disc = { NdotL > 0.0 && nrH.a >= 0.5h ? frame.cascadeSplitsView.w : 0.0, sunDiscTurn(gid), gid, dims, farCells, farthest };
         if (disc.angle <= 0.0) sharp = 1.0;
         lit = sunVisibility(shadowMap, shadowSampler, frame, worldPos, N, NdotL, gDepth, disc, sharp);
         if (lf(kLFContact) && frame.contactShadowStrength > 0.0 && lit > 0.0) {
@@ -3289,6 +3291,32 @@ kernel void illumi_sun_light(
         if (lit > 0.0) lit *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
     }
     out.write(float4(lit, sharp, 0.0, 0.0), gid);
+}
+
+/// The farthest caster in each `kSunFarCell`² cell of one cascade (Daydream DH-2024): the greatest depth stored there.
+kernel void illumi_sun_farthest(
+    depth2d_array<float, access::sample>    shadowMap       [[texture(9)]],
+    device float*                           farthest        [[buffer(17)]],
+    constant uint&                          farCells        [[buffer(18)]],
+    constant uint&                          cascade         [[buffer(19)]],
+    uint2                                   cell            [[threadgroup_position_in_grid]],
+    uint2                                   part            [[thread_position_in_threadgroup]],
+    uint                                    index           [[thread_index_in_threadgroup]],
+    threadgroup atomic_uint&                most            [[threadgroup(0)]]
+) {
+    // A threadgroup of 8×8 to a cell, four gathers to a thread: one thread to a cell reads its 256 one after another, and
+    // three cascades of that took 2 ms.
+    if (index == 0u) atomic_store_explicit(&most, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float  texel = 1.0 / float(shadowMap.get_width());
+    float2 at = float2(cell * kSunFarCell + part * 4u);
+    float4 d = max(max(shadowMap.gather(s, (at + float2(1.0, 1.0)) * texel, cascade), shadowMap.gather(s, (at + float2(3.0, 1.0)) * texel, cascade)),
+                   max(shadowMap.gather(s, (at + float2(1.0, 3.0)) * texel, cascade), shadowMap.gather(s, (at + float2(3.0, 3.0)) * texel, cascade)));
+    // Depths are 0…1, where a float's bits sort as the number does.
+    atomic_fetch_max_explicit(&most, as_type<uint>(max(max(d.x, d.y), max(d.z, d.w))), memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (index == 0u) farthest[(cascade * farCells + cell.y) * farCells + cell.x] = as_type<float>(atomic_load_explicit(&most, memory_order_relaxed));
 }
 
 /// Averages each pixel's 4×4 neighbourhood of the sun's light, every turn of the taps once: along one surface only, and

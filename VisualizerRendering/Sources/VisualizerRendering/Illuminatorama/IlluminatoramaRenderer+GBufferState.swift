@@ -199,6 +199,7 @@ final class GBufferState {
     var splitLocalTexture: MTLTexture?
     var sunLightTextures: (raw: MTLTexture, smooth: MTLTexture)?   // DH-2010
     var splitLightingKey: String?
+    var sunFarthest = IlluminatoramaSunFarthest()   // DH-2024
     var tiledLighting = IlluminatoramaTiledLighting()   // DH-2016
     var splitLightingPair: (locals: MTLComputePipelineState, base: MTLComputePipelineState, sun: MTLComputePipelineState?, sunSmooth: MTLComputePipelineState?)?
     /// The lighting twin probe's copies (IlluminatoramaRenderer+LightingTwinProbe.swift); nil unless a test turned it on.

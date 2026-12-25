@@ -9,6 +9,8 @@
 #ifndef ILLUMINATORAMA_SUN_PENUMBRA_H
 #define ILLUMINATORAMA_SUN_PENUMBRA_H
 
+/// Texels a side of one cell of the farthest-caster map.
+constant uint kSunFarCell = 32u;
 /// The farthest caster the search allows for, in metres along the ray.
 constant float kSunCasterReach = 20.0;
 /// The widest filter, in texels: past it the taps stand too far apart to read as one edge.
@@ -17,11 +19,13 @@ constant float kSunPenumbraMaxTexels = 40.0;
 constant float kSunPlaneMaxSlope = 12.0;
 constant uint kSunSearchGathers = 8u, kSunFilterTaps = 16u, kSunFilterTapsWide = 40u;
 
-/// The sun's disc as one receiver sees it. `angle` 0 = the fixed filter.
+/// The sun's disc as one receiver sees it. `angle` 0 = the fixed filter; `farCells` 0 = no farthest-caster map.
 struct SunDisc {
     float  angle;     // angular radius, radians
     float  turn;      // how far this pixel's taps are turned, radians
     uint2  px, dims;  // the receiver's pixel: its own plane is read off the depth buffer
+    uint   farCells;  // cells a side of `farthest` (illumi_sun_farthest), one square of them per cascade
+    const device float* farthest;
 };
 
 static inline float3 illumiDepthNormal(depth2d<float, access::read> gDepth, constant FrameUniforms& frame, float3 viewPos, uint2 px, uint2 dims);
@@ -74,6 +78,22 @@ static inline float sampleCascadeDisc(depth2d_array<float, access::sample> shado
         float4 d = (refZ + dot(slope, o)) - shadowMap.gather(shadowSampler, uv + o / size, cascade);
         float4 hit = float4(d > 0.0);
         closed += dot(hit, float4(1.0));
+        // In full shadow (Daydream DH-2024): where even the farthest caster anywhere under the widest filter stands nearer the
+        // sun than the receiver's plane, every tap below would read 0. Most of a room is that, and each such pixel paid for the
+        // whole search and the wide filter to find it out (2.2 of 14 ms of lighting in a kitchen at 4K). A handful of taps finding no gap
+        // is no proof (it prints mottle where a faint spot falls); this is.
+        if (i == 0u && closed == 4.0 && disc.farCells != 0u) {   // (never where the first taps see the sun)
+            float widest = clamp(widen * refZ / depthPerMetre, 2.5, kSunPenumbraMaxTexels) + 4.0;   // + the gathers' own reach
+            float nearest = refZ - length(slope) * widest;
+            int   last = int(disc.farCells) - 1;
+            int2  a = clamp(int2(floor((uv * size - widest) / float(kSunFarCell))), 0, last);
+            int2  b = clamp(int2(floor((uv * size + widest) / float(kSunFarCell))), 0, last);
+            const device float* cells = disc.farthest + cascade * disc.farCells * disc.farCells;
+            bool dark = true;
+            for (int y = a.y; y <= b.y && dark; ++y)
+                for (int x = a.x; x <= b.x && dark; ++x) dark = cells[uint(y) * disc.farCells + uint(x)] < nearest;
+            if (dark) { sharp = 1.0; return 0.0; }
+        }
         float4 metres = d / depthPerMetre;
         hit *= float4(metres * widen + 2.5 >= length(o));              // near casters only cover the middle of the disc
         inWay += dot(hit, float4(1.0));

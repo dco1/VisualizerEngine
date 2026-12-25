@@ -272,6 +272,7 @@ extension IlluminatoramaRenderer {
                     }
                 }
                 if let sun = split.sun, let smooth = split.sunSmooth, let lit = sunLightTextures() {   // DH-2010
+                    encodeSunFarthest(enc)   // DH-2024
                     enc.setTexture(lit.raw, index: 30)
                     enc.setComputePipelineState(sun)
                     dispatch(enc, pipeline: sun, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)

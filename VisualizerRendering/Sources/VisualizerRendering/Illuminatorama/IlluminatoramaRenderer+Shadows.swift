@@ -71,6 +71,7 @@ extension IlluminatoramaRenderer {
             var region: MTLScissorRect?
             if case .region(let r) = plan { region = r }
             noteCascadeRendered(cascade, nil)   // re-armed once it is drawn
+            gbs.sunFarthest.stale |= 1 << UInt32(cascade)   // DH-2024
             let pass = MTLRenderPassDescriptor()
             pass.depthAttachment.texture = shd.shadowMap
             pass.depthAttachment.slice = cascade
