@@ -183,6 +183,9 @@ final class ShadowKnobs {
     /// which is under the AO radius near the camera and irrelevant at the far end, where ground
     /// is a handful of pixels. Doubling again would start eating into the near figure.
     var substrateDepthBias: Float = 32
+    /// The sun's angular radius for the shadow MAP's penumbra, in radians (the real sun: 0.00465). 0 = the fixed
+    /// `shadowPcfRadius` filter; above it a shadow's edge widens with its caster's distance (Daydream DH-2010).
+    var sunPenumbraRadians: Float = 0
     /// PCF kernel radius in shadow-map texels: 0 = single tap, 1 = 3×3, 2 = 5×5.
     var shadowPcfRadius: UInt32 = 1
     /// How far from the camera the outermost cascade extends, in metres. Past

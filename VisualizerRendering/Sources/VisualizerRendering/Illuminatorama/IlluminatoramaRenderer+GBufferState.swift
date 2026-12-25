@@ -197,8 +197,9 @@ final class GBufferState {
     /// Split lighting (DH-1985): the locals pass's sum of the tiled lights, and the pair of kernels built for
     /// `splitLightingKey` (IlluminatoramaRenderer+SplitLighting.swift).
     var splitLocalTexture: MTLTexture?
+    var sunLightTextures: (raw: MTLTexture, smooth: MTLTexture)?   // DH-2010
     var splitLightingKey: String?
-    var splitLightingPair: (locals: MTLComputePipelineState, base: MTLComputePipelineState)?
+    var splitLightingPair: (locals: MTLComputePipelineState, base: MTLComputePipelineState, sun: MTLComputePipelineState?, sunSmooth: MTLComputePipelineState?)?
     /// The lighting twin probe's copies (IlluminatoramaRenderer+LightingTwinProbe.swift); nil unless a test turned it on.
     var lightingTwin: IlluminatoramaLightingTwin?
     /// Non-nil = the tonemap twin probe is on (`tonemapTwinProbeEnabled`).

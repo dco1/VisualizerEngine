@@ -124,7 +124,7 @@ extension IlluminatoramaRenderer {
             shadowVP0: shd.cascadeVPs[0],
             shadowVP1: shd.cascadeVPs[1],
             shadowVP2: shd.cascadeVPs[2],
-            cascadeSplitsView: shd.cascadeSplitsView,
+            cascadeSplitsView: SIMD4(shd.cascadeSplitsView.x, shd.cascadeSplitsView.y, shd.cascadeSplitsView.z, max(0, sunPenumbraRadians)),
             shadowBias: shadowBias,
             shadowSlopeBias: shadowSlopeBias,
             shadowEnabled: shadowsEnabled ? 1 : 0,

@@ -153,6 +153,8 @@ constant bool kLightingRTSunShadow         [[function_constant(5)]];
 constant bool kLightingAOVEnabledFC        [[function_constant(8)]];
 constant bool kLightingAOVEnabled = is_function_constant_defined(kLightingAOVEnabledFC) && kLightingAOVEnabledFC;
 
+#include "IlluminatoramaSunPenumbra.h"
+
 // One cascade's answer, everything that depends on the cascade index in one place.
 // Factored out of `sunVisibility` for S1.4 (cascade-split blending), which needs to
 // evaluate TWO cascades for the pixels inside a boundary's fade band — every one of
@@ -186,7 +188,10 @@ static inline float cascadeVisibility(
     float  slope,
     uint   cascade,
     uint   pcfRadius,
-    float  pushTexelWorld
+    float  pushTexelWorld,
+    depth2d<float, access::read> gDepth,
+    SunDisc disc,
+    thread float& sharp       // how sharp the shadow's edge is here: 1 = draw it as it is
 ) {
     // Slope-scaled depth bias — surfaces nearly parallel to the light direction
     // need more bias to avoid acne, but biasing too much causes peter-panning.
@@ -246,6 +251,8 @@ static inline float cascadeVisibility(
     float3 biasedPos = worldPos
                      + N * min(texelWorld * clamp(tanTheta, 0.4, 12.0) * pcfReach, 0.25);
 
+    if (disc.angle > 0.0)
+        return sampleCascadeDisc(shadowMap, shadowSampler, gDepth, frame, worldPos, biasedPos, cascadeVP, cascade, bias, pcfRadius, disc, sharp);
     return sampleCascade(shadowMap, shadowSampler, biasedPos,
                          cascadeVP, cascade, bias, pcfRadius);
 }
@@ -280,7 +287,10 @@ static inline float sunVisibility(
     constant FrameUniforms&              frame,
     float3 worldPos,
     float3 N,
-    float  NdotL
+    float  NdotL,
+    depth2d<float, access::read> gDepth,
+    SunDisc disc,
+    thread float& sharp       // how sharp the shadow's edge is here: 1 = draw it as it is
 ) {
     if (!kLightingShadowEnabled) return 1.0;  // function_constant(1) — see decls above
     // Pick the cascade from view-space depth. We use -view.z (positive
@@ -326,7 +336,7 @@ static inline float sunVisibility(
     }
 
     float v = cascadeVisibility(shadowMap, shadowSampler, frame, worldPos, N, slope, cascade,
-                                frame.shadowPcfRadius, pushTexel);
+                                frame.shadowPcfRadius, pushTexel, gDepth, disc, sharp);
 
     // Inside the last `kCascadeBlendFraction` of this cascade's range, fade into the
     // next one. `cascade == 2` is the outermost, so it has nothing to fade into (its
@@ -335,7 +345,7 @@ static inline float sunVisibility(
     if (t > 0.0) {
         float vNext = cascadeVisibility(shadowMap, shadowSampler, frame,
                                         worldPos, N, slope, cascade + 1u,
-                                        frame.shadowPcfRadius, pushTexel);
+                                        frame.shadowPcfRadius, pushTexel, gDepth, disc, sharp);
         v = mix(v, vNext, t);
     }
     return v;
@@ -1531,6 +1541,9 @@ constant uint kLightingSplitFC [[function_constant(15)]];
 constant uint kLightingSplit = is_function_constant_defined(kLightingSplitFC) ? kLightingSplitFC : 0u;
 constant bool kLightingSplitLocals = kLightingSplit == 1u;
 constant bool kLightingSplitBase   = kLightingSplit == 2u || kLightingSplit == 3u;
+// Daydream DH-2010 — the sun's visibility (shadow, contact, cloud) from a kernel of its own, `illumi_sun_light`; the base pass reads it.
+constant bool kLightingSunPassFC [[function_constant(17)]];
+constant bool kLightingSunPass = is_function_constant_defined(kLightingSunPassFC) && kLightingSunPassFC;
 constant bool kLightingApertureGrid = kLightingSplit == 3u;   // DH-1992: the base pass, window proximity read from its volume
 
 kernel void illumi_lighting(
@@ -1629,6 +1642,7 @@ kernel void illumi_lighting(
     // DH-1985 — the `locals` pass's sum of the tiled lights, read by the `base` pass (split lighting).
     texture2d<half,  access::read>          localLightsIn   [[texture(27), function_constant(kLightingSplitBase)]],
     texture3d<half,  access::sample>        apertureGrid    [[texture(28), function_constant(kLightingApertureGrid)]],
+    texture2d<float, access::read>          sunLightIn      [[texture(30), function_constant(kLightingSunPass)]],
     constant ApertureGridParams&            apertureGridP   [[buffer(16), function_constant(kLightingApertureGrid)]],
     uint2                                   gidIn           [[thread_position_in_grid]]
 ) {
@@ -1866,18 +1880,27 @@ kernel void illumi_lighting(
     // untaken branch is dead-stripped and the non-RT variant is byte-identical
     // to what it compiled to before this constant existed.
     float visibility;
-    if (kLightingRTSunShadow && kLightingShadowEnabled) {
+    // DH-2010 — an opaque surface turned from the sun takes none of it, so nothing is looked up for it: not the shadow,
+    // not the contact march, not the cloud. (Leaves, plush, shades and skin pass light through and hair wraps it; a
+    // translucent sheet looks up its own far face below.)
+    float sunSharp = 0.0;
+    const bool sunBehind = NdotL_sun <= 0.0 && nrH.a >= 1.0h && !isHair;
+    if (kLightingSunPass) {
+        visibility = sunLightIn.read(gid).r;
+    } else if (sunBehind) {
+        visibility = 0.0;
+    } else if (kLightingRTSunShadow && kLightingShadowEnabled) {
         visibility = rtSunSoftVisibility(rtSunAccel, frame, rtPos, N, Ld, gid);
     } else {
         visibility = sunVisibility(shadowMap, shadowSampler, frame,
-                                   worldPos, N, NdotL_sun);
+                                   worldPos, N, NdotL_sun, gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h) }, sunSharp);
     }
     // ── Screen-space contact shadows (issue #65) ────────────────────────────
     // Fold a short screen-space ray-march occlusion into the sun visibility so
     // EVERY sun-driven term below (direct BRDF, leaf/plush transmission, the
     // casing clearcoat, plush sheen) darkens consistently at object contacts.
     // Off-by-default: `contactShadowStrength == 0` skips the march entirely.
-    if (lf(kLFContact) && !kLightingSplitLocals && frame.contactShadowStrength > 0.0 && visibility > 0.0) {   // (the locals pass never reads the sun)
+    if (lf(kLFContact) && !kLightingSplitLocals && !kLightingSunPass && frame.contactShadowStrength > 0.0 && visibility > 0.0) {   // (the locals pass never reads the sun)
         float3 viewPos = (frame.view * float4(worldPos, 1.0)).xyz;
         float3 LviewN  = normalize((frame.view * float4(Ld, 0.0)).xyz);
         float  occ = illumiContactShadow(gDepth, frame, viewPos, LviewN,
@@ -1890,7 +1913,7 @@ kernel void illumi_lighting(
     }
     // The cumulus deck between this point and the sun (DH-1462) — folded into the SAME visibility, so
     // every sun-driven term below dims together under a cloud.
-    visibility *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
+    if (!kLightingSunPass && !sunBehind) visibility *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
     // Terms kept separate so the per-term split-render (frame.debugTerm) can
     // isolate any one of them; the normal path just sums them at the end.
     // Phase 7c — grain anisotropy, now with an AUTHORABLE grain axis. normalRoughness.w packs the
@@ -2454,7 +2477,8 @@ kernel void illumi_lighting(
                 if (kLightingRTSunShadow && kLightingShadowEnabled) {
                     backVis = rtSunSoftVisibility(rtSunAccel, frame, rtPos - through, -N, Ld, gid);
                 } else {
-                    backVis = sunVisibility(shadowMap, shadowSampler, frame, worldPos - through, -N, back);
+                    backVis = sunVisibility(shadowMap, shadowSampler, frame, worldPos - through, -N, back,
+                                            gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h) }, sunSharp);
                 }
                 backVis *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
             }
@@ -3205,4 +3229,90 @@ kernel void illumi_lighting(
     if (lf(kLFSSS) && frame.sssStrength > 0.0) {
         lightingStore(sssOut, half4(half3(sssDiffuse), isSSS ? 1.0h : 0.0h), gid);
     }
+}
+
+// ── The sun's light, as a kernel of its own (Daydream DH-2010) ───────────────────────────────────────
+// How much of the sun reaches each pixel: the shadow map with an edge as wide as its caster is far
+// (IlluminatoramaSunPenumbra.h), the contact march and the clouds, term for term what `illumi_lighting` works out for
+// itself without it. On its own because a tile GPU sizes every thread for the kernel's widest path: inside the lighting
+// kernel the shadow code's mere presence slowed every pixel (DH-1985 found the same of the lamps).
+kernel void illumi_sun_light(
+    texture2d<half,  access::read>          gNormalRgh      [[texture(1)]],
+    depth2d<float,   access::read>          gDepth          [[texture(3)]],
+    depth2d_array<float, access::sample>    shadowMap       [[texture(9)]],
+    texture2d<float, access::write>         out             [[texture(30)]],
+    constant FrameUniforms&                 frame           [[buffer(0)]],
+    const device float*                     cloudShadow     [[buffer(11)]],
+    uint2                                   gid             [[thread_position_in_grid]]
+) {
+    uint2 dims = uint2(out.get_width(), out.get_height());
+    if (any(gid >= dims)) return;
+    float depth = gDepth.read(gid);
+    if (depth >= 0.99999) return;                                      // sky: never read
+    half4  nrH = gNormalRgh.read(gid);
+    float3 N = octDecode(float2(nrH.rg));
+    float2 ndc = (float2(gid) + 0.5) / float2(dims) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float3 worldPos = worldPosFromDepth(ndc, depth, frame.invViewProjection);
+    float3 Ld = normalize(frame.directionalLightDir);
+    const bool isHair = lf(kLFHair) && (nrH.a > kHairTagLo && nrH.a < kHairTagHi);
+    if (isHair) {
+        float3 V = frame.diagramParams.w > 0.5 ? normalize(frame.invView[2].xyz) : normalize(frame.cameraWorldPos - worldPos);
+        float3 across = V - N * dot(V, N);
+        N = length(across) > 1e-3 ? normalize(across) : N;
+    }
+    float NdotL = saturate(dot(N, Ld));
+    float  lit = 0.0, sharp = 0.0;
+    if (NdotL > 0.0 || nrH.a < 1.0h || isHair) {
+        constexpr sampler shadowSampler(filter::linear, compare_func::less_equal, address::clamp_to_edge);
+        // Leaves and blades keep the fixed filter: they have no plane to follow.
+        SunDisc disc = { NdotL > 0.0 && nrH.a >= 0.5h ? frame.cascadeSplitsView.w : 0.0, sunDiscTurn(gid), gid, dims };
+        if (disc.angle <= 0.0) sharp = 1.0;
+        lit = sunVisibility(shadowMap, shadowSampler, frame, worldPos, N, NdotL, gDepth, disc, sharp);
+        if (lf(kLFContact) && frame.contactShadowStrength > 0.0 && lit > 0.0) {
+            float3 viewPos = (frame.view * float4(worldPos, 1.0)).xyz;
+            float3 LviewN  = normalize((frame.view * float4(Ld, 0.0)).xyz);
+            float  occ = illumiContactShadow(gDepth, frame, viewPos, LviewN, dims, gid, frame.contactShadowLength,
+                                             frame.contactShadowSteps, frame.contactShadowThickness, NdotL);
+            lit *= saturate(1.0 - frame.contactShadowStrength * occ);
+        }
+        if (lit > 0.0) lit *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
+    }
+    out.write(float4(lit, sharp, 0.0, 0.0), gid);
+}
+
+/// Averages each pixel's 4×4 neighbourhood of the sun's light, every turn of the taps once: along one surface only, and
+/// leaving the sharp edges (`g`) as they are.
+kernel void illumi_sun_light_smooth(
+    depth2d<float,   access::read>          gDepth          [[texture(3)]],
+    texture2d<float, access::read>          in              [[texture(29)]],
+    texture2d<float, access::write>         out             [[texture(30)]],
+    constant FrameUniforms&                 frame           [[buffer(0)]],
+    uint2                                   gid             [[thread_position_in_grid]]
+) {
+    int2 dims = int2(out.get_width(), out.get_height());
+    if (any(int2(gid) >= dims)) return;
+    float  depth = gDepth.read(gid);
+    if (depth >= 0.99999) return;
+    float2 here = in.read(gid).rg;
+    float  own = here.r;
+    if (here.g < 1.0) {
+        // Device depth is linear across the screen on a plane, so its slope is the surface's.
+        int2 p = int2(gid);
+        float l = gDepth.read(uint2(max(p.x - 1, 0), p.y)), r = gDepth.read(uint2(min(p.x + 1, dims.x - 1), p.y));
+        float u = gDepth.read(uint2(p.x, max(p.y - 1, 0))), d = gDepth.read(uint2(p.x, min(p.y + 1, dims.y - 1)));
+        float2 slope = float2(abs(r - depth) < abs(depth - l) ? r - depth : depth - l, abs(d - depth) < abs(depth - u) ? d - depth : depth - u);
+        float  tolerance = (1.0 - depth) * 0.004 + (abs(slope.x) + abs(slope.y)) * 0.5;
+        float  sum = 0.0, weight = 0.0;
+        for (int y = -2; y < 2; ++y)
+            for (int x = -2; x < 2; ++x) {
+                int2 q = p + int2(x, y);
+                if (any(q < 0) || any(q >= dims)) continue;
+                float2 s = in.read(uint2(q)).rg;
+                float k = (1.0 - s.g) * float(abs(gDepth.read(uint2(q)) - depth - dot(slope, float2(x, y))) < tolerance);
+                sum += s.r * k; weight += k;
+            }
+        if (weight > 0.0) own = mix(sum / weight, here.r, here.g);
+    }
+    out.write(float4(own), gid);
 }

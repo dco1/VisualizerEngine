@@ -24,20 +24,22 @@ extension IlluminatoramaRenderer {
     /// The pair of kernels for this frame, or nil: the feature is off, lean lighting is off (a host's stills keep
     /// the one full kernel), the frame has no tiled light, something else reads the loops this frame (SSS, an AOV
     /// capture, a debug term), or a kernel is still compiling (the one kernel runs meanwhile, drawing the same pixels).
-    func splitLightingPipelines(rtSun: Bool, apertureGrid: Bool = false) -> (locals: MTLComputePipelineState, base: MTLComputePipelineState)? {
+    func splitLightingPipelines(rtSun: Bool, apertureGrid: Bool = false) -> (locals: MTLComputePipelineState, base: MTLComputePipelineState, sun: MTLComputePipelineState?, sunSmooth: MTLComputePipelineState?)? {
         guard Self.splitLightingEnabled, gbs.leanMasks != nil, !aovs.aovActiveThisFrame, debugTerm == .normal else {
             gbs.splitLightingPair = nil; gbs.splitLightingKey = nil
             return nil
         }
         let u = frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self)
-        guard u.pointLightCount + u.spotLightCount + u.areaLightCount > 0, u.sssStrength <= 0 else {
+        // DH-2010 — the sun in a kernel of its own, with an edge as wide as its caster is far.
+        let sunPass = sunPenumbraRadians > 0 && shadowsEnabled && !rtSun
+        guard sunPass || u.pointLightCount + u.spotLightCount + u.areaLightCount > 0, u.sssStrength <= 0 else {
             gbs.splitLightingPair = nil; gbs.splitLightingKey = nil
             return nil
         }
         let lean = gbs.leanMasks
         let (key, cv) = Self.lightingFeatureConstants(
             ibl: iblEnabled, shadow: shadowsEnabled, dfg: dfgLUTEnabled, rtSunShadow: rtSun, aov: false, lean: lean)
-        let fullKey = apertureGrid ? key + "-apGrid" : key
+        let fullKey = key + (apertureGrid ? "-apGrid" : "") + (sunPass ? "-sun" : "")
         if fullKey == gbs.splitLightingKey, let pair = gbs.splitLightingPair { return pair }
         func variant(_ part: UInt32, _ suffix: String) -> MTLComputePipelineState? {
             var p = part
@@ -51,10 +53,40 @@ extension IlluminatoramaRenderer {
                                                            constants: cv, variantKey: key + suffix)
         }
         let locals = variant(1, "-splitLocals"), base = apertureGrid ? variant(3, "-splitBaseApGrid") : variant(2, "-splitBase")
-        guard let locals, let base else { gbs.splitLightingPair = nil; gbs.splitLightingKey = nil; return nil }
+        var sun: MTLComputePipelineState?
+        var sunBase: MTLComputePipelineState?, sunSmooth: MTLComputePipelineState?
+        if sunPass {
+            func kernel(_ name: String) -> MTLComputePipelineState? {
+                blockingLightingCompile
+                    ? engine.pipelineCache.pipelineState(name: name, device: device, constants: cv, variantKey: key)
+                    : engine.pipelineCache.pipelineStateAsync(name: name, device: device, constants: cv, variantKey: key)
+            }
+            sun = kernel("illumi_sun_light"); sunSmooth = kernel("illumi_sun_light_smooth")
+            var on = true
+            cv.setConstantValue(&on, type: .bool, index: 17)
+            sunBase = apertureGrid ? variant(3, "-splitBaseApGridSun") : variant(2, "-splitBaseSun")
+            guard sun != nil, sunSmooth != nil, sunBase != nil else { gbs.splitLightingPair = nil; gbs.splitLightingKey = nil; return nil }
+        }
+        guard let locals, let base = sunBase ?? base else { gbs.splitLightingPair = nil; gbs.splitLightingKey = nil; return nil }
         gbs.splitLightingKey = fullKey
-        gbs.splitLightingPair = (locals, base)
-        return (locals, base)
+        gbs.splitLightingPair = (locals, base, sun, sunSmooth)
+        return (locals, base, sun, sunSmooth)
+    }
+
+    /// The sun pass's outputs, sized to the HDR target: as found (r the light, g how sharp its edge is) and smoothed.
+    func sunLightTextures() -> (raw: MTLTexture, smooth: MTLTexture)? {
+        let w = gbs.hdrTexture.width, h = gbs.hdrTexture.height
+        if let t = gbs.sunLightTextures, t.raw.width == w, t.raw.height == h { return t }
+        func make(_ format: MTLPixelFormat, _ label: String) -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]; d.storageMode = .private
+            let t = device.makeTexture(descriptor: d)
+            t?.label = label
+            return t
+        }
+        guard let raw = make(.rg8Unorm, "Illuminatorama.lighting.sun.raw"), let smooth = make(.r8Unorm, "Illuminatorama.lighting.sun") else { return nil }
+        gbs.sunLightTextures = (raw, smooth)
+        return gbs.sunLightTextures
     }
 
     /// The locals pass's output, sized to the HDR target.

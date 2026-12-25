@@ -32,6 +32,8 @@ extension IlluminatoramaRenderer {
     public var shadowRasterBiasOverride: ShadowRasterBias? { get { kShadow.shadowRasterBiasOverride } set { kShadow.shadowRasterBiasOverride = newValue } _modify { yield &kShadow.shadowRasterBiasOverride } }
     public var substrateMeshKinds: Set<MeshKind> { get { kShadow.substrateMeshKinds } set { kShadow.substrateMeshKinds = newValue } _modify { yield &kShadow.substrateMeshKinds } }
     public var substrateDepthBias: Float { get { kShadow.substrateDepthBias } set { kShadow.substrateDepthBias = newValue } _modify { yield &kShadow.substrateDepthBias } }
+    /// See `ShadowKnobs.sunPenumbraRadians`.
+    public var sunPenumbraRadians: Float { get { kShadow.sunPenumbraRadians } set { kShadow.sunPenumbraRadians = newValue } }
     public var shadowPcfRadius: UInt32 { get { kShadow.shadowPcfRadius } set { kShadow.shadowPcfRadius = newValue } _modify { yield &kShadow.shadowPcfRadius } }
     public var shadowMaxDistance: Float { get { kShadow.shadowMaxDistance } set { kShadow.shadowMaxDistance = newValue } _modify { yield &kShadow.shadowMaxDistance } }
     /// See `ShadowKnobs.sunShadowCascadeCount`. Clamped to 1…3.

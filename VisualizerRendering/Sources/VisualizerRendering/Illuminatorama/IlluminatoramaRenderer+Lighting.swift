@@ -267,6 +267,14 @@ extension IlluminatoramaRenderer {
                     enc.setTexture(local, index: 4)
                     dispatch(enc, pipeline: split.locals, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
                 }
+                if let sun = split.sun, let smooth = split.sunSmooth, let lit = sunLightTextures() {   // DH-2010
+                    enc.setTexture(lit.raw, index: 30)
+                    enc.setComputePipelineState(sun)
+                    dispatch(enc, pipeline: sun, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                    enc.setTexture(lit.raw, index: 29); enc.setTexture(lit.smooth, index: 30)
+                    enc.setComputePipelineState(smooth)
+                    dispatch(enc, pipeline: smooth, width: width, height: height)
+                }
                 if part != 1 {
                     enc.setComputePipelineState(split.base)
                     enc.setTexture(gbs.hdrTexture, index: 4)

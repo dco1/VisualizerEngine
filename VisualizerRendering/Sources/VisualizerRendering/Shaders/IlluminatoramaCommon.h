@@ -146,7 +146,7 @@ struct FrameUniforms {
     float4x4 shadowVP2;
     // (x,y,z) = far-Z of cascades 0/1/2 in view space, expressed as positive
     // distances (the actual view-space Z values are negative).
-    float4   cascadeSplitsView;
+    float4   cascadeSplitsView;    // w = the sun's angular radius for a shadow-map penumbra, 0 = the fixed filter
     float    shadowBias;
     float    shadowSlopeBias;
     // Was `_padShadow` (`shadowEnabled`, never read — DH-0620; the kLightingShadowEnabled
