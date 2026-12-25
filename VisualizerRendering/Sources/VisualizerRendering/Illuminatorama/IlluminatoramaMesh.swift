@@ -290,6 +290,18 @@ public final class IlluminatoramaMesh {
         shadowPositions.buffer = buf
         return buf
     }
+    /// Cast from these positions wherever the packed copy is drawn, instead of the vertices' own (Daydream
+    /// DH-2011). A cut-out leaf card is far bigger than its leaf, and a pass too coarse to cut the outline out
+    /// draws it whole — ~2.8x the leaf's shade, a crown with its gaps closed. Handed cards shrunk to their leaf's
+    /// area, the same pass lets the right light through for nothing. One per vertex, in the vertices' order; shared
+    /// like the copy itself. False, and nothing changed, for a mesh that keeps no copy.
+    @discardableResult
+    public func setShadowPositions(_ positions: [SIMD3<Float>]) -> Bool {
+        guard positions.count == vertexCount, let buf = shadowPositionBuffer() else { return false }
+        let dst = buf.contents().bindMemory(to: Float.self, capacity: vertexCount * 3)
+        for (i, p) in positions.enumerated() { dst[i * 3] = p.x; dst[i * 3 + 1] = p.y; dst[i * 3 + 2] = p.z }
+        return true
+    }
     final class ShadowPositions { var made = false; var buffer: MTLBuffer? }
     private var shadowPositions = ShadowPositions()
 

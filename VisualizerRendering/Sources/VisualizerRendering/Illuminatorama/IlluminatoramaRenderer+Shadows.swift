@@ -1322,8 +1322,9 @@ extension IlluminatoramaRenderer {
     /// The cutout stage has a fragment, so a depth-only pass loses its fast path for every leaf draw —
     /// measured +1.3 ms of sun cascades on a close five-tree shot with all three cascades cut. Only the
     /// passes where a leaf's outline can resolve pay it: the near sun cascades
-    /// (`leafCutoutShadowCascades`) and spot slices. The far cascades and point-light faces draw whole
-    /// cards — there a leaf is a texel or two, its outline invisible.
+    /// (`leafCutoutShadowCascades`) and spot slices. The far cascades and point-light faces draw the
+    /// cards uncut — there a leaf is a texel or two, its outline invisible, but not its AREA: a mesh with
+    /// cutout cards should hand in ones shrunk to it (`setShadowPositions`, DH-2011).
     ///
     /// DH-1625 — it binds the vertices too: every other caster that keeps a packed copy of its
     /// positions draws from that with the positions stage (the cutout stage needs `cardUV`).
