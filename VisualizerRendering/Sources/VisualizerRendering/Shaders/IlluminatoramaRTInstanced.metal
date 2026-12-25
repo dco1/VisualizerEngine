@@ -269,6 +269,36 @@ static inline float3 reflLobeSample(PathGlossyLobe b, float2 xi, thread float3& 
     return w / max(layeredSmithG_IBL(b.NdotV, NdotL, b.roughness), 1e-6) / (1.0 + lv + ll);
 }
 
+/// Daydream DH-2020 — the SUN's highlight on a surface seen in a reflection: its specular and coat lobes toward the
+/// sun's disc, × the sun's irradiance, unshadowed. A reflected surface was shaded matte, so a table never showed the sun
+/// glinting off the window frame it mirrors (0.41 of Cycles at that end). The lobes are the path vertices' own.
+/// `minAlpha` floors them (a mirror-like hit is a dot few rays find).
+static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, constant RTInstUniforms& u, SecondaryScene sec,
+                                     texture2d<half, access::sample> dfgLUT, float minAlpha) {
+    const float3 Ld = normalize(u.sunDir);
+    const float nl = dot(h.N, Ld);
+    const float2 mr = secondaryMaterial(h.instanceID, sec.insts);
+    if (nl <= 0.0 || mr.x < 0.0 || all(u.sunColor <= 0.0) || thinSheetRatioFromLane(sec.insts[h.instanceID].nrm2.w) > 0.0)
+        return float3(0.0);
+    constexpr sampler ls(filter::linear, address::clamp_to_edge);
+    const float NdotV = saturate(dot(h.N, wo)), rB = max(max(0.045, u.pathGlossyMinRoughness), mr.y);
+    const MaterialLayers ml = illumiMaterialLayersAt(sec.layerInsts, h.instanceID, sec.layerCount);
+    const float2 cc = secondaryCoat(h.instanceID, sec.insts);
+    const float3 F0 = mix(cc.x > 0.0 ? illumiDielectricF0UnderCoat(ml, cc.x) : illumiDielectricF0(ml), saturate(A), mr.x);
+    const float rho = 0.5 * u.sunSoftnessRad;
+    float3 under = float3(1.0), f = float3(0.0); float pdf;
+    if (cc.x > 0.0) {
+        const float rC = max(max(0.045, u.pathGlossyMinRoughness), cc.y);
+        const float4 lutC = float4(dfgLUT.sample(ls, float2(NdotV, rC)));
+        const float3 cF0 = float3(illumiCoatF0(ml));
+        under = (1.0 - saturate(cc.x * layeredEnvSpecular(cF0, lutC.xy).x)) * mix(float3(1.0), illumiCoatColor(ml), saturate(cc.x));
+        f = pathGlossyEvalSource(pathGlossyLobe(h.N, wo, cF0, rC, float3(cc.x), lutC), Ld, rho, minAlpha, pdf);
+    }
+    const float4 lutB = float4(dfgLUT.sample(ls, float2(NdotV, rB)));
+    f += pathGlossyEvalSource(pathGlossyLobe(h.N, wo, F0, rB, under, lutB), Ld, rho, minAlpha, pdf);
+    return f * u.sunColor * nl;
+}
+
 /// DH-1308 INSTRUMENT: an independent estimator of the same vertex BSDF — no lobe pick, no VNDF: a cosine
 /// continuation weighted by the WHOLE stack, Wd·A + π·(f_spec + f_coat). Its window (aperture) NEE is the whole
 /// stack too; its sun and lamp NEE keep only the diffuse share, so it is a valid cross-check only with those
@@ -3042,6 +3072,15 @@ kernel void illumi_rt_lighting_tlas(
             // the still, so they skip this.
             const bool tracedHit = u.pathBounces > 0u && u.radCacheCell <= 0.0 && cardState == SURF_STAT_RESHADE
                                 && !ablReflShade;
+            // Daydream DH-2020 — the sun's own highlight on what the ray hit: neither the cache's cells (matte light only)
+            // nor the matte shading below carries it.
+            if (tracedHit && (u.reflSampling & 16u) != 0u && pHit.sunShadowProven == 0u) {
+                const float aFloor = max(u.pathGlossyLampMinRoughness * u.pathGlossyLampMinRoughness, rRough * rRough);
+                const float3 glint = reflHitSunGloss(h, -dir, secondaryAlbedo(h, secFull, sec, albedoAtlas), u, sec, dfgLUT, aFloor);
+                if (any(glint > 0.0))
+                    acc += rw * glint * secondarySunVisibility(isect, accel, h.P, h.N, Ld, pHit, seed)
+                         * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld);
+            }
             // The radiance cache already holds the light leaving this patch, averaged over many paths:
             // read it, putting the texture's own detail back over the cell's average. A fresh path per
             // reflection ray is the same light with one sample, and grains every mirror and metal.

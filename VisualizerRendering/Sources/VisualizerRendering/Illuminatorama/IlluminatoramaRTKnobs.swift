@@ -429,6 +429,8 @@ final class RTKnobs {
     var rtReflProgressiveCone: Bool = false
     /// Daydream DH-2021 — draw reflection rays from the GGX lobe itself instead of evenly from a narrow cone. Off by default.
     var rtReflGGXLobe: Bool = false
+    /// Daydream DH-2020 — a surface seen in a traced reflection shows the sun's highlight (path lane only). Off by default.
+    var rtReflHitSunGloss: Bool = false
     /// Daydream DH-2007 — a cloth's sheen takes the traced / grid bounce where that replaces the host's room fill,
     /// not the fill itself (`false`, the A/B lever).
     var rtSheenTracedLight: Bool = true
