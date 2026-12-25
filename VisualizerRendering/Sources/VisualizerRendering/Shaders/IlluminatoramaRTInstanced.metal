@@ -2707,6 +2707,9 @@ kernel void illumi_rt_lighting_tlas(
     float reflHitFraction = 0.0;
     bool  reflTraced = false;       // DH-0539 — this pixel cast reflection rays
     float reflDistAcc = 0.0; float reflDistN = 0.0;
+    // Bare wood reflects under 0.02 of what it sees: at that floor its own grain and joints stayed in the filtered
+    // signal and were blurred (DH-2019).
+    constexpr float kReflDemodFloor = 0.002;
     float3 reflFresS = float3(1.0);   // DH-0539 — fres × reflStrength, the demodulation
     float reflRough = lw.reflRoughness;
     // DH-1537 — the roughness cutoff is a FADE, not a step. A hard `<=` cut made the traced room reflection
@@ -3114,7 +3117,7 @@ kernel void illumi_rt_lighting_tlas(
         }
         acc += accSky; hits += skyMisses;
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;
-        reflFresS = max(fres * u.reflStrength, float3(0.02));
+        reflFresS = max(fres * u.reflStrength, float3(kReflDemodFloor));
         reflHitFraction = saturate(float(lobes > 1u ? baseHits : hits) / float(rrays) * u.reflStrength) * reflFade * reflWeight;
         reflTraced = reflDistN > 0.0;
         cacheTerms += (cacheRefl / float(rrays)) * fres * u.reflStrength * reflFade;
@@ -3164,7 +3167,11 @@ kernel void illumi_rt_lighting_tlas(
     }
     if (contactAOv < 1.0 && (u.pathFlags & kPathFlagNoReflSpecOcclusion) == 0u) {
         float NdotVc = saturate(dot(N, normalize(u.cameraWorldPos - P)));
-        reflection *= saturate(pow(NdotVc + contactAOv, exp2(-16.0 * roughness - 1.0)) - 1.0 + contactAOv);
+        const float reflOcc = saturate(pow(NdotVc + contactAOv, exp2(-16.0 * roughness - 1.0)) - 1.0 + contactAOv);
+        reflection *= reflOcc;
+        // Daydream DH-2019 — the specular filter works on what the lobe SAW; how much of it the crevice lets out is
+        // this pixel's own, like the Fresnel. Left in the filtered signal it was blurred out of every board joint.
+        reflFresS = max(reflFresS * reflOcc, float3(kReflDemodFloor));
     }
     float3 skySeenThrough = float3(0.0);
     if (u.reflReplacesIBL != 0u && reflHitFraction > 0.0) {

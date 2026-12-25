@@ -26,6 +26,9 @@ final class SpecDenoiseState {
     var sigmaZ: Float = 1
     var sigmaN: Float = 64
     var stillLumFloor: Float = 100
+    /// A still averages many frames, so it can afford to filter only across surfaces that face the same way: 5° of tilt
+    /// turns the reflected ray by 10°, about a satin lobe's width (Daydream DH-2019: ceiling board joints were softened).
+    var stillSigmaN: Float = 512
 
     var width = 0, height = 0
     var raw: MTLTexture!
@@ -64,6 +67,10 @@ extension IlluminatoramaRenderer {
     /// At or below this roughness a lobe is a mirror: no temporal history, no spatial filter.
     public var rtSpecularMirrorRoughness: Float {
         get { rts.spec.mirrorRoughness } set { rts.spec.mirrorRoughness = max(0, newValue) }
+    }
+    /// Exponent of the normal stop in a still (the live lane's is 64).
+    public var rtSpecularStillNormalExponent: Float {
+        get { rts.spec.stillSigmaN } set { rts.spec.stillSigmaN = max(1, newValue) }
     }
     /// Luminance-stop bandwidth floor in a still (relative to the pixel's own level). The default (100) is
     /// "no luminance stop": measured against a converged reference, a stop that keys on a NOISY neighbour
@@ -143,7 +150,7 @@ extension IlluminatoramaRenderer {
             // correlate them (the same reasoning as `rtGIStillPerFrame`'s bit 4 for the GI).
             flags: (s.needsFirstFrame ? 1 : 0) | (still ? 2 : 0),
             stepSize: 1,
-            sigmaL: s.sigmaL, sigmaZ: s.sigmaZ, sigmaN: s.sigmaN, clampSigma: s.clampSigma,
+            sigmaL: s.sigmaL, sigmaZ: s.sigmaZ, sigmaN: still ? s.stillSigmaN : s.sigmaN, clampSigma: s.clampSigma,
             mirrorRough: s.mirrorRoughness, fullRough: s.fullRoughness, alphaRough: s.alphaRough,
             maxLevels: UInt32(s.levels),
             // A still averages many independently filtered frames, so a luminance stop that keys on a NOISY

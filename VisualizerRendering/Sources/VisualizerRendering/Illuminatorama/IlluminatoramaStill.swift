@@ -122,6 +122,7 @@ public final class IlluminatoramaStillSession {
     private let o: IlluminatoramaStillOptions
     private let kinds: [IlluminatoramaStillFrame]
     private var index = 0
+    private var seeded = false
     /// DH-1291 — restarts taken after a failed frame, and the most a still may take before it settles for what it has.
     public private(set) var failedFrameRestarts = 0
     public static let maxFailedFrameRestarts = 3
@@ -184,6 +185,15 @@ public final class IlluminatoramaStillSession {
         // A warm-up frame only readies the sun's shadows and its light is thrown away, so it is not path traced
         // (Daydream High export at 1280×657: warm-up 9.4 → 3.0 s, pictures within run-to-run difference).
         r.rtPathTracedGI = kind == .warmup ? false : savedPathGI
+        // Daydream DH-2019 — every still draws the SAME random numbers. The sequences ran on from whatever was rendered
+        // before, so one view exported twice came out as two pictures: the few cache-build frames' own error sits in
+        // every pixel that reads the cache (2 % on a plain wall). The average starts on a multiple of 32, where a
+        // Sobol run of 32 frames covers its square evenly. Once per session: a sweep's shots keep their own noise.
+        if kind != .warmup, !seeded {
+            seeded = true
+            r.rts.rtGIProgressiveIndex = 0; r.rts.rtInstFrameSeed = 0; r.pfx.taaFrameIndex = 0
+        }
+        if case .accumulate(1) = kind, previous == .cacheBuild { r.rts.rtGIProgressiveIndex = (r.rts.rtGIProgressiveIndex + 31) / 32 * 32 }
         switch kind {
         case .warmup, .cacheBuild:
             // Held out of every accumulator: no jitter, and a blend of 1 so the history is
@@ -224,6 +234,7 @@ public final class IlluminatoramaStillSession {
         guard failedFrameRestarts < Self.maxFailedFrameRestarts else { return false }
         failedFrameRestarts += 1
         index = 0
+        seeded = false
         r.resetAOAccumulation()
         r.resetRTGIAccumulation()
         return true
