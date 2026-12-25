@@ -175,7 +175,9 @@ extension IlluminatoramaRenderer {
         // light-position shift across all cascades, not scaled per cascade — captured from
         // cascade 0 (the finest) on its iteration, reused by the coarser cascades after it.
         var jitterTexelWorld0: Float = 0
-        let turns = max(1, sunCascadeTurnFrames)
+        // Trees in the wind move without any caster change being recorded, so a map kept long would hold their shadows still
+        // and then jump: with wind on, never longer than every other frame (Daydream DH-2026).
+        let turns = max(1, treeWindStrength > 0 ? min(2, sunCascadeTurnFrames) : sunCascadeTurnFrames)
         shd.cascadeTurnClock &+= 1
 
         for c in 0..<count {
@@ -228,7 +230,10 @@ extension IlluminatoramaRenderer {
             if takesTurns {
                 if let held = shd.heldCascadeFits[c], (shd.cascadeTurnClock + c) % turns != 0,
                    held.toLight == toLight, held.mapWidth == shd.shadowMap.width,
-                   simd_length(center - held.center) + radius <= held.radius {
+                   simd_length(center - held.center) + radius <= held.radius,
+                   // …and is not much wider than this frame needs: moving in shrinks the slices, and a map fitted from
+                   // further out covers them with texels too coarse (DH-2026).
+                   held.radius <= radius * (1 + 2 * sunCascadeTurnMargin) + 1.0 / 16 {
                     shd.cascadeVPs[c] = held.vp
                     shd.cascadeFitsHeld += 1
                     continue
