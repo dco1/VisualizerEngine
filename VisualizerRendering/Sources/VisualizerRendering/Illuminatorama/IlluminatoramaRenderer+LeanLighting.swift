@@ -42,6 +42,9 @@ extension IlluminatoramaRenderer {
         get { kLighting.leanTonemapEnabled }
         set { kLighting.leanTonemapEnabled = newValue }
     }
+    /// Diagnostic: feature bits compiled out of every pixel, whatever the scene draws (wrong pictures: timing only).
+    nonisolated(unsafe) public static var leanDiagnosticClear: UInt32 = 0
+
     public var leanLightingMaterials: IlluminatoramaLeanMaterials {
         get { kLighting.leanLightingMaterials }
         set { kLighting.leanLightingMaterials = newValue }

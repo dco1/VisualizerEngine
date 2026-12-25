@@ -261,11 +261,15 @@ extension IlluminatoramaRenderer {
             // DH-1985 — split lighting: the tiled lights in a kernel of their own, then everything else.
             if twin == nil, diffSkyTarget == nil,
                let split = splitLightingPipelines(rtSun: rtSunShadowLightingActive, apertureGrid: apertureGrid), let local = splitLocalTexture() {
+                let tiled = tiledLightingPipelines(rtSun: rtSunShadowLightingActive, apertureGrid: apertureGrid, sunPass: split.sun != nil)
+                    .flatMap { encodeLightingTileLists(enc, lampSum: local) ? $0 : nil }   // DH-2016
                 let part = Self.splitLightingDiagnosticPart   // 0 = both (the feature); 1 / 2 = time one kernel alone
                 if part != 2 {
                     enc.setComputePipelineState(split.locals)
                     enc.setTexture(local, index: 4)
-                    dispatch(enc, pipeline: split.locals, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                    if let tiled { dispatchTiles(enc, tiled.locals, list: 0) } else {
+                        dispatch(enc, pipeline: split.locals, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                    }
                 }
                 if let sun = split.sun, let smooth = split.sunSmooth, let lit = sunLightTextures() {   // DH-2010
                     enc.setTexture(lit.raw, index: 30)
@@ -280,7 +284,11 @@ extension IlluminatoramaRenderer {
                     enc.setTexture(gbs.hdrTexture, index: 4)
                     enc.setTexture(local, index: 27)
                     if apertureGrid { bindApertureGrid(enc) }
-                    dispatch(enc, pipeline: split.base, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                    if let tiled {
+                        for (k, pipeline) in tiled.base.enumerated() { dispatchTiles(enc, pipeline, list: k + 1) }
+                    } else {
+                        dispatch(enc, pipeline: split.base, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
+                    }
                 }
                 Self.lightingThreadgroupSeen = SIMD2(UInt32(split.locals.maxTotalThreadsPerThreadgroup), UInt32(split.base.maxTotalThreadsPerThreadgroup))
                 enc.endEncoding()

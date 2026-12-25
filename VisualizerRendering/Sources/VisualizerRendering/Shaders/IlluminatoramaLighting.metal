@@ -1544,6 +1544,12 @@ constant bool kLightingSplitBase   = kLightingSplit == 2u || kLightingSplit == 3
 // Daydream DH-2010 — the sun's visibility (shadow, contact, cloud) from a kernel of its own, `illumi_sun_light`; the base pass reads it.
 constant bool kLightingSunPassFC [[function_constant(17)]];
 constant bool kLightingSunPass = is_function_constant_defined(kLightingSunPassFC) && kLightingSunPassFC;
+// Daydream DH-2016 — the kernel runs on a list of 16 px tiles (`illumi_light_tile_lists`), a threadgroup each; and the
+// form of it for tiles with no sky in them.
+constant bool kLightingTiledFC [[function_constant(18)]];
+constant bool kLightingNoSkyFC [[function_constant(19)]];
+constant bool kLightingTiled = is_function_constant_defined(kLightingTiledFC) && kLightingTiledFC;
+constant bool kLightingNoSky = is_function_constant_defined(kLightingNoSkyFC) && kLightingNoSkyFC;
 constant bool kLightingApertureGrid = kLightingSplit == 3u;   // DH-1992: the base pass, window proximity read from its volume
 
 kernel void illumi_lighting(
@@ -1644,6 +1650,9 @@ kernel void illumi_lighting(
     texture3d<half,  access::sample>        apertureGrid    [[texture(28), function_constant(kLightingApertureGrid)]],
     texture2d<float, access::read>          sunLightIn      [[texture(30), function_constant(kLightingSunPass)]],
     constant ApertureGridParams&            apertureGridP   [[buffer(16), function_constant(kLightingApertureGrid)]],
+    const device uint*                      tileList        [[buffer(17), function_constant(kLightingTiled)]],   // DH-2016
+    uint2                                   tileSlot        [[threadgroup_position_in_grid]],
+    uint2                                   inTile          [[thread_position_in_threadgroup]],
     uint2                                   gidIn           [[thread_position_in_grid]]
 ) {
     uint w = outHDR.get_width();
@@ -1651,6 +1660,7 @@ kernel void illumi_lighting(
     // Defocus shading rate (opt-in): the coarse variant runs a thread per 2×2 quad and shades its
     // top-left pixel; the skip variant leaves exactly those quads to it. Off ⇒ gid = gidIn.
     uint2 gid = kLightingCoarse ? gidIn * 2u : gidIn;
+    if (kLightingTiled) { uint t = tileList[tileSlot.x]; gid = uint2(t & 0xFFFFu, t >> 16u) * kLightTileSize + inTile; }
     if (gid.x >= w || gid.y >= h) return;
     const uint frameFlags = frame.frameFlags & kLightingFlagMask;   // the lean variant's constant bits
     if (kLightingShadingRate) {
@@ -1666,7 +1676,7 @@ kernel void illumi_lighting(
     float2 ndc = (float2(gid) + 0.5) / float2(w, h) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     if (kLightingSplitLocals && depth >= 0.99999) return;   // DH-1985 — sky: the base pass never reads this pixel's sum
-    if (depth >= 0.99999) {
+    if (!kLightingNoSky && depth >= 0.99999) {
         // Unproject a far-plane point and subtract the camera to get the
         // world-space view ray. (Cheaper than running invViewProj twice.)
         float4 farClip = float4(ndc, 1.0, 1.0);

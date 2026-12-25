@@ -1,0 +1,118 @@
+import Foundation
+import Metal
+
+/// Tile-listed split lighting's pipelines and buffers (`IlluminatoramaRenderer+TiledLighting.swift`).
+struct IlluminatoramaTiledLighting {
+    /// `locals` runs on list 0; `base` on lists 1...4 (full, indoors, outdoors, garden).
+    typealias Pipelines = (locals: MTLComputePipelineState, base: [MTLComputePipelineState])
+    var key: String?
+    var pipelines: Pipelines?
+    /// The lists, back to back, `capacity` tiles each.
+    var lists: MTLBuffer?
+    var capacity = 0
+    /// Each list's indirect dispatch: written 0, 1, 1 by the CPU, counted by the GPU; one buffer per frame in flight.
+    var args: [MTLBuffer] = []
+    var argsThisFrame: MTLBuffer?
+}
+
+/// **Split lighting on tile lists** (Daydream DH-2016). `illumi_light_tile_lists` sorts the frame's 16 px tiles by what is
+/// in them, and each of split lighting's kernels runs only where it is needed: the lamps' kernel on tiles a lamp reaches,
+/// the base kernel in the smallest form that draws the tile. A tile GPU sizes every thread for the widest path compiled in,
+/// so a bare wall otherwise pays for cloth, grain, leaves, hair and sky. Same pixels.
+extension IlluminatoramaRenderer {
+
+    /// Off by default: a host opts in, beside `splitLightingEnabled`.
+    nonisolated(unsafe) public static var tiledLightingEnabled = false
+
+    /// Whether the last lighting pass ran on tile lists (for tests and benches).
+    public var tiledLightingActive: Bool { Self.tiledLightingEnabled && splitLightingActive && gbs.tiledLighting.pipelines != nil }
+
+    /// Tiles in each list of the last frame the GPU finished with this ring slot (diagnostic).
+    public var tiledLightingCounts: [Int] {
+        guard let a = gbs.tiledLighting.argsThisFrame else { return [] }
+        let p = a.contents().bindMemory(to: UInt32.self, capacity: Self.tileListCount * 3)
+        return (0..<Self.tileListCount).map { Int(p[$0 * 3]) }
+    }
+
+    static let tileListCount = 5
+    /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in list order from 1:
+    /// full, indoors, outdoors, garden. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces.
+    private static let baseTileForms: [(clear: UInt32, noSky: Bool)] = {
+        let special = IlluminatoramaLeanMaterials.all.subtracting(.coat).rawValue | 1 << 11 | 1 << 12
+        let leaf: UInt32 = 1 << 10, indoor: UInt32 = 1 << 5, coat = IlluminatoramaLeanMaterials.coat.rawValue
+        return [(0, false), (special | leaf, true), (special | leaf | indoor, true), (special | coat | indoor, false)]
+    }()
+
+    /// The kernels, or nil: off, or one is still compiling (split lighting covers the whole frame meanwhile).
+    func tiledLightingPipelines(rtSun: Bool, apertureGrid: Bool, sunPass: Bool) -> IlluminatoramaTiledLighting.Pipelines? {
+        guard Self.tiledLightingEnabled, let lean = gbs.leanMasks else { return nil }
+        let frameKey = Self.lightingFeatureConstants(ibl: iblEnabled, shadow: shadowsEnabled, dfg: dfgLUTEnabled,
+                                                     rtSunShadow: rtSun, lean: lean).key + "-\(apertureGrid)\(sunPass)"
+        if frameKey == gbs.tiledLighting.key, let p = gbs.tiledLighting.pipelines { return p }
+        func variant(_ part: UInt32, clear: UInt32, noSky: Bool) -> MTLComputePipelineState? {
+            let (key, cv) = Self.lightingFeatureConstants(ibl: iblEnabled, shadow: shadowsEnabled, dfg: dfgLUTEnabled,
+                                                          rtSunShadow: rtSun, lean: SIMD2(lean.x, lean.y & ~clear))
+            var p = part, yes = true, sky = noSky, sun = sunPass && part != 1
+            cv.setConstantValue(&p, type: .uint, index: 15)
+            cv.setConstantValue(&sun, type: .bool, index: 17)
+            cv.setConstantValue(&yes, type: .bool, index: 18)
+            cv.setConstantValue(&sky, type: .bool, index: 19)
+            let name = key + "-tiled\(part)\(sun ? "s" : "")\(noSky ? "n" : "")"
+            return blockingLightingCompile || rtSun
+                ? engine.pipelineCache.pipelineState(name: "illumi_lighting", device: device, constants: cv, variantKey: name)
+                : engine.pipelineCache.pipelineStateAsync(name: "illumi_lighting", device: device, constants: cv, variantKey: name)
+        }
+        let basePart: UInt32 = apertureGrid ? 3 : 2
+        // Every variant is asked for before any is tested, so they compile side by side.
+        let locals = variant(1, clear: 0, noSky: false)
+        let base = Self.baseTileForms.map { variant(basePart, clear: $0.clear, noSky: $0.noSky) }.compactMap { $0 }
+        let group = Self.lightTileSize * Self.lightTileSize
+        guard let locals, base.count == Self.baseTileForms.count, ([locals] + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
+            gbs.tiledLighting.key = nil; gbs.tiledLighting.pipelines = nil
+            return nil
+        }
+        gbs.tiledLighting.key = frameKey
+        gbs.tiledLighting.pipelines = (locals, base)
+        return gbs.tiledLighting.pipelines
+    }
+
+    /// Sort this frame's tiles into the lists, in the lighting encoder (its bindings are the ones the kernel reads),
+    /// and clear the lamps' sum where no lamp reaches.
+    func encodeLightingTileLists(_ enc: MTLComputeCommandEncoder, lampSum: MTLTexture) -> Bool {
+        guard let pipe = engine.pipelineCache.pipelineState(name: "illumi_light_tile_lists", device: device) else { return false }
+        let size = Self.lightTileSize
+        let tilesWide = (gbs.hdrTexture.width + size - 1) / size, tilesHigh = (gbs.hdrTexture.height + size - 1) / size
+        let tiles = tilesWide * tilesHigh, word = MemoryLayout<UInt32>.stride
+        if gbs.tiledLighting.capacity != tiles || gbs.tiledLighting.lists == nil {
+            gbs.tiledLighting.lists = device.makeBuffer(length: Self.tileListCount * tiles * word, options: .storageModePrivate)
+            gbs.tiledLighting.lists?.label = "Illuminatorama.lighting.tileLists"
+            gbs.tiledLighting.capacity = tiles
+        }
+        if gbs.tiledLighting.args.count != lts.frameUniformRing.count {
+            gbs.tiledLighting.args = (0..<lts.frameUniformRing.count).compactMap { _ in
+                device.makeBuffer(length: Self.tileListCount * 3 * word, options: .storageModeShared)
+            }
+        }
+        guard let lists = gbs.tiledLighting.lists, gbs.tiledLighting.args.count == lts.frameUniformRing.count else { return false }
+        let args = gbs.tiledLighting.args[lts.frameRingIndex]
+        let p = args.contents().bindMemory(to: UInt32.self, capacity: Self.tileListCount * 3)
+        for k in 0..<Self.tileListCount { p[k * 3] = 0; p[k * 3 + 1] = 1; p[k * 3 + 2] = 1 }
+        gbs.tiledLighting.argsThisFrame = args
+        enc.setComputePipelineState(pipe)
+        enc.setTexture(lampSum, index: 4)
+        enc.setBuffer(lists, offset: 0, index: 17)
+        enc.setBuffer(args, offset: 0, index: 18)
+        dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh, maxThreadsOverride: Self.lightTileThreadgroupMax)
+        return true
+    }
+
+    /// Run `pipeline` over one list, a threadgroup per tile.
+    func dispatchTiles(_ enc: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState, list: Int) {
+        guard let lists = gbs.tiledLighting.lists, let args = gbs.tiledLighting.argsThisFrame else { return }
+        let word = MemoryLayout<UInt32>.stride
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(lists, offset: list * gbs.tiledLighting.capacity * word, index: 17)
+        enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: list * 3 * word,
+                                 threadsPerThreadgroup: MTLSize(width: Self.lightTileSize, height: Self.lightTileSize, depth: 1))
+    }
+}

@@ -180,3 +180,68 @@ kernel void illumi_light_tiles(
     }
     for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = mask[k];
 }
+
+// ── Which kernel each tile needs (Daydream DH-2016) ─────────────────────────────────────────────────
+// Split lighting's kernels run on lists of tiles instead of the whole frame: the lamps' kernel where a lamp's bit is set,
+// and the base kernel in the smallest form that draws the tile. A tile GPU sizes every thread for the widest path compiled
+// in, so a bare wall otherwise pays for cloth, grain, leaves, hair and the sky. The tests are the lighting kernel's own,
+// so a tile's pixels are the ones the full kernel would write.
+//   list 0  lamps     — some light reaches the tile (elsewhere this kernel writes the lamps' sum itself: 0. The base kernel
+//                       could ask the mask instead, but that read alone cost it 0.5 ms a frame on an M1 Max)
+//   list 1  full      — whatever fits none of the others
+//   list 2  indoors   — opaque untagged surfaces, coated or not
+//   list 3  outdoors  — the same with no indoor pixel
+//   list 4  garden    — outdoors: leaves, sky and uncoated untagged surfaces
+// `args`: each list's indirect dispatch (the host resets it to 0, 1, 1). `lists`: each list's tiles, x | y << 16.
+kernel void illumi_light_tile_lists(
+    constant FrameUniforms&         frame      [[buffer(0)]],
+    const device uint*              tileMasks  [[buffer(12)]],
+    device atomic_uint*             args       [[buffer(18)]],
+    device uint*                    lists      [[buffer(17)]],
+    texture2d<half, access::sample> gNormalRgh [[texture(1)]],
+    texture2d<half, access::sample> gEmission  [[texture(2)]],
+    texture2d<half, access::write>  lampSum    [[texture(4)]],
+    texture2d<uint, access::sample> gLayer     [[texture(18)]],
+    uint2                           tile       [[thread_position_in_grid]])
+{
+    uint w = gNormalRgh.get_width(), h = gNormalRgh.get_height();
+    uint tilesWide = (w + kLightTileSize - 1u) / kLightTileSize;
+    uint tilesHigh = (h + kLightTileSize - 1u) / kLightTileSize;
+    if (tile.x >= tilesWide || tile.y >= tilesHigh) return;
+    uint index = tile.y * tilesWide + tile.x, capacity = tilesWide * tilesHigh, packed = tile.x | (tile.y << 16u);
+    uint2 p0 = tile * kLightTileSize, p1 = min(p0 + kLightTileSize, uint2(w, h));
+
+    uint lit = frame.pointLightCount + frame.spotLightCount + frame.areaLightCount > kLightTileBits ? 1u : 0u;
+    for (uint k = 0u; k < kLightTileWords; ++k) lit |= tileMasks[index * kLightTileWords + k];
+    if (lit != 0u) {
+        lists[atomic_fetch_add_explicit(&args[0], 1u, memory_order_relaxed)] = packed;
+    } else {
+        for (uint y = p0.y; y < p1.y; ++y)
+            for (uint x = p0.x; x < p1.x; ++x) lampSum.write(half4(0.0h, 0.0h, 0.0h, 1.0h), uint2(x, y));
+    }
+
+    // Four texels a call, as `illumi_light_tiles` scans its depth.
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float2 invSize = 1.0 / float2(w, h);
+    bool untagged = true, orLeaf = true, coated = false, sheen = false, indoors = false;
+    for (uint y = p0.y; y < p1.y; y += 2u) {
+        for (uint x = p0.x; x < p1.x; x += 2u) {
+            float2 uv = (float2(x, y) + 1.0) * invSize;
+            half4 tag = gNormalRgh.gather(s, uv, int2(0), component::w);   // 1 = opaque and untagged, < 0.5 a leaf; the sky is cleared to 0
+            half4 em  = gEmission.gather(s, uv, int2(0), component::w);    // > 0.001 a coat, < -0.001 a sheen
+            bool4 bare = tag >= 1.0h && tag <= 1.001h;
+            untagged = untagged && all(bare);
+            orLeaf   = orLeaf && all(bare || tag < 0.5h);
+            coated   = coated || any(em > 0.001h);
+            sheen    = sheen || any(em < -0.001h);
+            if (frame.interiorMask != 0u) {
+                uint4 l = gLayer.gather(s, uv);
+                indoors = indoors || any(l != 0xFFFFFFFFu && (l & frame.interiorMask) != 0u);
+            }
+        }
+    }
+    uint list = 1u;
+    if (!sheen && untagged)                               list = indoors ? 2u : 3u;
+    else if (!sheen && orLeaf && !coated && !indoors)     list = 4u;
+    lists[list * capacity + atomic_fetch_add_explicit(&args[list * 3u], 1u, memory_order_relaxed)] = packed;
+}
