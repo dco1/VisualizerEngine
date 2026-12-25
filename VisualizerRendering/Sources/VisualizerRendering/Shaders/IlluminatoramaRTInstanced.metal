@@ -240,6 +240,35 @@ struct RTInstUniforms {
 #define kPathFlagDebugNoApertures 8u
 /// DH-1308 INSTRUMENT: glossy vertices never pick a glossy lobe (their diffuse share alone). Never set by a host.
 #define kPathFlagDebugGlossyDiffuseOnly 4096u
+/// Daydream DH-2021 — the reflection's GGX lobe, its weights divided by the split-sum reflectance
+/// the pixel multiplies by afterwards. Drawing rays evenly in a cone of 1.2 α put half of them within 0.85 α of the mirror
+/// direction where GGX's median is near 2 α. The per-ray weight matters as much as the shape: at grazing the far rays
+/// reflect several times what the near ones do (Fresnel at their own half-angle), and they are the ones that see the
+/// windows; the same lobe averaged flat left floors and ceilings a quarter too dark.
+static inline PathGlossyLobe reflLobe(float3 V, float3 N, float3 F0, float roughness,
+                                      texture2d<half, access::sample> dfgLUT) {
+    constexpr sampler ls(filter::linear, address::clamp_to_edge);
+    float2 ab = float2(dfgLUT.sample(ls, float2(saturate(dot(N, V)), roughness)).rg);
+    PathGlossyLobe b = pathGlossyLobe(N, V, F0, roughness, float3(1.0), float4(ab, 0.0, 0.0));
+    b.scale = 1.0 / max(F0 * ab.x + ab.y, float3(1e-3));
+    return b;
+}
+
+/// One ray of that lobe and its weight. The split-sum table the pixel multiplies by was baked with the Schlick-GGX image-
+/// lighting shadowing (k = α/2), which loses a fifth of a satin surface's grazing reflectance against the exact Smith
+/// term Cycles uses (0.071 for 0.087 on a ceiling at N·V 0.38). The ray's own weight carries the exact, height-correlated
+/// term over that table, so the product is the exact reflectance.
+static inline float3 reflLobeSample(PathGlossyLobe b, float2 xi, thread float3& dir) {
+    float pdf = 0.0;
+    float3 w = pathGlossySample(b, xi, dir, pdf);
+    float NdotL = dot(b.N, dir);
+    if (NdotL <= 0.0) return float3(0.0);
+    float a2 = b.alpha * b.alpha;
+    float lv = 0.5 * (sqrt(1.0 + a2 * (1.0 / (b.NdotV * b.NdotV) - 1.0)) - 1.0);
+    float ll = 0.5 * (sqrt(1.0 + a2 * (1.0 / max(NdotL * NdotL, 1e-8) - 1.0)) - 1.0);
+    return w / max(layeredSmithG_IBL(b.NdotV, NdotL, b.roughness), 1e-6) / (1.0 + lv + ll);
+}
+
 /// DH-1308 INSTRUMENT: an independent estimator of the same vertex BSDF — no lobe pick, no VNDF: a cosine
 /// continuation weighted by the WHOLE stack, Wd·A + π·(f_spec + f_coat). Its window (aperture) NEE is the whole
 /// stack too; its sun and lamp NEE keep only the diffuse share, so it is a valid cross-check only with those
@@ -2854,6 +2883,9 @@ kernel void illumi_rt_lighting_tlas(
         }
         const uint lobes = pCoat > 0.0 ? 2u : 1u;
         uint baseHits = 0u;
+        const bool reflGGX = (u.reflSampling & 8u) != 0u;   // DH-2021 — the lobe's own shape
+        const PathGlossyLobe lobeBase = reflLobe(V, N, F0, reflRough, dfgLUT);
+        const PathGlossyLobe lobeCoat = reflLobe(V, Nc, float3(0.04), coatTraceRough, dfgLUT);
         for (uint i = 0; i < rrays * lobes; ++i) {
             float rRough = reflRough; float3 rw = float3(1.0);
             float3 Rr = R, Nr = N;
@@ -2866,11 +2898,21 @@ kernel void illumi_rt_lighting_tlas(
             }
             float3 dir = Rr;
             if (secondaryConeVisible(rRough, kReflConeK)) {
-                if ((u.reflSampling & 1u) != 0u) {   // DH-0952 — the pixel's progressive Sobol stream
-                    float2 cq = illumiSobolOwen2DShuffled(reflIndex * rrays + i / lobes, reflSobolSeed);
-                    dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), cq.x, cq.y);
+                // DH-0952 — the pixel's progressive Sobol stream
+                float2 cq = (u.reflSampling & 1u) != 0u ? illumiSobolOwen2DShuffled(reflIndex * rrays + i / lobes, reflSobolSeed)
+                                                        : float2(0.0);
+                if ((u.reflSampling & 1u) == 0u) { cq.x = rnd(seed); cq.y = rnd(seed); }
+                if (reflGGX) {   // DH-2021
+                    rw *= reflLobeSample(pickCoat ? lobeCoat : lobeBase, cq, dir);
+                    if (all(rw <= 0.0)) {
+                        // Below the surface: a true zero of the lobe (the split-sum weight already counts it). The
+                        // stand-in sky still leaves for it, and the filter must see the zero.
+                        hits += 1u; if (!pickCoat) baseHits += 1u;
+                        reflDistAcc += u.reflMaxDist; reflDistN += 1.0;
+                        continue;
+                    }
                 } else {
-                    dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), rnd(seed), rnd(seed));
+                    dir = coneSample(Rr, secondaryConeRad(rRough, kReflConeK), cq.x, cq.y);
                 }
             }
             // DH-1961 — a cone sample below the surface is FOLDED back above it, not dropped. A dropped sample
@@ -3102,7 +3144,13 @@ kernel void illumi_rt_lighting_tlas(
             isect.accept_any_intersection(true);
             for (uint k = 0u; k < kReflSkyRays; ++k) {
                 float2 q = illumiSobolOwen2DShuffled(reflIndex * kReflSkyRays + k, reflSobolSeed ^ 0x5bd1e995u);
-                float3 dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), q.x, q.y);
+                float3 dir, rwS = rwBase;
+                if (reflGGX) {
+                    rwS *= reflLobeSample(lobeBase, q, dir);
+                    if (all(rwS <= 0.0)) continue;
+                } else {
+                    dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), q.x, q.y);
+                }
                 float dn = dot(dir, N);
                 if (dn < 0.0) dir -= 2.0 * dn * N;   // folded back above the surface, as the shaded ray is
                 ray sr; sr.origin = Pofs; sr.direction = dir;
@@ -3110,7 +3158,7 @@ kernel void illumi_rt_lighting_tlas(
                 if (isect.intersect(sr, accel, 0x05u).type != intersection_type::none) continue;   // 0x04: as above
                 float3 sky = skyEquirect.sample(skySampX, dirToEquirectUV(dir)).rgb;
                 if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
-                accSky += sky * u.skyIntensity * rwBase;
+                accSky += sky * u.skyIntensity * rwS;
             }
             isect.accept_any_intersection(false);
             accSky *= float(rrays) / float(rrays + kReflSkyRays);

@@ -427,6 +427,8 @@ final class RTKnobs {
     /// Daydream DH-0952 — draw the reflection cone from the pixel's progressive Sobol stream (frame-contiguous,
     /// like the GI's) instead of an independent PCG draw per frame. Same cost; an averaged still converges faster.
     var rtReflProgressiveCone: Bool = false
+    /// Daydream DH-2021 — draw reflection rays from the GGX lobe itself instead of evenly from a narrow cone. Off by default.
+    var rtReflGGXLobe: Bool = false
     /// Daydream DH-2007 — a cloth's sheen takes the traced / grid bounce where that replaces the host's room fill,
     /// not the fill itself (`false`, the A/B lever).
     var rtSheenTracedLight: Bool = true

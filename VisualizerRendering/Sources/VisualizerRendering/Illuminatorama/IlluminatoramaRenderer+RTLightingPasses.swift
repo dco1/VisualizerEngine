@@ -53,7 +53,7 @@ extension IlluminatoramaRenderer {
         let reflStride = (taaStillAccumulation && !rts.spec.enabled) ? UInt32(max(1, min(8, rtReflStillStride))) : 1
         let reflStrideLimit = UInt32(max(0, min(255, (rtReflStillStrideMaxRoughness * 255).rounded())))
         let reflStrideFLimit = UInt32(max(0, min(255, (rtReflStillStrideMaxFresnel * 255).rounded())))
-        u.reflSampling = (rtReflProgressiveCone ? 1 : 0) | (rtReflThinCoatReadsCache ? 0 : 2)
+        u.reflSampling = (rtReflProgressiveCone ? 1 : 0) | (rtReflThinCoatReadsCache ? 0 : 2) | (rtReflGGXLobe ? 8 : 0)
             | (rtSheenTracedLight && rtPathTracedGI && diffSkyHandoffActive ? 4 : 0) | (reflStride << 8) | (reflStrideLimit << 16) | (reflStrideFLimit << 24)
         rts.rtGIProgressiveIndex &+= 1
         // DH-0896 — a reflection hit REPLACES the sky the deferred pass put there.

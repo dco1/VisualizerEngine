@@ -99,6 +99,7 @@ extension IlluminatoramaRenderer {
     public var rtReflRays: Int { get { kRT.rtReflRays } set { kRT.rtReflRays = newValue } _modify { yield &kRT.rtReflRays } }
     public var rtSheenTracedLight: Bool { get { kRT.rtSheenTracedLight } set { kRT.rtSheenTracedLight = newValue } _modify { yield &kRT.rtSheenTracedLight } }
     public var rtReflThinCoatReadsCache: Bool { get { kRT.rtReflThinCoatReadsCache } set { kRT.rtReflThinCoatReadsCache = newValue } _modify { yield &kRT.rtReflThinCoatReadsCache } }
+    public var rtReflGGXLobe: Bool { get { kRT.rtReflGGXLobe } set { kRT.rtReflGGXLobe = newValue } _modify { yield &kRT.rtReflGGXLobe } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }
     public var rtReflStillStride: Int { get { kRT.rtReflStillStride } set { kRT.rtReflStillStride = newValue } _modify { yield &kRT.rtReflStillStride } }
     public var rtReflStillStrideMaxFresnel: Float { get { kRT.rtReflStillStrideMaxFresnel } set { kRT.rtReflStillStrideMaxFresnel = newValue } _modify { yield &kRT.rtReflStillStrideMaxFresnel } }
