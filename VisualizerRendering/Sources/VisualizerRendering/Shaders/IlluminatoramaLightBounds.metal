@@ -165,6 +165,10 @@ kernel void illumi_light_tiles(
             float  r = areaLights[a].radius;
             reach = !(lightTileDist2(c, lo, hi) > r * r);
             if ((areaLights[a].layerMask & tileLayers) == 0u) reach = false;
+            // Bit 2 of `enabled`: the bounced-light grid answers for the windows on every indoor pixel (`gridOwnsApertures`
+            // in the lighting kernel), so on a tile with nothing else in it they are no lights at all (Daydream DH-2027).
+            if ((enabled & 4u) != 0u && areaLights[a].isAperture > 0.5 && frame.interiorMask != 0u
+                && (tileLayers & ~frame.interiorMask) == 0u) reach = false;
             if (reach && areaLights[a].twoSided <= 0.5) {
                 float3 nL = cross(areaLights[a].ex, areaLights[a].ey);
                 float  nl = length(nL);
@@ -186,12 +190,13 @@ kernel void illumi_light_tiles(
 // and the base kernel in the smallest form that draws the tile. A tile GPU sizes every thread for the widest path compiled
 // in, so a bare wall otherwise pays for cloth, grain, leaves, hair and the sky. The tests are the lighting kernel's own,
 // so a tile's pixels are the ones the full kernel would write.
-//   list 0  lamps     — some light reaches the tile (elsewhere this kernel writes the lamps' sum itself: 0. The base kernel
+//   list 0  lamps     — some light reaches the tile, a rectangular one among them (list 5: none is; elsewhere this kernel writes the lamps' sum itself: 0. The base kernel
 //                       could ask the mask instead, but that read alone cost it 0.5 ms a frame on an M1 Max)
 //   list 1  full      — whatever fits none of the others
 //   list 2  indoors   — opaque untagged surfaces, coated or not
 //   list 3  outdoors  — the same with no indoor pixel
 //   list 4  garden    — outdoors: leaves, sky and uncoated untagged surfaces
+//   list 5  bulbs     — lamps, none of them rectangular: their code alone cost 0.55 ms where nothing ran it (DH-2027)
 // `args`: each list's indirect dispatch (the host resets it to 0, 1, 1). `lists`: each list's tiles, x | y << 16.
 kernel void illumi_light_tile_lists(
     constant FrameUniforms&         frame      [[buffer(0)]],
@@ -211,10 +216,18 @@ kernel void illumi_light_tile_lists(
     uint index = tile.y * tilesWide + tile.x, capacity = tilesWide * tilesHigh, packed = tile.x | (tile.y << 16u);
     uint2 p0 = tile * kLightTileSize, p1 = min(p0 + kLightTileSize, uint2(w, h));
 
-    uint lit = frame.pointLightCount + frame.spotLightCount + frame.areaLightCount > kLightTileBits ? 1u : 0u;
-    for (uint k = 0u; k < kLightTileWords; ++k) lit |= tileMasks[index * kLightTileWords + k];
+    uint areaBit0 = frame.pointLightCount + frame.spotLightCount;
+    bool rects = areaBit0 + frame.areaLightCount > kLightTileBits;   // (past the bits: lit by anything)
+    uint lit = rects ? 1u : 0u;
+    for (uint k = 0u; k < kLightTileWords; ++k) {
+        uint m = tileMasks[index * kLightTileWords + k];
+        lit |= m;
+        uint first = areaBit0 > k * 32u ? min(areaBit0 - k * 32u, 32u) : 0u;   // this word's first area light
+        if (first < 32u) rects = rects || (m >> first) != 0u;
+    }
     if (lit != 0u) {
-        lists[atomic_fetch_add_explicit(&args[0], 1u, memory_order_relaxed)] = packed;
+        uint lamps = rects ? 0u : 5u;
+        lists[lamps * capacity + atomic_fetch_add_explicit(&args[lamps * 3u], 1u, memory_order_relaxed)] = packed;
     } else {
         for (uint y = p0.y; y < p1.y; ++y)
             for (uint x = p0.x; x < p1.x; ++x) lampSum.write(half4(0.0h, 0.0h, 0.0h, 1.0h), uint2(x, y));

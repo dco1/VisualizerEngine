@@ -267,7 +267,10 @@ extension IlluminatoramaRenderer {
                 if part != 2 {
                     enc.setComputePipelineState(split.locals)
                     enc.setTexture(local, index: 4)
-                    if let tiled { dispatchTiles(enc, tiled.locals, list: 0) } else {
+                    if let tiled {
+                        dispatchTiles(enc, tiled.locals, list: 0)
+                        dispatchTiles(enc, tiled.bulbs, list: 5)   // DH-2027
+                    } else {
                         dispatch(enc, pipeline: split.locals, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
                     }
                 }

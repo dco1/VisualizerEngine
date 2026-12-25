@@ -14,6 +14,9 @@ extension IlluminatoramaRenderer {
     /// A/B lever (DH-1977): the tile masks also apply the light layers. Off ⇒ reach only, as before.
     nonisolated(unsafe) public static var lightTileLayersEnabled = true
 
+    /// A/B lever for the above.
+    nonisolated(unsafe) public static var lightTileDropsGridWindows = true
+
     /// Threads per threadgroup for the light-tile kernel (nil = the pipeline's maximum). A/B lever.
     nonisolated(unsafe) public static var lightTileThreadgroupMax: Int? = 256
 
@@ -62,6 +65,9 @@ extension IlluminatoramaRenderer {
         } else {
             enc.setTexture(gbs.gbufferLayer, index: 4)
         }
+        // Bit 2: the live bounced-light grid stands in for the windows indoors (the lighting kernel's own test), so an indoor
+        // tile lists none of them (Daydream DH-2027).
+        if enabled & 2 != 0, Self.lightTileDropsGridWindows, liveGIReadable, lgi.grid.params.z > 0.5 { enabled |= 4 }
         enc.setBytes(&enabled, length: MemoryLayout<UInt32>.stride, index: 13)
         enc.setTexture(depth, index: 3)
         // DH-1977 — 256 threads a group, not the pipeline's maximum: 0.88 -> 0.52 ms on a 132 x 75 tile grid

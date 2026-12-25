@@ -3,8 +3,8 @@ import Metal
 
 /// Tile-listed split lighting's pipelines and buffers (`IlluminatoramaRenderer+TiledLighting.swift`).
 struct IlluminatoramaTiledLighting {
-    /// `locals` runs on list 0; `base` on lists 1...4 (full, indoors, outdoors, garden).
-    typealias Pipelines = (locals: MTLComputePipelineState, base: [MTLComputePipelineState])
+    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on list 5; `base` on lists 1...4 (full, indoors, outdoors, garden).
+    typealias Pipelines = (locals: MTLComputePipelineState, bulbs: MTLComputePipelineState, base: [MTLComputePipelineState])
     var key: String?
     var pipelines: Pipelines?
     /// The lists, back to back, `capacity` tiles each.
@@ -34,7 +34,7 @@ extension IlluminatoramaRenderer {
         return (0..<Self.tileListCount).map { Int(p[$0 * 3]) }
     }
 
-    static let tileListCount = 5
+    static let tileListCount = 6
     /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in list order from 1:
     /// full, indoors, outdoors, garden. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces.
     private static let baseTileForms: [(clear: UInt32, noSky: Bool)] = {
@@ -65,14 +65,15 @@ extension IlluminatoramaRenderer {
         let basePart: UInt32 = apertureGrid ? 3 : 2
         // Every variant is asked for before any is tested, so they compile side by side.
         let locals = variant(1, clear: 0, noSky: false)
+        let bulbs = variant(1, clear: 1 << 2, noSky: false)   // kLFArea
         let base = Self.baseTileForms.map { variant(basePart, clear: $0.clear, noSky: $0.noSky) }.compactMap { $0 }
         let group = Self.lightTileSize * Self.lightTileSize
-        guard let locals, base.count == Self.baseTileForms.count, ([locals] + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
+        guard let locals, let bulbs, base.count == Self.baseTileForms.count, ([locals, bulbs] + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
             gbs.tiledLighting.key = nil; gbs.tiledLighting.pipelines = nil
             return nil
         }
         gbs.tiledLighting.key = frameKey
-        gbs.tiledLighting.pipelines = (locals, base)
+        gbs.tiledLighting.pipelines = (locals, bulbs, base)
         return gbs.tiledLighting.pipelines
     }
 
