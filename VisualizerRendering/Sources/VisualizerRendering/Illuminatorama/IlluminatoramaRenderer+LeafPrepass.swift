@@ -18,6 +18,14 @@ extension IlluminatoramaRenderer {
         return String(cString: v) != "0"
     }()
 
+    /// Daydream DH-2014 — a prepassed leaf whose mesh is `plainSurface` runs the slim fragment. Env
+    /// `ILLUMINATORAMA_PLAIN_LEAVES=0` turns it off.
+    nonisolated(unsafe) public static var plainLeavesEnabled =
+        getenv("ILLUMINATORAMA_PLAIN_LEAVES").map { String(cString: $0) != "0" } ?? true
+    func leafPrepassPlain(extended: Bool) -> MTLRenderPipelineState? {
+        Self.plainLeavesEnabled && !extended ? plainGBufferPipelines()?.base : nil
+    }
+
     /// Draw order in the G-buffer pass: solid groups, then cutout leaves, then stand-in cards (DH-1989).
     /// Env `ILLUMINATORAMA_PUNCH_THROUGH_LAST=0` restores registration order.
     nonisolated(unsafe) public static var punchThroughDrawsLast: Bool = {

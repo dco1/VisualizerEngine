@@ -218,6 +218,8 @@ extension IlluminatoramaRenderer {
         }
         }
         var leafEqualBound = false
+        let plainLeaves = leafPrepassPlain(extended: extended)   // DH-2014
+        var plainLeafBound = false
         // DH-1989 — SOLID geometry first, then cutout leaves, then stand-in cards. A fragment that may discard
         // is tested only against the depth already written when it is drawn (the tile's hidden-surface removal
         // cannot defer it), so drawn before the house and the ground it shaded everything they later covered.
@@ -283,7 +285,11 @@ extension IlluminatoramaRenderer {
             } else if mesh.leafCutout, leafCutoutEnabled, let cp = leafCutoutGBufferPipeline(extended: extended) {
                 // DH-1989 — a prepassed leaf already owns its pixel's depth: it draws with the ORDINARY fragment (no
                 // discard, so the tile can defer it) under `equal`, and exactly the winning layer runs the material.
-                if !cutoutBound || octaBound { enc.setRenderPipelineState(leafPrepassed ? basePipe : cp) }   // DH-1487
+                let slim = leafPrepassed && plainLeaves != nil && mesh.plainSurface && mesh.verticesArePlain ? plainLeaves : nil
+                if !cutoutBound || octaBound || plainLeafBound != (slim != nil) {
+                    enc.setRenderPipelineState(slim ?? (leafPrepassed ? basePipe : cp))   // DH-1487
+                    plainLeafBound = slim != nil
+                }
                 cutoutBound = true
                 octaBound = false
                 prevVertsBound = false

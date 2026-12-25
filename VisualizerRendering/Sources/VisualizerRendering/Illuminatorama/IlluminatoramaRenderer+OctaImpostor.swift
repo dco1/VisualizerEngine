@@ -19,6 +19,9 @@ extension IlluminatoramaRenderer {
             c.setConstantValue(&ext, type: .bool, index: 11)
             c.setConstantValue(&off, type: .bool, index: 12)
             c.setConstantValue(&off, type: .bool, index: 13)
+            // DH-2014 — a stand-in has no uv, tangent or skin tag: the slim fragment draws the same pixels.
+            var plain = true
+            if !extended && Self.plainLeavesEnabled { c.setConstantValue(&plain, type: .bool, index: 14) }
             d.fragmentFunction = try library.makeFunction(name: "illumi_octa_fs", constantValues: c)
         } catch {
             Self.log.error("octahedral impostor G-buffer: compile failed: \(error.localizedDescription)")
