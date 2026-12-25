@@ -119,7 +119,15 @@ constant bool kLeafCutout [[function_constant(13)]];
 // gated on `!kGBufferPlain`, so this variant draws the pixels the uber shader would and compiles the rest
 // out. Undefined (every other pipeline) ⇒ false ⇒ the shader as it always was.
 constant bool kGBufferPlainFC [[function_constant(14)]];
-constant bool kGBufferPlain = is_function_constant_defined(kGBufferPlainFC) && kGBufferPlainFC;
+constant bool kGBufferSlim = is_function_constant_defined(kGBufferPlainFC) && kGBufferPlainFC;
+// Daydream DH-2015: the slim variant with some of its branches kept (`IlluminatoramaSurfaceFeatures`, the host's mirror).
+constant uint kGBufferKeepFC [[function_constant(15)]];
+constant uint kGBufferKeep = is_function_constant_defined(kGBufferKeepFC) ? kGBufferKeepFC : 0u;
+constant bool kGBufferMaps   = !kGBufferSlim || (kGBufferKeep & 1u) != 0u;   // colour, normal, metallic, roughness slices
+constant bool kGBufferTri    = !kGBufferSlim || (kGBufferKeep & 2u) != 0u;   // read over three projections
+constant bool kGBufferTags   = !kGBufferSlim || (kGBufferKeep & 4u) != 0u;   // vertex tags: soil, casing, plush, rind, veins, hue, glow
+constant bool kGBufferExtras = !kGBufferSlim || (kGBufferKeep & 8u) != 0u;   // knots, panels, UV warp, wear, carpet, emission slice
+constant bool kGBufferPlain  = kGBufferSlim && (kGBufferKeep & 16u) == 0u;   // no bark, no detail relief
 
 /// Host mirror: `IlluminatoramaInteriorMapping.GPU`. Metres, in the PANE's frame: u along the
 /// mesh tangent (the pane's width), v world-up, w into the room (−normal).

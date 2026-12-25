@@ -173,6 +173,8 @@ extension IlluminatoramaRenderer {
         var interiorBound = false
         var cutoutBound = false   // DH-1487
         var octaBound = false     // DH-1973
+        let variants = Self.surfaceVariantsEnabled && !extended && plain == nil   // DH-2015
+        var solidPipe = basePipe
         var substrateBiased = false
         // The kind sets this loop consults, probed by each group's kind hash (`KindProbe`): a set or dictionary
         // probe hashed the group's kind string, several times a group, every frame.
@@ -214,6 +216,7 @@ extension IlluminatoramaRenderer {
             if leafPrepassed {   // back to the state the material loop believes is bound
                 enc.setRenderPipelineState(basePipe)
                 prevVertsBound = false; interiorBound = false; cutoutBound = false; octaBound = false
+                solidPipe = basePipe
             }
         }
         }
@@ -285,7 +288,7 @@ extension IlluminatoramaRenderer {
             } else if mesh.leafCutout, leafCutoutEnabled, let cp = leafCutoutGBufferPipeline(extended: extended) {
                 // DH-1989 — a prepassed leaf already owns its pixel's depth: it draws with the ORDINARY fragment (no
                 // discard, so the tile can defer it) under `equal`, and exactly the winning layer runs the material.
-                let slim = leafPrepassed && plainLeaves != nil && mesh.plainSurface && mesh.verticesArePlain ? plainLeaves : nil
+                let slim = leafPrepassed && plainLeaves != nil && mesh.plainSurface && gbs.surfaceVariants.tags(of: mesh)?.isEmpty == true ? plainLeaves : nil
                 if !cutoutBound || octaBound || plainLeafBound != (slim != nil) {
                     enc.setRenderPipelineState(slim ?? (leafPrepassed ? basePipe : cp))   // DH-1487
                     plainLeafBound = slim != nil
@@ -294,12 +297,17 @@ extension IlluminatoramaRenderer {
                 octaBound = false
                 prevVertsBound = false
                 interiorBound = false
-            } else if prevVertsBound || interiorBound || cutoutBound || octaBound {
-                enc.setRenderPipelineState(basePipe)
-                prevVertsBound = false
-                interiorBound = false
-                cutoutBound = false
-                octaBound = false
+            } else {
+                // DH-2015 — the smallest fragment that has every part this group uses.
+                let want = (variants ? surfaceVariant(surfaceFeatures(of: group, mesh)) : nil) ?? basePipe
+                if prevVertsBound || interiorBound || cutoutBound || octaBound || want !== solidPipe {
+                    enc.setRenderPipelineState(want)
+                    solidPipe = want
+                    prevVertsBound = false
+                    interiorBound = false
+                    cutoutBound = false
+                    octaBound = false
+                }
             }
             // DH-1989 — a prepassed leaf group already owns its depth: test `equal` so only the winning layer shades.
             let wantEqual = leafPrepassed && cutoutBound

@@ -55,7 +55,7 @@ static inline __attribute__((always_inline)) IllumiTriplanar illumiTriplanarSetu
 ) {
     IllumiTriplanar t = {};
     const float scale = inst.thinFilm.w;
-    t.on = !kGBufferPlain && scale > 0.0f
+    t.on = kGBufferTri && scale > 0.0f
         && (inst.albedoTextureSlice >= 0 || inst.normalTextureSlice >= 0
             || inst.roughnessTextureSlice >= 0 || inst.metallicTextureSlice >= 0);
     if (!t.on) { return t; }

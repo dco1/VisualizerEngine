@@ -309,26 +309,20 @@ public final class IlluminatoramaMesh {
     final class ShadowPositions { var made = false; var buffer: MTLBuffer? }
     private var shadowPositions = ShadowPositions()
 
-    /// No vertex carries a tag the slim fragment leaves out: soil (uv.x < 0), leaf veins (uv.x 10–11), bark
-    /// (tangent.w > 1.5) or a skin / rind (alpha 0.5–0.9, 0.982–0.988). An orange tree's fruit is why this is read and
-    /// not promised. Scanned once per vertex buffer, on first ask; false for vertices a kernel may rewrite.
-    public var verticesArePlain: Bool {
-        if let known = vertexFacts.plain { return known }
-        var plain = cpuAuthoredVertices && vertexBuffer.storageMode == .shared && vertexCount > 0
-        if plain {
-            let v = UnsafeRawPointer(vertexBuffer.contents()).bindMemory(to: IlluminatoramaVertex.self, capacity: vertexCount)
-            for i in 0..<vertexCount {
-                let a = v[i].color.w, u = v[i].uv.x
-                if (a >= 0.5 && a < 0.9) || (a > 0.98 && a < 0.99) || u < -0.005 || (u >= 10 && u < 11) || v[i].tangent.w > 1.5 {
-                    plain = false; break
-                }
-            }
-        }
-        vertexFacts.plain = plain
-        return plain
+    /// What the vertices carry for the G-buffer fragment to act on (Daydream DH-2014/2015); an orange tree's fruit is why
+    /// it is read and not promised. Scanned once per vertex buffer; nil for vertices a kernel may rewrite. The draw
+    /// loop asks `knownVertexTags`, which never scans a large mesh on its own thread.
+    var vertexTags: IlluminatoramaVertexTags? {
+        if let known = vertexFacts.tags { return known }
+        guard canScanVertices else { return nil }
+        let tags = IlluminatoramaVertexTags.scan(vertexBuffer, vertexCount)
+        vertexFacts.tags = tags
+        return tags
     }
-    final class VertexFacts { var plain: Bool? }
-    private var vertexFacts = VertexFacts()
+    var canScanVertices: Bool { cpuAuthoredVertices && vertexBuffer.storageMode == .shared && vertexCount > 0 }
+    /// No vertex carries a tag the slim fragment leaves out.
+    public var verticesArePlain: Bool { vertexTags?.isEmpty ?? false }
+    var vertexFacts = VertexFacts()
 
     /// `bounds` / `wind`: the vertices' bounding sphere and wind bound if the caller already worked them out
     /// (`cullBounds(of:)`, off the main thread); left nil each is scanned on first ask.

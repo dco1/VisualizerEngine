@@ -206,6 +206,8 @@ final class GBufferState {
     var tonemapTwin: IlluminatoramaTonemapTwin?
     /// Plain-surface G-buffer pipelines (base, prev-verts), built on first use (`plainSurfacesOnly`).
     var gbufferPipelinesPlain: (base: MTLRenderPipelineState, prev: MTLRenderPipelineState)?
+    /// The ordinary pipeline cut down to a draw's own features (DH-2015, IlluminatoramaRenderer+SurfaceVariants.swift).
+    let surfaceVariants = IlluminatoramaSurfaceVariantCache()
     /// Lean tonemap variants by feature mask (IlluminatoramaRenderer+LeanLighting.swift).
     var leanTonemapPipelines: [UInt32: MTLRenderPipelineState] = [:]
 

@@ -61,7 +61,7 @@ static inline float citrusHeight(float3 d) {
 static inline __attribute__((always_inline)) void illumiSurfaceCitrus(VSOut in, float3 cameraWorldPos,
                                                                       thread float3& n, thread float3& albedo,
                                                                       thread float& roughness) {
-    if (kGBufferPlain || in.vertexColor.a <= 0.982f || in.vertexColor.a >= 0.988f) return;
+    if (!kGBufferTags || in.vertexColor.a <= 0.982f || in.vertexColor.a >= 0.988f) return;
     float3 d = normalize(in.worldNormal);
     // Pits resolve to a couple of pixels at about 1.5 m; gone by 2.4 m.
     float near = 1.0f - smoothstep(0.9f, 2.4f, distance(cameraWorldPos, in.worldPos));
