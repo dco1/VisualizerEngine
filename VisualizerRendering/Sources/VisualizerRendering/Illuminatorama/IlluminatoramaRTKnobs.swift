@@ -403,7 +403,8 @@ final class RTKnobs {
     /// grazing 4–5×. Needs `dfgLUTEnabled`. Off by default so other hosts are unchanged.
     var rtReflectionSplitSumWeight: Bool = false
     /// Daydream DH-1953 — a traced reflection ray that misses the scene carries the sky along its direction (and
-    /// replaces the deferred specular stand-in there, as a hit does) instead of leaving the stand-in. Off by default.
+    /// replaces the deferred specular stand-in there, as a hit does) instead of leaving the stand-in. Four sky-only rays
+    /// a frame quiet it on a wide lobe; leaves and rays under a hidden ceiling keep the stand-in. Off by default.
     var rtReflectionSkyOnMiss: Bool = false
     /// Daydream DH-1965 — A/B lever: a traced reflection reads the radiance cache at its hit for every lobe, a
     /// mirror's included (the pre-DH-1965 picture: a mirror showed the room as soft 5 cm blocks). Off ⇒ only a lobe

@@ -2821,6 +2821,9 @@ kernel void illumi_rt_lighting_tlas(
         float3 acc = float3(0.0);
         uint hits = 0u;
         float3 accSky = float3(0.0); uint skyMisses = 0u;   // DH-1953 — `kPathFlagReflSkyOnMiss`
+        // Not on a leaf (`normalRoughness.a` < 0.5): the deferred pass keeps 12 % of a leaf's sky reflection, because a
+        // crown of flat cards at full strength mirrors the sky and turns blue-grey. Its stand-in already carries that cut.
+        const bool skyOnMiss = (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u && nrH.a >= 0.5h;
         isect.accept_any_intersection(false);
         // DH-1961 — with the coat traced (`kPathFlagCoatTraced`) each sample traces BOTH lobes, the base and the coat,
         // each at its own roughness and carrying its own weight (as a ratio to `fres`, which multiplies the average
@@ -2899,7 +2902,13 @@ kernel void illumi_rt_lighting_tlas(
                 acc += sky * u.skyIntensity * rw;
                 continue;
             }
-            if (res.type == intersection_type::none && (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u) {   // DH-1953
+            if (res.type == intersection_type::none && skyOnMiss) {   // DH-1953
+                // A ceiling left out of the picture (a dollhouse view, mask 0x04) still keeps the sky out: that ray
+                // leaves the stand-in, as every miss did.
+                isect.accept_any_intersection(true);
+                bool roofed = isect.intersect(r, accel, 0x04u).type != intersection_type::none;
+                isect.accept_any_intersection(false);
+                if (roofed) continue;
                 constexpr sampler skySampR(filter::linear, address::repeat);
                 float3 sky = skyEquirect.sample(skySampR, dirToEquirectUV(dir)).rgb;
                 if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
@@ -3079,6 +3088,29 @@ kernel void illumi_rt_lighting_tlas(
                 acc -= rw * secondaryEmission(res.instance_id, insts) * glowDrop;
             }
             if (!tracedHit) cacheRefl += cacheTerm * rw;
+        }
+        // Daydream DH-1953 — how much of a wide lobe leaves through an opening is a coin toss per ray, and one ray a frame
+        // left it as grain (a floor by a glass wall 1.1 % -> 4.7 %). These rays only ask "sky or not", which costs a
+        // fraction of a shaded hit; the sky's share is the mean over them and the shaded ray, the room's share still
+        // comes from the shaded ray alone, so both stay unbiased.
+        constexpr uint kReflSkyRays = 4u;
+        if (skyOnMiss && reflRough > kReflThinCoat) {
+            constexpr sampler skySampX(filter::linear, address::repeat);
+            isect.accept_any_intersection(true);
+            for (uint k = 0u; k < kReflSkyRays; ++k) {
+                float2 q = illumiSobolOwen2DShuffled(reflIndex * kReflSkyRays + k, reflSobolSeed ^ 0x5bd1e995u);
+                float3 dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), q.x, q.y);
+                float dn = dot(dir, N);
+                if (dn < 0.0) dir -= 2.0 * dn * N;   // folded back above the surface, as the shaded ray is
+                ray sr; sr.origin = Pofs; sr.direction = dir;
+                sr.min_distance = max(u.rayTMin, 1e-3); sr.max_distance = u.reflMaxDist;
+                if (isect.intersect(sr, accel, 0x05u).type != intersection_type::none) continue;   // 0x04: as above
+                float3 sky = skyEquirect.sample(skySampX, dirToEquirectUV(dir)).rgb;
+                if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
+                accSky += sky * u.skyIntensity * rwBase;
+            }
+            isect.accept_any_intersection(false);
+            accSky *= float(rrays) / float(rrays + kReflSkyRays);
         }
         acc += accSky; hits += skyMisses;
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;
