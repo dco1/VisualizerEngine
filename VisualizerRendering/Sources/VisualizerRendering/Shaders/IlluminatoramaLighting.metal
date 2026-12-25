@@ -689,9 +689,7 @@ constant float kClothSheenRoughness = 0.30;
 /// the lobe returns very little at normal incidence and rises steeply toward grazing — and that
 /// is what this reproduces. Replacing it with a LUT read later changes magnitude, not
 /// behaviour.
-static inline float clothSheenEnvAlbedo(float NdotV) {
-    return 0.08 + 0.92 * pow(1.0 - saturate(NdotV), 4.0);
-}
+// (`clothSheenEnvAlbedo` itself lives in IlluminatoramaBSDF.h: the traced kernel weighs the bounce with it too.)
 
 /// `sheenStrength` — the material's cloth-sheen scalar (velvet 0.85 / linen 0.30), unpacked
 /// from the NEGATIVE `emission.alpha` the G-buffer writes. **0 is an exact early-out**: the
@@ -1736,6 +1734,7 @@ kernel void illumi_lighting(
     // `&clothSheen`, so the term can still be isolated even though it is no longer a separable
     // bolt-on. Untouched (and dead-stripped) when nothing in the scene is cloth.
     float3 clothSheen = float3(0.0);
+    const bool sheenTraced = (frameFlags & kFrameFlagSheenTraced) != 0u;   // DH-2007
     // Light-layer bitfield for this fragment. Default (host never set a layer)
     // reads 0xFFFFFFFF, so (light.layerMask & fragLayer) is always non-zero below
     // ⇒ every light contributes exactly as before.
@@ -2813,6 +2812,7 @@ kernel void illumi_lighting(
         // Daydream Home scene, so an indoor sofa had no sheen from ANY source. Driven by the
         // SAME irradiance the diffuse lobe uses, through the same `iblIntensity × interiorIBLK`
         // and raw `ao`, so it dims with the room exactly as the diffuse does.
+        float3 sheenStandIn = float3(0.0);   // DH-2007 — the fuzz's share of the stand-in fill, handed off with it
         if (sheenStrength > 0.0) {
             // DH-0597 / DH-1014 — the fitted Charlie albedo from the LUT (`.a`, keyed on the
             // material's own sheen roughness) replaces the hand-fitted curve when the host opts in.
@@ -2822,6 +2822,7 @@ kernel void illumi_lighting(
                             * irradianceSat * ao * frame.iblIntensity * interiorIBLKd;
             indirect += sheenEnv;
             clothSheen += sheenEnv;
+            sheenStandIn += sheenEnv;
         }
         // `ambientColor` is now a TRUE ambient term — only SCN `.ambient`
         // lights (uniform, no NdotL) feed it. As of #60 task 5 the secondary
@@ -2859,8 +2860,19 @@ kernel void illumi_lighting(
             float3 ambSheen = clothSheenTint(albedo, le.dyedSheen)
                             * (sheenStrength * (layeredSheen ? le.sheenAlbedo : clothSheenEnvAlbedo(NdotV)))
                             * mix(ambCol * 0.4, ambCol, upness) * ao * interiorAmbK;
+            if (sheenTraced) ambSheen *= 1.0 - giOpenW;   // as the supplement above
             indirect += ambSheen;
             clothSheen += ambSheen;
+            sheenStandIn += ambSheen;
+        }
+        // DH-2007 — whoever brings the real indirect light takes the fuzz's stand-in too. The traced lane and the live
+        // grid replaced the fill under the cloth and left the sheen on it: a rug in the shade read 2x Cycles'.
+        if (sheenTraced) {
+            if ((frameFlags & kFrameFlagPathOwnsIndirect) != 0u) diffSkyInComposite += sheenStandIn;
+            else if ((frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag) {
+                indirect -= sheenStandIn;
+                clothSheen -= sheenStandIn;
+            }
         }
     } else {
         // Legacy hemispheric ambient — only the diffuse term, no spec.
@@ -2888,6 +2900,14 @@ kernel void illumi_lighting(
         float3 giDiffuse = giKD * albedo * gi.rgb * (ao * gi.a * liveGI.params.x);
         indirect += giDiffuse;
         dbgDiffuseIBL += giDiffuse;
+        if (sheenTraced && sheenStrength > 0.0) {   // DH-2007 — the fuzz, under the same light
+            float NdotVs = saturate(dot(N, V));
+            float sheenE = (frameFlags & kFrameFlagLayeredSheen) != 0u ? le.sheenAlbedo : clothSheenEnvAlbedo(NdotVs);
+            float3 giSheen = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * sheenE)
+                           * gi.rgb * (ao * gi.a * liveGI.params.x);
+            indirect += giSheen;
+            clothSheen += giSheen;
+        }
     }
 
     // Issue #65 — fold the indirect DIFFUSE (diffuse-IBL irradiance + ambient

@@ -57,6 +57,9 @@ using namespace metal;
 /// RTInstUniforms.pathFlags kPathFlagDyedSheen (with the layered sheen, its GI / reflection weights
 /// take the matching albedo scaling). Clear ⇒ every lane keeps `clothSheenColor`, bit for bit.
 #define kFrameFlagDyedSheen           1024u
+/// Daydream DH-2007 — the cloth sheen's indirect light is the TRACED one wherever that replaces the host's stand-in
+/// fill (`rtSheenTracedLight`; its twin in the traced kernel is `RTInstUniforms.reflSampling` bit 2).
+#define kFrameFlagSheenTraced         4194304u
 /// FrameUniforms.frameFlags bit 11 (2048) - Daydream DH-1534: a METAL has no diffuse lobe, so the host's
 /// flat ambient supplement (`ambientColor` x albedo - a stand-in for diffuse room bounce) is scaled by
 /// `(1 - metallic)`. Without it ~76% of a metal's pixel inside a room was one uniform constant (the knob
@@ -137,6 +140,11 @@ static inline float3 clothSheenColorDyed(float3 albedo) {
 /// The sheen colour a lobe uses: the dyed form when the host opted in (`LayeredEnergy.dyedSheen`).
 static inline float3 clothSheenTint(float3 albedo, bool dyed) {
     return dyed ? clothSheenColorDyed(albedo) : clothSheenColor(albedo);
+}
+
+/// The environment arm's magnitude against N·V where the fitted LUT is off (`kFrameFlagLayeredSheen` clear).
+static inline float clothSheenEnvAlbedo(float NdotV) {
+    return 0.08 + 0.92 * pow(1.0 - saturate(NdotV), 4.0);
 }
 
 // ── Cloth sheen roughness bands (DH-0081) ─────────────────────────────────────────────────

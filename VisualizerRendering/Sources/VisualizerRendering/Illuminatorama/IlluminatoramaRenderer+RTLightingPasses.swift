@@ -53,7 +53,8 @@ extension IlluminatoramaRenderer {
         let reflStride = (taaStillAccumulation && !rts.spec.enabled) ? UInt32(max(1, min(8, rtReflStillStride))) : 1
         let reflStrideLimit = UInt32(max(0, min(255, (rtReflStillStrideMaxRoughness * 255).rounded())))
         let reflStrideFLimit = UInt32(max(0, min(255, (rtReflStillStrideMaxFresnel * 255).rounded())))
-        u.reflSampling = (rtReflProgressiveCone ? 1 : 0) | (rtReflThinCoatReadsCache ? 0 : 2) | (reflStride << 8) | (reflStrideLimit << 16) | (reflStrideFLimit << 24)
+        u.reflSampling = (rtReflProgressiveCone ? 1 : 0) | (rtReflThinCoatReadsCache ? 0 : 2)
+            | (rtSheenTracedLight && rtPathTracedGI && diffSkyHandoffActive ? 4 : 0) | (reflStride << 8) | (reflStrideLimit << 16) | (reflStrideFLimit << 24)
         rts.rtGIProgressiveIndex &+= 1
         // DH-0896 — a reflection hit REPLACES the sky the deferred pass put there.
         let specIBLOn = rtReflectionsEnabled && ibls.specIBLWrittenThisFrame && ibls.specIBLTexture != nil
@@ -73,7 +74,7 @@ extension IlluminatoramaRenderer {
         // DH-1014 — the layered weights apply to the one-bounce GI too, so NOT gated on `pathOn`.
         u.pathFlags |= (dfgLUTEnabled && layeredMultiscatter ? 256 : 0)
             | (dfgLUTEnabled && layeredClothSheen ? 512 : 0)
-            | (dfgLUTEnabled && layeredClothSheen && layeredDyedSheen ? 262144 : 0)   // DH-1316 — `kPathFlagDyedSheen`
+            | (layeredDyedSheen ? 262144 : 0)   // DH-1316 — `kPathFlagDyedSheen`
             | (diffuseRoughnessEnabled ? 16384 : 0)           // DH-1301 — `kPathFlagDiffuseRoughness`
             | (layeredSpecularEnabled ? 65536 : 0)            // DH-1300 — `kPathFlagLayeredSpecular`
             | (dfgLUTEnabled && layeredCoatEnabled ? 131072 : 0)   // DH-1309 — `kPathFlagLayeredCoat`

@@ -2394,6 +2394,22 @@ kernel void illumi_rt_lighting_tlas(
                                            diffRoughRT, dielF0RT, coatWRT, coatRRT, illumiCoatF0(mlRT),
                                            illumiCoatColor(mlRT), illumiCoatDarkening(mlRT, albedo, coatWRT));   // DH-1298
 
+    // DH-2007 — the cloth's fuzz under the traced bounce: the deferred pass handed its stand-in share over.
+    float3 sheenGI = float3(0.0);
+    if ((u.reflSampling & 4u) != 0u) {
+        half ea = gEmission.read(gid).a;
+        if (ea < -0.001h) {
+            float m = float(-ea);
+            int band = int(floor(m + 1e-3f));
+            float E = clothSheenEnvAlbedo(NdotVrt);
+            if ((u.pathFlags & kPathFlagLayeredSheen) != 0u) {
+                constexpr sampler ls(filter::linear, address::clamp_to_edge);
+                E = float(dfgLUT.sample(ls, float2(NdotVrt, clothSheenRoughnessForBand(band))).a);
+            }
+            sheenGI = clothSheenTint(albedo, (u.pathFlags & kPathFlagDyedSheen) != 0u) * ((m - float(band)) * E);
+        }
+    }
+
     constexpr sampler skySamp(filter::linear, address::repeat);
     // The curve_data tag is compile-time; the base variant keeps the original
     // triangle-only traversal contract (assume default), the curve variant
@@ -2666,8 +2682,8 @@ kernel void illumi_rt_lighting_tlas(
                 if (kRTAOVEnabled) indirectEnv += (u.giReplacesDiffuseSky != 0u) ? sky * u.skyIntensity : sky;   // DH-1304
             }
         }
-        indirect = (indirect / float(u.giRays)) * albedo * lw.diffuse * u.giStrength;
-        if (kRTAOVEnabled) indirectEnv = (indirectEnv / float(u.giRays)) * albedo * lw.diffuse * u.giStrength;
+        indirect = (indirect / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
+        if (kRTAOVEnabled) indirectEnv = (indirectEnv / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         cacheTerms += (cacheGI / float(u.giRays)) * albedo * u.giStrength;
         if (u.pathBounces > 0u && (u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) {
             // DH-1011 INSTRUMENT — isolation view: the primary's traced local-light estimate ALONE
