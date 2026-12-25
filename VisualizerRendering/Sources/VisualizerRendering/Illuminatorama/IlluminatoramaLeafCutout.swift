@@ -9,16 +9,33 @@ public enum IlluminatoramaLeafCutout {
     /// as (v, u) of the lower and upper margin points; base (0, 0) and tip (1, 0).
     public static let cardLower = SIMD2<Float>(0.15, 0.95), cardUpper = SIMD2<Float>(0.85, 0.95)
 
+    /// The most leaves along a sprig card (DH-2028), and the code of leaf `code` (1...4) drawn `k` × `k` in one card.
+    public static let maxSprig = 6
+    public static func sprig(_ code: Int, _ k: Int) -> Int { code + 4 * (max(1, min(maxSprig, k)) - 1) }
+
     static func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
         let t = max(0, min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t)
     }
 
     /// The shader's `illumiLeafCutoutKeep`, line for line.
     public static func keep(_ cardUV: SIMD2<Float>) -> Bool {
-        let code = Int((cardUV.y * 0.5).rounded(.down))
+        var code = Int((cardUV.y * 0.5).rounded(.down))
         if code <= 0 { return true }
-        let v = cardUV.y - 2 * Float(code), u = cardUV.x, au = abs(u)
+        var v = cardUV.y - 2 * Float(code), u = cardUV.x
         if v <= 0 || v >= 1 { return false }
+        if code > 4 {
+            let k = Float((code - 1) / 4 + 1)
+            code = (code - 1) % 4 + 1
+            let x = (u * 0.5 + 0.5) * k, col = x.rounded(.down)
+            let y = v * k + 0.5 * col.truncatingRemainder(dividingBy: 2), row = y.rounded(.down)
+            var p = SIMD2<Float>((x - col - 0.5) * 0.8, y - row - 0.5)
+            let r = SIMD2<Float>(sin(col * 5.3 + row * 2.9 + 1), sin(col * 3.1 - row * 4.7))
+            p += SIMD2(r.y * 0.09, r.x * 0.14)
+            let t = 0.8 * r.x
+            u = (p.x - t * p.y) * 2.5; v = p.y + t * p.x + 0.5
+            if v <= 0 || v >= 1 { return false }
+        }
+        let au = abs(u)
         switch code {
         case 1:
             let env = 0.90 * pow(sin(Float.pi * pow(v, 1.55)), 0.85)

@@ -8,6 +8,9 @@
 //   cardUV = (0, 0)              no cutout (every mesh but a fill card)
 //   cardUV = (u, v + 2·code)     u ∈ [−1, 1] across the card in half-widths, v ∈ [0, 1] base → tip;
 //                                code 1 oak · 2 maple · 3 birch · 4 elliptic (citrus, elderberry)
+//                                code + 4·(k − 1), k = 2...6: a SPRIG (DH-2028) — k × k of that leaf, each tilted
+//                                its own way. A far card is one leaf enlarged to hold its crown's cover; a sprig
+//                                fills the enlarged card with leaves of the true size.
 //
 // Read by the G-buffer's cutout variant (`kLeafCutout`) and the shadow-map cutout stage, so a leaf's
 // shadow has the leaf's outline. The host mirror is `IlluminatoramaLeafCutout` (Swift): the same
@@ -27,8 +30,22 @@ inline bool illumiLeafCutoutKeep(float2 cardUV) {
     int code = int(floor(cardUV.y * 0.5f));
     if (code <= 0) return true;
     float v = cardUV.y - 2.0f * float(code);
-    float u = cardUV.x, au = abs(u);
+    float u = cardUV.x;
     if (v <= 0.0f || v >= 1.0f) return false;
+    if (code > 4) {         // SPRIG — columns of leaves, every other one half a leaf along
+        float k = float((code - 1) / 4 + 1);
+        code = (code - 1) % 4 + 1;
+        float x = (u * 0.5f + 0.5f) * k, col = floor(x);
+        float y = v * k + 0.5f * fmod(col, 2.0f), row = floor(y);
+        float2 p = float2((x - col - 0.5f) * 0.8f, y - row - 0.5f);      // about the cell's centre, in leaf lengths
+        float2 r = sin(float2(col * 5.3f + row * 2.9f + 1.0f, col * 3.1f - row * 4.7f));   // no two leaves line up
+        p += r.yx * float2(0.09f, 0.14f);
+        float t = 0.8f * r.x;
+        p = float2(p.x - t * p.y, p.y + t * p.x);
+        u = p.x * 2.5f; v = p.y + 0.5f;
+        if (v <= 0.0f || v >= 1.0f) return false;
+    }
+    float au = abs(u);
     if (code == 1) {        // OAK — obovate, four irregular rounded lobes a side, sinuses deepening upward
         float env = 0.90f * pow(sin(M_PI_F * pow(v, 1.55f)), 0.85f);
         float side = u > 0.0f ? 0.035f : -0.035f;           // the two sides' lobes don't line up
