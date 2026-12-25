@@ -170,6 +170,16 @@ constant int kLiveGIOutdoorStep = 2;
 /// How far past the grid's edge its outermost open-air points still speak for the ground (metres), fading to the open sky.
 constant float kLiveGIOutdoorFade = 8.0;
 
+/// How far the open air's points speak for a place, 1…0 (geometry only, whatever they hold).
+static inline float liveGIOutdoorReach(LiveGIGrid g, float3 P, float3 N) {
+    float spacing = g.originSpacing.w, coarse = float(kLiveGIOutdoorStep);
+    float3 q = (P - g.originSpacing.xyz) / spacing + N * kLiveGILevelBand;
+    float3 top = float3((int3(g.dimsEnabled.xyz) - 1) / kLiveGIOutdoorStep * kLiveGIOutdoorStep);   // the last solved point on each axis
+    float2 past = max(max(-q.xz, q.xz - top.xz), 0.0) * spacing;
+    float use = saturate(1.0 - length(past) / kLiveGIOutdoorFade)
+              * saturate((top.y - q.y) / coarse + 1.0) * saturate(2.0 + 0.5 * q.y * spacing);
+    return use * use * (3.0 - 2.0 * use);
+}
 /// Daydream DH-2000 — the same lookup OUT OF DOORS, through the points the census found in the open air: what arrives
 /// at `P` from the sky the house and the trees leave open, and off the walls and paving round it — everything but the
 /// direct sun. rgb as E/π toward `D1` (`*toward2`: toward `D2`), a = how much of the answer to use. Ground beyond the
@@ -182,11 +192,8 @@ static inline float4 liveGISampleOutdoorPair(const device LiveGIProbe* probes, L
     float spacing = g.originSpacing.w, coarse = float(kLiveGIOutdoorStep);
     float3 q = (P - g.originSpacing.xyz) / spacing + N * kLiveGILevelBand;
     float3 top = float3((dims - 1) / kLiveGIOutdoorStep * kLiveGIOutdoorStep);       // the last solved point on each axis
-    float2 past = max(max(-q.xz, q.xz - top.xz), 0.0) * spacing;
-    float use = saturate(1.0 - length(past) / kLiveGIOutdoorFade)
-              * saturate((top.y - q.y) / coarse + 1.0) * saturate(2.0 + 0.5 * q.y * spacing);
+    float use = liveGIOutdoorReach(g, P, N);
     if (use <= 0.0) return float4(0.0);
-    use = use * use * (3.0 - 2.0 * use);
     float3 at = clamp(q, float3(0.0), top);
     float3 f = floor(at / coarse), t = at / coarse - f;
     int3 base = int3(f) * kLiveGIOutdoorStep;

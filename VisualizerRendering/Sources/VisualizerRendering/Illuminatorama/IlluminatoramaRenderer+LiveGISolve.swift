@@ -39,6 +39,7 @@ struct IlluminatoramaLiveGISolveUniforms {
     var points: SIMD4<UInt32> = .zero
     var masks: SIMD4<UInt32> = .zero
     var misc: SIMD4<Float> = .zero
+    var stage: SIMD4<UInt32> = .zero
 }
 
 extension IlluminatoramaRenderer {
@@ -299,8 +300,8 @@ extension IlluminatoramaRenderer {
             enc.dispatchThreadgroups(MTLSize(width: (threads + w - 1) / w, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
         }
-        func setUniforms(pass: Int) {
-            u.points.w = UInt32(pass)
+        func setUniforms(pass: Int, stage: UInt32 = 0) {
+            u.points.w = UInt32(pass); u.stage.x = stage
             enc.setBytes(&u, length: MemoryLayout<IlluminatoramaLiveGISolveUniforms>.stride, index: 3)
         }
         setUniforms(pass: 0)
@@ -308,12 +309,28 @@ extension IlluminatoramaRenderer {
         if solve {
             dispatch(pointsK, litCount)
             dispatch(pickK, live)
+            // DH-1998 — the open air first, then the rooms: the yard a room sees is lit by the sky it really has over
+            // it, which is what the points out there have just worked out.
+            enc.setBuffer(probes, offset: 0, index: 14)
+            let staged = Self.liveGIOutdoors
+            if staged {
+                setUniforms(pass: 0, stage: 1)
+                dispatch(traceK, live * per)
+                dispatch(gatherK, live)
+                for pass in 1...2 {                                    // the yard's own bounce: out to the scratch copy, and back
+                    setUniforms(pass: pass, stage: 1)
+                    enc.setBuffer(pass == 1 ? probes : scratch, offset: 0, index: 4)
+                    enc.setBuffer(pass == 1 ? scratch : probes, offset: 0, index: 14)
+                    dispatch(gatherK, live)
+                }
+                enc.setBuffer(probes, offset: 0, index: 4)
+                setUniforms(pass: 0, stage: 2)
+            }
             dispatch(traceK, live * per)
             // Pass 0 writes the grid itself; each bounce then reads one copy and writes the other. An odd
             // count would leave the answer in the scratch copy, so the last pass is repeated into the grid
             // (one more bounce, never one fewer).
             let bounces = lgi.bouncePasses + (lgi.bouncePasses % 2)
-            enc.setBuffer(probes, offset: 0, index: 14)
             dispatch(gatherK, live)
             for pass in 0..<bounces {
                 setUniforms(pass: pass + 1)

@@ -628,7 +628,7 @@ kernel void illumi_live_gi_resolve(
 //   • THE LATER BOUNCES ARE ITERATED IN THE FRAME: a sphere ray's hit is recorded once, and each pass
 //     re-reads the grid at those hits (no rays), one bounce per pass.
 
-/// Mirror of Swift `IlluminatoramaLiveGISolveUniforms` (176 bytes).
+/// Mirror of Swift `IlluminatoramaLiveGISolveUniforms` (192 bytes).
 struct LiveGISolveUniforms {
     LiveGIGrid grid;
     float4 sunDir;      // xyz = toward the sun; w = sky intensity
@@ -638,9 +638,12 @@ struct LiveGISolveUniforms {
     uint4  lights;      // x = point lights, y = spot lights, z = rays per lamp, w = lamp rays
     uint4  points;      // x = lit points (lamp rays + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
     uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
-    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in)
+    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in, 32 what the yard keeps of the sky: it gets the whole dome)
+    uint4  stage;       // x = 0 every probe, 1 the open air's only, 2 the rooms' only (DH-1998: the open air is solved first, and lights the yard the rooms see)
 };
 
+/// `LiveGIHit.bits` of a yard surface an open-air point's ray landed on: the open air's own light falls on it (DH-1998).
+constant uint kLiveGIOpenAirHit = 0xFFFFFFFEu;
 /// What a sphere ray found on a room's surface, kept for the bounce passes (32 bytes).
 struct LiveGIHit {
     packed_float3 P;  uint bits;      // 0 ⇒ no room surface there
@@ -803,7 +806,7 @@ static inline SecondaryShadeParams liveGIOutdoorParams(LiveGISolveUniforms u) {
 /// lit by its sun and its sky (`pathOutdoorFromResult`, the path lane's).
 template <typename Isect, typename Res>
 static inline float3 liveGIOutdoor(thread Isect& isect, instance_acceleration_structure accel, thread Res& res,
-                                   float3 o, float3 d, LiveGISolveUniforms u, SecondaryScene sc,
+                                   float3 o, float3 d, LiveGISolveUniforms u, const device LiveGIProbe* probes, SecondaryScene sc,
                                    texture2d<float, access::sample> sky,
                                    texturecube<float, access::sample> irrCube,
                                    texture2d_array<float, access::sample> albedoAtlas, thread uint& seed)
@@ -816,6 +819,15 @@ static inline float3 liveGIOutdoor(thread Isect& isect, instance_acceleration_st
         h.bary = res.triangle_barycentric_coord;
         h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
         h.muO = saturate(-dot(h.N, d));
+        // DH-1998 — under the sky it has, not the whole dome: read off the open air's own points, solved just before.
+        // A place those points themselves see is lit in their bounce passes (`liveGIOpenAirHit`): here, its sun alone.
+        // Past their reach the ground does see the open sky.
+        if ((uint(u.misc.w) & 32u) == 0u && u.grid.params.z > 1.5 && liveGIOutdoorReach(u.grid, h.P, h.N) >= 0.5) {
+            float4 away, over = u.stage.x == 2u ? liveGISampleOutdoorPair(probes, u.grid, h.P, h.N, h.N, h.N, &away) : float4(0.0);
+            float3 share;
+            return shadeSecondarySurface(isect, accel, h, liveGIOutdoorParams(u), sc, irrCube, albedoAtlas, seed, true,
+                                         over.rgb * saturate(over.a * 2.0), share);
+        }
         return shadeSecondarySurface(isect, accel, h, liveGIOutdoorParams(u), sc, irrCube, albedoAtlas, seed);
     }
     if (res.type != intersection_type::none) return float3(0.0);
@@ -1105,6 +1117,7 @@ kernel void illumi_live_gi_solve_trace(
     if (tid >= u.counts.x * per) return;
     uint slot = tid / per, i = tid % per;
     uint idx = liveList[slot];
+    if (u.stage.x != 0u && (u.stage.x == 1u) != (probes[idx].sunUpdates < 0.0)) return;               // the other stage's
     if (i >= min(H, kLiveGIOpenAirRays) && probes[idx].sunUpdates < 0.0) { results[tid].bits = 0u; return; }   // the open air looks through no window
     float3 P = liveGIProbePoint(u.grid, idx);
     uint seed = pcgHash(idx * 0x9E3779B9u ^ ((i + 1u) * 0x85EBCA6Bu));
@@ -1169,7 +1182,7 @@ kernel void illumi_live_gi_solve_trace(
         ry.direction = d; ry.max_distance = 1e4;
         auto res = isect.intersect(ry, accel, u.masks.y);
         if (res.type != intersection_type::none && res.distance < dist - 2e-3) { results[tid] = out; return; }   // something in the room is in the way
-        float3 Lo = liveGIOutdoor(isect, accel, res, P, d, u, sc, sky, irrCube, albedoAtlas, seed);
+        float3 Lo = liveGIOutdoor(isect, accel, res, P, d, u, probes, sc, sky, irrCube, albedoAtlas, seed);
         out.rest = Lo * (1.0 - saturate(al.apertureOpacity));
         results[tid] = out;
         return;
@@ -1213,10 +1226,12 @@ kernel void illumi_live_gi_solve_trace(
             owned = tc > 0.0 && tc < tHit;
         }
         out.sky = missed ? 1u : 0u;
-        if (!owned && (uint(u.misc.w) & 1u) == 0u) out.rest = liveGIOutdoor(isect, accel, res, P, d, u, sc, sky, irrCube, albedoAtlas, seed)
+        if (!owned && (uint(u.misc.w) & 1u) == 0u) out.rest = liveGIOutdoor(isect, accel, res, P, d, u, probes, sc, sky, irrCube, albedoAtlas, seed)
                                                                 * (inTheOpen ? 1.0 : liveGIUnaimedShare(areaLights, u.counts.w, P, d, tHit, H));
         results[tid] = out;
-        return;
+        if (missed || !inTheOpen || res.type != intersection_type::triangle || (uint(u.misc.w) & 33u) != 0u
+            || liveGIOutdoorReach(u.grid, P + d * res.distance, hitN) < 0.5) return;
+        bits = kLiveGIOpenAirHit;                                     // its sky and its bounce: the passes to come (DH-1998)
     }
     SecondaryShadeParams p = liveGIOutdoorParams(u);
     SecondaryHit h;
@@ -1229,6 +1244,7 @@ kernel void illumi_live_gi_solve_trace(
     if (p.diffuseRoughnessOn > 0.5) A *= secondaryEONRatio(A, iid, h.muO, insts);
     hit.P = h.P; hit.N = hitN; hit.bits = bits; hit.albedo = liveGIPackAlbedo(A);
     hits[slot * H + i] = hit;
+    if (outdoors) return;
     if (!secondaryGlowCounted(iid, insts) && (uint(u.misc.w) & 1u) == 0u) out.rest = max(secondaryEmission(iid, insts), float3(0.0));   // a glow no lamp stands for
     out.bits = bits;
     results[tid] = out;
@@ -1338,6 +1354,10 @@ kernel void illumi_live_gi_solve_gather(
     LiveGIProbe old = probesIn[idx];
     uint roomed = old.heat;                          // the census's answer
     bool outside = old.sunUpdates < 0.0;                // …or the open air (DH-2000)
+    if (u.stage.x != 0u && (u.stage.x == 1u) != outside) {                                            // the other stage's
+        if (u.points.w != 0u) probesOut[idx] = old;                   // (a bounce pass writes the other copy: carry it over)
+        return;
+    }
     uint sphere = outside ? min(H, kLiveGIOpenAirRays) : H;
     float inv = 1.0 / float(sphere);
     LiveGIFaces sum = liveGINoLight();
@@ -1452,7 +1472,11 @@ kernel void illumi_live_gi_solve_gather(
         for (uint i = 0u; i < sphere && (mask != 0u || outside); ++i) {
             LiveGIHit h = hits[slot * H + i];
             if (h.bits == 0u) continue;
-            float4 gi = liveGISample(probesIn, g, float3(h.P), float3(h.N), h.bits);
+            float4 gi, away;
+            if (h.bits == kLiveGIOpenAirHit) {
+                gi = liveGISampleOutdoorPair(probesIn, g, float3(h.P), float3(h.N), float3(h.N), float3(h.N), &away);
+                gi.a = saturate(gi.a * 2.0);
+            } else gi = liveGISample(probesIn, g, float3(h.P), float3(h.N), h.bits);
             float3 d = liveGISolveDirection(i);
             float3 a = liveGIUnpackAlbedo(h.albedo) * gi.rgb * (gi.a * inv);
             liveGIAddLight(sum, a, d);
