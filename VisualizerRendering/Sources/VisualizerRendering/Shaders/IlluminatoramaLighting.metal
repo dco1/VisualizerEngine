@@ -1289,7 +1289,7 @@ static inline float3 illumiDepthNormal(
 
 // DH-1977 — NOT inlined: 1.3 % of an interior's pixels march, yet inlined into the lighting kernel the block cost
 // every pixel ~3 ms a frame (csteps 1/4/24 all the same). Out of line, only the pixels that call it pay.
-__attribute__((noinline)) static float illumiContactShadow(
+static inline __attribute__((always_inline)) float illumiContactShadowInline(
     depth2d<float, access::read> gDepth,
     constant FrameUniforms&      frame,
     float3                       viewPos,    // fragment position, view space
@@ -1351,11 +1351,18 @@ __attribute__((noinline)) static float illumiContactShadow(
     // Self-shadow guard: lift the ray off the originating surface and require
     // an occluder to be at least this far in front before it counts.
     float  bias    = max(lengthWS * 0.05, 1e-4);
-    float3 rayPos  = viewPos + LviewN * bias;
+    // The ray is a line, so its clip-space position is one too: a projection for its start and one for a step, not one a
+    // step. And a short march crosses few pixels, so steps in a row land in the same one: what is read there is kept.
+    float3 start   = viewPos + LviewN * bias;
+    float4 clip0   = frame.projection * float4(start, 1.0);
+    float4 clipD   = frame.projection * float4(LviewN * stepLen, 0.0);
+    uint2  seenPx  = originPx;      // the origin's own pixel: never an occluder (below)
+    bool   stands  = false;         // …whether the surface seen in `seenPx` can occlude, and how far off it is
+    float  sceneViewZ = 0.0;
 
     for (uint i = 0u; i < steps; ++i) {
-        rayPos += LviewN * stepLen;
-        float4 clip = frame.projection * float4(rayPos, 1.0);
+        float  t    = float(i + 1u);
+        float4 clip = clip0 + clipD * t;
         if (clip.w <= 1e-5) break;
         float3 ndc = clip.xyz / clip.w;
         float2 uv  = ndc.xy * float2(0.5, -0.5) + 0.5;
@@ -1388,21 +1395,25 @@ __attribute__((noinline)) static float illumiContactShadow(
         // pixel, so the depth stored there can only ever be its own. When every step is
         // skipped the march returns 0 — which is the honest answer for a march that cannot
         // resolve anything, and the same contract the extent guard already established.
-        if (all(px == originPx)) continue;
-        float  sceneDepth = gDepth.read(px);
-        if (sceneDepth >= 0.99999) continue;                        // sky — no occluder
-        // An occluder stands ABOVE the receiver's triangle. The depth read is the surface at the
-        // pixel CENTRE, not under the ray, so on ground seen edge-on a neighbouring pixel of the
-        // same ground (or of a facet falling away from it) otherwise passes for something in front.
-        float2 centre = (float2(px) + 0.5) / float2(dims);
-        float4 cView  = frame.invProjection * float4(centre.x * 2.0 - 1.0, 1.0 - centre.y * 2.0, sceneDepth, 1.0);
-        if (dot(cView.xyz / cView.w - viewPos, Ng) < lengthWS * 0.1) continue;
+        if (any(px != seenPx)) {
+            seenPx = px;
+            stands = false;
+            float  sceneDepth = all(px == originPx) ? 1.0 : gDepth.read(px);
+            if (sceneDepth < 0.99999) {                                 // sky — no occluder
+                // An occluder stands ABOVE the receiver's triangle. The depth read is the surface at the
+                // pixel CENTRE, not under the ray, so on ground seen edge-on a neighbouring pixel of the
+                // same ground (or of a facet falling away from it) otherwise passes for something in front.
+                float2 centre = (float2(px) + 0.5) / float2(dims);
+                float4 cView  = frame.invProjection * float4(centre.x * 2.0 - 1.0, 1.0 - centre.y * 2.0, sceneDepth, 1.0);
+                float3 seen   = cView.xyz / cView.w;
+                stands = dot(seen - viewPos, Ng) >= lengthWS * 0.1;
+                sceneViewZ = seen.z;                                    // (a depth's view z is the same across the pixel)
+            }
+        }
+        if (!stands) continue;
 
-        // Reconstruct the scene surface's view-space Z at this pixel and compare
-        // distances-into-scene (camera looks down -Z, so distance == -z).
-        float4 sView      = frame.invProjection * float4(ndc.xy, sceneDepth, 1.0);
-        float  sceneViewZ = sView.z / sView.w;
-        float  diff       = (-rayPos.z) - (-sceneViewZ);  // >0: ray is BEHIND the surface
+        // Compare distances-into-scene (camera looks down -Z, so distance == -z).
+        float  diff = sceneViewZ - (start.z + LviewN.z * stepLen * t);  // >0: ray is BEHIND the surface
         if (diff > bias && diff < bias + thickness) {
             // Densest at the contact, and scaled by how much of a pixel the march
             // actually spans — a hit found by a barely-resolved march is worth
@@ -1411,6 +1422,21 @@ __attribute__((noinline)) static float illumiContactShadow(
         }
     }
     return 0.0;
+}
+
+__attribute__((noinline)) static float illumiContactShadow(
+    depth2d<float, access::read> gDepth,
+    constant FrameUniforms&      frame,
+    float3                       viewPos,    // fragment position, view space
+    float3                       LviewN,     // normalized view-space dir TOWARD the light
+    uint2                        dims,       // depth-buffer (width, height)
+    uint2                        originPx,   // THIS fragment's own pixel (the kernel's gid)
+    float                        lengthWS,   // march reach, world units
+    uint                         steps,
+    float                        thickness,  // occluder depth window, world units
+    float                        ndotl       // surface NdotL toward the sun
+) {
+    return illumiContactShadowInline(gDepth, frame, viewPos, LviewN, dims, originPx, lengthWS, steps, thickness, ndotl);
 }
 
 // ── DEFOCUS-AWARE SHADING RATE (opt-in, `lightingDefocusShadingMinCoC`, VZ-0197) ─────────────
@@ -3284,7 +3310,7 @@ kernel void illumi_sun_light(
         if (lf(kLFContact) && frame.contactShadowStrength > 0.0 && lit > 0.0) {
             float3 viewPos = (frame.view * float4(worldPos, 1.0)).xyz;
             float3 LviewN  = normalize((frame.view * float4(Ld, 0.0)).xyz);
-            float  occ = illumiContactShadow(gDepth, frame, viewPos, LviewN, dims, gid, frame.contactShadowLength,
+            float  occ = illumiContactShadowInline(gDepth, frame, viewPos, LviewN, dims, gid, frame.contactShadowLength,
                                              frame.contactShadowSteps, frame.contactShadowThickness, NdotL);
             lit *= saturate(1.0 - frame.contactShadowStrength * occ);
         }
