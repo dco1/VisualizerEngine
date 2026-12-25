@@ -45,7 +45,7 @@ static inline float3 liveGIProbeToward(const device LiveGIProbe& p, float3 D) {
 struct LiveGIGrid {
     float4 originSpacing;   // xyz = world position of probe (0,0,0); w = metres between probes
     uint4  dimsEnabled;     // xyz = probes per axis; w = 1 when the grid is live (0 ⇒ never read)
-    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z ≥ 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842), 2 ⇒ and lights the open air round the house (DH-2000); w = 1 ⇒ a clear coat reflects the grid too (DH-1994)
+    float4 params;          // x = strength (0…1); y = updates a probe needs before it is read; z ≥ 1 ⇒ the grid holds the openings' light too (the one-frame solve, DH-1842), 2 ⇒ and lights the open air round the house (DH-2000), 3 ⇒ and answers for what stands in a reflection out there (DH-2009); w = 1 ⇒ a clear coat reflects the grid too (DH-1994)
 };
 
 /// How far behind a surface's plane (in grid cells) a probe corner fades out of its lookup. The room mask,
@@ -169,6 +169,8 @@ static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, Li
 constant int kLiveGIOutdoorStep = 2;
 /// How far past the grid's edge its outermost open-air points still speak for the ground (metres), fading to the open sky.
 constant float kLiveGIOutdoorFade = 8.0;
+/// How many of those points' steps (a metre each) a reflection out of doors is followed.
+constant uint kLiveGIReflectionSteps = 6u;
 
 /// How far the open air's points speak for a place, 1…0 (geometry only, whatever they hold).
 static inline float liveGIOutdoorReach(LiveGIGrid g, float3 P, float3 N) {
@@ -225,6 +227,63 @@ static inline float4 liveGISampleOutdoorPair(const device LiveGIProbe* probes, L
     float a = saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0) * use;
     *toward2 = float4(sum2 / wSum, a);
     return float4(sum1 / wSum, a);
+}
+
+/// Daydream DH-2009 — WHAT A REFLECTION OUT OF DOORS MEETS, by the open air's points alone (no rays). It is followed from
+/// `P` along `R`, a lattice step at a time: where the points stop being open air, the house stands, and the open ones
+/// just before it have it filling their view, so their light from that side is how bright it looks. A shaded deck by a
+/// glass wall mirrors the rooms; it was given the sky behind them, three to nine times too bright and blue.
+/// One read a step: a lattice point keeps which of its cell's eight corners are open air (`illumi_live_gi_solve_cells`).
+/// rgb = the light off what stands in the way, a = the share of the lobe that still reaches the sky.
+static inline float4 liveGIOpenAirReflection(const device LiveGIProbe* probes, LiveGIGrid g,
+                                             float3 P, float3 N, float3 R, float3 atP) {
+    int3 dims = int3(g.dimsEnabled.xyz);
+    float3 q = ((P - g.originSpacing.xyz) / g.originSpacing.w + N * kLiveGILevelBand) / float(kLiveGIOutdoorStep);
+    float3 top = float3((dims - 1) / kLiveGIOutdoorStep);
+    float open = 1.0, NR = dot(N, R);
+    float3 before = float3(0.0), side = float3(0.0);                  // where the lobe stood when it was stopped, and on which side it was, by share
+    for (uint s = 1u; s <= kLiveGIReflectionSteps; ++s) {
+        // A step clear of the surface's own plane, or the corners inside the ground would count as something standing.
+        float3 at = q + R * float(s) + N * max(0.0, 1.0 - NR * float(s));
+        if (any(at < 0.0) || any(at > top)) break;                    // past the points: nothing known to stand there
+        float3 f = min(floor(at), top - 1.0), t = at - f;
+        int3 k = int3(f) * kLiveGIOutdoorStep;
+        uint corners = uint(probes[uint(k.x) + uint(dims.x) * (uint(k.y) + uint(dims.y) * uint(k.z))].face[0].w);
+        if (corners == 255u) continue;
+        float4 yz = float4((1.0 - t.y) * (1.0 - t.z), t.y * (1.0 - t.z), (1.0 - t.y) * t.z, t.y * t.z);
+        float4 even = select(float4(0.0), yz, (uint4(corners) & uint4(1u, 4u, 16u, 64u)) != 0u);
+        float4 odd  = select(float4(0.0), yz, (uint4(corners) & uint4(2u, 8u, 32u, 128u)) != 0u);
+        float through = dot(even, float4(1.0 - t.x)) + dot(odd, float4(t.x));
+        before += (at - R) * (open * (1.0 - through));
+        // Which way the closed corners lie. A wall met on the way up is read as a wall: toward `R` itself the points
+        // would add the open sky over it, and the ground before a house came out brighter than under no house at all.
+        uint shut = ~corners & 255u;
+        float3 lies = float3(int3(popcount(shut & 0xAAu), popcount(shut & 0xCCu), popcount(shut & 0xF0u))
+                           - int3(popcount(shut & 0x55u), popcount(shut & 0x33u), popcount(shut & 0x0Fu)));
+        lies = select(float3(0.0), lies, lies * R > 0.0);
+        side += (any(lies != 0.0) ? normalize(lies) : R) * (open * (1.0 - through));
+        open *= through;
+        if (open < 0.02) break;
+    }
+    float met = 1.0 - open;
+    if (met < 1e-3) return float4(0.0, 0.0, 0.0, 1.0);
+    if (open < 0.02) open = 0.0;
+    side = normalize(side + R * 1e-3);
+    float3 at = clamp(before / met, float3(0.0), top), f = min(floor(at), top - 1.0), t = at - f;
+    float3 sum = float3(0.0);
+    float w = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        float3 o = float3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
+        float3 tw = mix(1.0 - t, t, o);
+        float c = tw.x * tw.y * tw.z;
+        int3 k = int3(f + o) * kLiveGIOutdoorStep;
+        const device LiveGIProbe& p = probes[uint(k.x) + uint(dims.x) * (uint(k.y) + uint(dims.y) * uint(k.z))];
+        if (c < 1e-4 || p.sunUpdates >= 0.0 || p.updates < g.params.y) continue;
+        w += c;
+        sum += liveGIProbeToward(p, side) * c;
+    }
+    float known = saturate(w * 4.0);
+    return float4(mix(atP, sum / max(w, 1e-4), known) * met, open);
 }
 
 /// The interreflected light arriving at `P` on a surface facing `N`.

@@ -2389,6 +2389,7 @@ kernel void illumi_lighting(
     float4 giTowardN = float4(0.0);   // DH-1977: the grid toward N, when the specular lobe already walked it
     bool   haveGiTowardN = false;
     float  giOpenW = 0.0;             // DH-2000: how much of this outdoor pixel's sky the grid's open-air points answer for
+    float3 giMetR = float3(0.0);      // DH-2009: …and the light off the house where the house stands in the reflection
     float3 giOpenR = float3(1.0);     // …and the share of the open sky they leave a reflection
     float4 giCoat = float4(0.0);      // DH-1994: the room a coat reflects (the grid toward R), a = its share of the lookup
     // Interior irradiance-band blend weight (FrameUniforms.interiorIrrUp.w). 0 for
@@ -2664,6 +2665,11 @@ kernel void illumi_lighting(
                 irradianceSat = mix(irradianceSat, outN.rgb * inv, giOpenW);
                 float3 openR = max(float3(irradianceCube.sample(cubeSampler, Ro).rgb), 1e-5);
                 giOpenR = mix(float3(1.0), min(outR.rgb * inv / openR, 2.0), giOpenW);
+                if (liveGI.params.z > 2.5) {
+                    float4 met = liveGIOpenAirReflection(liveGIProbes, liveGI, worldPos, N, Ro, outR.rgb);
+                    giOpenR *= mix(1.0, met.a, giOpenW);
+                    giMetR = met.rgb * giOpenW;
+                }
             }
         }
         giKD = kD;
@@ -2704,7 +2710,7 @@ kernel void illumi_lighting(
         // glass 0.04 stay on cube/RT); by brushed steel's 0.28 mean the band has
         // essentially taken over. interiorBandW = 0 ⇒ exact no-op, byte-identical
         // for every scene that never sets the bands.
-        specEnv *= giOpenR;   // DH-2000 (1 but in the open air by the house)
+        specEnv = specEnv * giOpenR + giMetR / max(frame.iblIntensity, 1e-4);   // DH-2000 (1 and 0 but in the open air by the house)
         float specBandW = 0.0;
         if (interiorBandW > 0.0) {
             // Daydream DH-1699 — in a room with its own bands, the RADIANCE a reflection sees there (the
@@ -2940,7 +2946,7 @@ kernel void illumi_lighting(
                                                         level(le.coatRoughness * (mips - 1.0))).rgb);
             // DH-1994 — indoors a coat reflects the ROOM, as the base under it does (DH-1842). The open sky in it
             // turned the leaves of a fig in a corner blue, and laid a blue-grey veil over every lacquered table top.
-            env = mix(env * giOpenR * (frame.iblIntensity * interiorIBLK), giCoat.rgb, giCoat.a);
+            env = mix(env * giOpenR * (frame.iblIntensity * interiorIBLK) + giMetR, giCoat.rgb, giCoat.a);
             clearcoat = env * (le.coatWeight * le.coatEnvAlbedo) * ao;
             if (layeredSheen) clearcoat *= le.baseUnderSheen;
             // DH-1961 — with `kFrameFlagCoatTraced` the trace supplies the WHOLE coat (room where its rays hit, the sky
@@ -2994,7 +3000,7 @@ kernel void illumi_lighting(
             // marble, polished concrete, lacquered wood) would shift at once, and
             // S1.3 is scoped to the specular IBL term. Left as a follow-up rather than
             // an unmeasured side effect.
-            env = mix(env * giOpenR * (frame.iblIntensity * interiorIBLK), giCoat.rgb, giCoat.a);   // DH-1994, as above
+            env = mix(env * giOpenR * (frame.iblIntensity * interiorIBLK) + giMetR, giCoat.rgb, giCoat.a);   // DH-1994, as above
             clearcoat += env * Fcc * ao;
             if (kLightingAOVEnabled) aovCoatEnv += env * Fcc * ao * houseCC;   // DH-1304
         }

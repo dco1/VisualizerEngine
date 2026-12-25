@@ -382,7 +382,7 @@ extension IlluminatoramaRenderer {
         }
         // The one-frame mode is read only once it has an answer: until then the frame is lit as if the grid were off.
         lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : 1
-        lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? (Self.liveGIOutdoors ? 2 : 1) : 0, 0)
+        lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? (Self.liveGIOutdoors ? (Self.liveGIOutdoorReflections ? 3 : 2) : 1) : 0, 0)
     }
 
     /// The lighting kernel's two live-GI bindings (buffers 14, 15) — the grid, or a dead stand-in.

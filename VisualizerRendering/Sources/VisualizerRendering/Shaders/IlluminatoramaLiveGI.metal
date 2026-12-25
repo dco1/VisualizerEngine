@@ -1490,3 +1490,23 @@ kernel void illumi_live_gi_solve_gather(
     o.sunUpdates = outside ? -1.0 : 0.0;
     probesOut[idx] = o;
 }
+
+/// Daydream DH-2009 — which corners of each open-air lattice cell are open air (bit i: x, y, z = the bits of i), kept in
+/// the cell's first point for `liveGIOpenAirReflection`. The last thing a solve does; one thread per probe of the grid.
+kernel void illumi_live_gi_solve_cells(
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    device LiveGIProbe*                    probes        [[buffer(4)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= uint(u.misc.z)) return;
+    int3 c = int3(liveGIProbeCell(u.grid, idx)), dims = int3(u.grid.dimsEnabled.xyz);
+    if (any(c % kLiveGIOutdoorStep != 0)) return;
+    uint corners = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        int3 k = c + int3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u) * kLiveGIOutdoorStep;
+        if (any(k >= dims)) continue;
+        const device LiveGIProbe& p = probes[uint(k.x) + uint(dims.x) * (uint(k.y) + uint(dims.y) * uint(k.z))];
+        if (p.sunUpdates < 0.0 && p.updates >= 0.5) corners |= 1u << i;
+    }
+    probes[idx].face[0].w = half(corners);
+}

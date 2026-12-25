@@ -73,6 +73,8 @@ extension IlluminatoramaRenderer {
     /// Daydream DH-2000 — the grid lights the OPEN AIR inside its box too (a courtyard, a deck under the eaves): the sky
     /// the house leaves open, and the bounce off its walls. `false` ⇒ outdoor surfaces see the whole open sky, as before.
     nonisolated(unsafe) public static var liveGIOutdoors = true
+    /// A reflection out of doors meets the house where the open air's points say it stands (Daydream DH-2009); `false` ⇒ the sky behind it.
+    nonisolated(unsafe) public static var liveGIOutdoorReflections = true
     /// How far past the host's box the grid then reaches, in plan and above (metres); less where the probe cap is near.
     nonisolated(unsafe) public static var liveGIOutdoorReach: Float = 3
     /// **Every opening the house has onto the outdoors** — a window, a glazed door — as the rectangle the
@@ -200,7 +202,8 @@ extension IlluminatoramaRenderer {
               let pointsK = liveGISolvePipeline("illumi_live_gi_solve_points"),
               let pickK = liveGISolvePipeline("illumi_live_gi_solve_pick"),
               let traceK = liveGISolvePipeline("illumi_live_gi_solve_trace"),
-              let gatherK = liveGISolvePipeline("illumi_live_gi_solve_gather") else { return }
+              let gatherK = liveGISolvePipeline("illumi_live_gi_solve_gather"),
+              let cellsK = liveGISolvePipeline("illumi_live_gi_solve_cells") else { return }
         liveGINoteLightingChanges()
         if lgi.censusFlag.takeLanded() {
             rebuildLiveGISolveList()
@@ -339,6 +342,7 @@ extension IlluminatoramaRenderer {
                 dispatch(gatherK, live)
             }
             enc.setBuffer(probes, offset: 0, index: 4)
+            if staged { dispatch(cellsK, count) }                      // DH-2009
             rays += live * per + litCount * 2
             lgi.solveOwed = false
             lgi.status.litPoints = litCount
