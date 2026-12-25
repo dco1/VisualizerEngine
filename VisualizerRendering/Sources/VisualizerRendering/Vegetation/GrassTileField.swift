@@ -177,7 +177,9 @@ public final class GrassTileField {
             let base = UInt32(b * rows * 2)
             for i in 0..<params.segments {
                 let bl = base + UInt32(i * 2)
-                indices.append(contentsOf: [bl, bl + 2, bl + 1, bl + 1, bl + 2, bl + 3])
+                // Counter-clockwise from the camera, which the blade's normal faces: the G-buffer flips a back
+                // face's normal, and wound the other way every blade was lit upside down (Daydream DH-2030).
+                indices.append(contentsOf: [bl, bl + 1, bl + 2, bl + 1, bl + 3, bl + 2])
             }
         }
         guard let iBuf = indices.withUnsafeBufferPointer({ ptr in

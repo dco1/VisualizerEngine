@@ -152,10 +152,8 @@ public final class GrassRibbonRenderer {
         // but 6000 × 6 × 2 = 72 000 isn't). Use UInt32 indices unconditionally
         // so we don't have to special-case at threshold.
         //
-        // Triangle winding: blades are double-sided so we don't sweat the CW
-        // vs CCW debate documented in the project memory (the inspector trick
-        // doesn't apply here — wrong winding would just show as a one-side-
-        // only blade, masked by isDoubleSided).
+        // Triangle winding matters though blades are double-sided: a renderer
+        // turns a back face's normal round to light it.
         let M = perBld
         var indices = [UInt32]()
         indices.reserveCapacity(blades * (M - 1) * 6)
@@ -166,8 +164,9 @@ public final class GrassRibbonRenderer {
                 let br = bl + 1
                 let tl = bl + 2
                 let tr = bl + 3
-                // Two triangles per quad. CW from "blade front."
-                indices.append(contentsOf: [bl, tl, br,  br, tl, tr])
+                // Two triangles per quad, counter-clockwise from the side the normals face (Daydream DH-2030):
+                // the G-buffer flips a back face's normal, so the other way round lit every blade upside down.
+                indices.append(contentsOf: [bl, br, tl,  br, tr, tl])
             }
         }
         let idxByteLen = MemoryLayout<UInt32>.stride * indices.count
