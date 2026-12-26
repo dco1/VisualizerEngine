@@ -724,7 +724,9 @@ static float3 traceRefractionPath(
     for (uint b = 0u; b < maxB; ++b) {
         ray r; r.origin = ro; r.direction = normalize(rd);
         r.min_distance = eps; r.max_distance = 1e4;
-        auto res = isect.intersect(r, accel, 0x03u);    // opaque + glass
+        // Opaque + glass; the LAST step sees opaque only, so a path that runs out of bounces inside a tumbler's
+        // rim ends on the room behind it, not on the outdoor sky (Daydream DH-2047).
+        auto res = isect.intersect(r, accel, b + 1u < maxB ? 0x03u : 0x01u);
         glassStat(st, kGlassStatRefrSteps);
         if (res.type != intersection_type::triangle) {
             // Escaped to the sky.
@@ -802,8 +804,8 @@ static float3 traceRefractionPath(
     return throughput * sampleSky(sky, rd, u.skyIntensity, glassNightSky(u), u.nightPixAngle);
 }
 
-// Trace one reflection ray off the entry surface (single bounce; a glass hit
-// gets a cheap sky-tinted approximation rather than recursing).
+// Trace one reflection ray off the entry surface (single bounce; other glass in the way is passed
+// straight through rather than recursed into).
 static float3 traceReflection(
     thread intersector<triangle_data, instancing>& isect,
     instance_acceleration_structure accel,
@@ -827,19 +829,22 @@ static float3 traceReflection(
     isect.accept_any_intersection(false);
     auto res = isect.intersect(r, accel, 0x03u);
     glassStat(st, kGlassStatReflRays);
-    if (res.type != intersection_type::triangle) {
-        return sampleSky(sky, dir, u.skyIntensity, glassNightSky(u), u.nightPixAngle);
+    // A reflection landing on more glass goes straight on through it, tinted, to what stands behind (Daydream
+    // DH-2047). It used to return the outdoor sky, indoors too: a drinking glass on a table wore a cream outline
+    // and a grey veil across its mouth, wherever its inner wall reflected its own far side.
+    float3 through = float3(1.0);
+    if (res.type == intersection_type::triangle && res.instance_id >= u.glassInstanceBase) {
+        through = st.glassData[res.instance_id - u.glassInstanceBase].tintIor.xyz;
+        r.origin += r.direction * res.distance;
+        res = isect.intersect(r, accel, 0x01u);
+        glassStat(st, kGlassStatReflRays);
     }
-    if (res.instance_id >= u.glassInstanceBase) {
-        // Reflection landing on another glass surface: approximate with the sky
-        // behind it tinted by the glass colour (avoids a second full path).
-        uint gi = res.instance_id - u.glassInstanceBase;
-        float3 tint = st.glassData[gi].tintIor.xyz;
-        return sampleSky(sky, dir, u.skyIntensity, glassNightSky(u), u.nightPixAngle) * tint;
+    if (res.type != intersection_type::triangle) {
+        return through * sampleSky(sky, dir, u.skyIntensity, glassNightSky(u), u.nightPixAngle);
     }
     float3 hitP = r.origin + r.direction * res.distance;
     glassStat(st, kGlassStatReflShaded);
-    return shadeOpaqueHit(isect, accel, res.instance_id, res.primitive_id,
+    return through * shadeOpaqueHit(isect, accel, res.instance_id, res.primitive_id,
                           res.triangle_barycentric_coord, hitP, r.direction,
                           u, st, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed, res);
 }
