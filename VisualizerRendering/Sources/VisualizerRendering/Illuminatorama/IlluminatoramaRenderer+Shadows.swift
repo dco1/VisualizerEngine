@@ -179,6 +179,7 @@ extension IlluminatoramaRenderer {
         // and then jump: with wind on, never longer than every other frame (Daydream DH-2026).
         let turns = max(1, treeWindStrength > 0 ? min(2, sunCascadeTurnFrames) : sunCascadeTurnFrames)
         shd.cascadeTurnClock &+= 1
+        let spreads = cascadesSpread(turns: turns)   // DH-2039
 
         for c in 0..<count {
             let n = splitsPos[c]
@@ -231,7 +232,8 @@ extension IlluminatoramaRenderer {
             shd.lastSliceCenters[c] = center
             let takesTurns = turns > 1 && (c >= 1 || margin > 0) && !taaEnabled
             if takesTurns {
-                if let held = shd.heldCascadeFits[c], (shd.cascadeTurnClock + c) % turns != 0,
+                if let held = shd.heldCascadeFits[c],
+                   spreads ? shd.cascadeEarly != c && shd.cascadeTurnClock - held.drawn < turns : (shd.cascadeTurnClock + c) % turns != 0,
                    held.toLight == toLight, held.mapWidth == shd.shadowMap.width,
                    simd_length(center - held.center) + radius <= held.radius,
                    // …and is not much wider than this frame needs: moving in shrinks the slices, and a map fitted from
@@ -239,6 +241,8 @@ extension IlluminatoramaRenderer {
                    held.radius <= radius * (1 + (c == 0 ? 1 : 2) * margin) + 1.0 / 16 {
                     shd.cascadeVPs[c] = held.vp
                     shd.cascadeFitsHeld += 1
+                    shd.heldCascadeFits[c]!.lastRoom = shd.cascadeRoom[c] ?? -1
+                    shd.cascadeRoom[c] = held.radius - radius - simd_length(center - held.center)
                     continue
                 }
                 let needed = radius
@@ -323,9 +327,11 @@ extension IlluminatoramaRenderer {
             }
             shd.cascadeVPs[c] = cascadeVP
             shd.heldCascadeFits[c] = takesTurns
-                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width)
+                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width, drawn: shd.cascadeTurnClock)
                 : nil
+            shd.cascadeRoom[c] = nil
         }
+        shd.cascadeEarly = spreads ? Self.cascadeToRedrawEarly((0..<count).map { cascadeDeadline($0, turns: turns) }) : nil
     }
 
     /// Phase 4.10 — per-spot shadow setup.
@@ -942,12 +948,16 @@ final class ShadowState {
     var shadowMap: MTLTexture!
     var cascadeVPs: [simd_float4x4] = Array(repeating: matrix_identity_float4x4, count: 3)
     /// DH-1625 — the fit each turn-taking cascade currently holds (`sunCascadeTurnFrames`).
-    struct HeldCascadeFit { var vp: simd_float4x4; var center: SIMD3<Float>; var radius: Float; var toLight: SIMD3<Float>; var mapWidth: Int }
+    struct HeldCascadeFit { var vp: simd_float4x4; var center: SIMD3<Float>; var radius: Float; var toLight: SIMD3<Float>; var mapWidth: Int
+        /// The clock when it was drawn, and the room it had left the frame before last (`cascadeDeadline`).
+        var drawn: Int; var lastRoom: Float = -1 }
     var heldCascadeFits: [HeldCascadeFit?] = Array(repeating: nil, count: 3)
     var cascadeTurnClock = 0
     /// Each cascade slice's centre last frame (`sunCascadeTurnLeads`).
     var lastSliceCenters: [Int: SIMD3<Float>] = [:]
     var cascadeFitsHeld = 0
+    /// DH-2039 — the room each held map has left (nil: drawn this frame), and the map to redraw early next frame.
+    var cascadeRoom: [Float?] = [nil, nil, nil], cascadeEarly: Int?
 
     // Phase 4.10 — depth atlas for spot light shadow maps. One slice per
     // shadowed spot. 8 slices × 512² × 4-byte depth = 8 MB at rest. NOT fixed any more

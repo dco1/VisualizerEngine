@@ -121,14 +121,17 @@ kernel void illumi_light_tiles(
     // at all), nearly every one of them to be refused by that one comparison, per pixel. A light sharing no
     // bit with ANY pixel of the tile is refused by every one of them: the same test, once a tile. (Every
     // pixel is read, sky included: a superset is conservative.) Bit 1 of `enabled`: the layer plane is bound.
-    uint tileLayers = 0xFFFFFFFFu;
+    // `roomLayers`: the same over the pixels that belong to a room (the rest carry every bit) — a room-only light's pixels.
+    uint tileLayers = 0xFFFFFFFFu, roomLayers = 0xFFFFFFFFu;
     if ((enabled & 2u) != 0u) {
-        tileLayers = 0u;
+        tileLayers = 0u; roomLayers = 0u;
         // Four texels a call, as the depth scan above (and for its reason).
         for (uint y = p0.y; y < p1.y; y += 2u) {
             for (uint x = p0.x; x < p1.x; x += 2u) {
                 uint4 l = gLayer.gather(tileDepthSampler, (float2(x, y) + 1.0) * invSize);
                 tileLayers |= l.x | l.y | l.z | l.w;
+                l = select(l, uint4(0u), l == 0xFFFFFFFFu);
+                roomLayers |= l.x | l.y | l.z | l.w;
             }
         }
     }
@@ -175,11 +178,12 @@ kernel void illumi_light_tiles(
             float3 c = areaLights[a].center;
             float  r = areaLights[a].radius;
             reach = !(lightTileDist2(c, lo, hi) > r * r);
-            if ((areaLights[a].layerMask & tileLayers) == 0u) reach = false;
+            uint layers = areaLights[a].roomOnly > 0.5 ? roomLayers : tileLayers;   // Daydream DH-2040
+            if ((areaLights[a].layerMask & layers) == 0u) reach = false;
             // Bit 2 of `enabled`: the bounced-light grid answers for the windows on every indoor pixel (`gridOwnsApertures`
             // in the lighting kernel), so on a tile with nothing else in it they are no lights at all (Daydream DH-2027).
             if ((enabled & 4u) != 0u && areaLights[a].isAperture > 0.5 && frame.interiorMask != 0u
-                && (tileLayers & ~frame.interiorMask) == 0u) reach = false;
+                && (layers & ~frame.interiorMask) == 0u) reach = false;
             if (reach && areaLights[a].twoSided <= 0.5) {
                 float3 nL = cross(areaLights[a].ex, areaLights[a].ey);
                 float  nl = length(nL);
