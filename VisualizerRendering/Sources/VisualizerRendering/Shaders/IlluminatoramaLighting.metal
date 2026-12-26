@@ -429,9 +429,9 @@ static inline float illumiDiscMeanInvSq(float z, float s, float r) {
 /// The deferred spot's law from its opening disc. Returns the attenuation to hand `brdf` (per unit light
 /// colour, before shadow visibility; divided by N·L of the returned `Lout` so `brdf`'s own N·L restores E for
 /// the diffuse lobe) and the representative direction in `Lout`; `distOut` = distance to the disc centre.
-/// 0 ⇒ the light does not reach P.
-static inline float illumiSpotDiscLaw(SpotLight sl, float3 P, float3 N, const device float* spotProfiles,
-                                      thread float3& Lout, thread float& distOut) {
+/// 0 ⇒ the light does not reach P. `nearRings` / `rimTaps` false: the caller knows P stands 10 / 20 opening radii off, where neither has a say.
+static inline float illumiSpotDiscLaw(const device SpotLight& sl, float3 P, float3 N, const device float* spotProfiles,
+                                      thread float3& Lout, thread float& distOut, bool nearRings = true, bool rimTaps = true) {
     float3 ax = normalize(sl.direction);
     float  r  = sl.openingRadius;
     float3 c  = sl.position + ax * sl.openingOffset;
@@ -455,7 +455,7 @@ static inline float illumiSpotDiscLaw(SpotLight sl, float3 P, float3 N, const de
     float  soft2 = sl.softRadius * sl.softRadius;
     float  bulbFloor = max(sl.bulbRadius * sl.bulbRadius, 1e-4);
     float  u  = dc / max(r, 1e-4);
-    bool   tapped = u < kSpotDiscFeatherTapsRadii;   // past it no tap is drawn: no basis, and M is its far limit
+    bool   tapped = rimTaps && u < kSpotDiscFeatherTapsRadii;   // past it no tap is drawn: no basis, and M is its far limit
     float  M;
     if (tapped) {
         float z = dot(v, ax);
@@ -467,7 +467,7 @@ static inline float illumiSpotDiscLaw(SpotLight sl, float3 P, float3 N, const de
     M = min(M, 1.0 / bulbFloor);                     // + the path lane's bulb floor
     float  q4 = dc / sl.radius; q4 *= q4;
     float  window = saturate(1.0 - q4 * q4);
-    float  tFar = saturate((u - 6.0) * 0.25);
+    float  tFar = nearRings ? saturate((u - 6.0) * 0.25) : 1.0;
     float3 Lc = Lout;
 
     float3 t = float3(0.0), bt = float3(0.0);
@@ -484,8 +484,8 @@ static inline float illumiSpotDiscLaw(SpotLight sl, float3 P, float3 N, const de
         float g = 0.0;
         if (tapped) {
             for (uint k = 0u; k < 4u; ++k) {
-                float ph = (float(k) + 0.5) * (0.5 * M_PI_F);
-                float3 Lk = normalize(c + (t * cos(ph) + bt * sin(ph)) * (r * 0.70710678) - P);
+                float2 o = float2(k == 0u || k == 3u ? 0.5 : -0.5, k < 2u ? 0.5 : -0.5);   // the four diagonals, r/√2 out
+                float3 Lk = normalize(c + (t * o.x + bt * o.y) * r - P);
                 float cc = dot(ax, -Lk);
                 float gk = smoothstep(sl.outerCone, sl.innerCone, cc);
                 if (gk > 0.0) g += 0.25 * gk * illumiSpotProfile(spotProfiles, sl.profileIndex, cc);
@@ -1550,6 +1550,8 @@ constant uint kLightingFeat = is_function_constant_defined(kLightingFeatureMaskF
 #define kLFLiveGI       (1u << 13)   // the live GI probe grid is on (DH-1567)
 // Tile bits (always set for a frame; a tile list without such pixels clears them):
 #define kLFOpenAir      (1u << 14)   // a surface outside every room
+#define kLFLampRings    (1u << 21)   // a surface within 10 opening radii of a spot
+#define kLFLampRim      (1u << 22)   // …within 20
 #define kLFSkyDiffuse   (1u << 15)   // a surface the environment lights diffusely (none in a room whose fill the grid brings)
 // Material bits (the host declares which G-buffer material classes its scene draws):
 #define kLFHair         (1u << 16)   // hair-tagged fibres
@@ -1580,6 +1582,19 @@ constant bool kLightingNoSkyFC [[function_constant(19)]];
 constant bool kLightingTiled = is_function_constant_defined(kLightingTiledFC) && kLightingTiledFC;
 constant bool kLightingNoSky = is_function_constant_defined(kLightingNoSkyFC) && kLightingNoSkyFC;
 constant bool kLightingApertureGrid = kLightingSplit == 3u;   // DH-1992: the base pass, window proximity read from its volume
+
+/// The mean of 3 × 3 bilinear depth compares a texel apart, in four. Those nine cover 4 × 4 texels with weights
+/// (1 − f, 1, 1, f) on each axis, and one compare placed between two texels returns any weighted pair of them, so two
+/// a side say the same thing (to the sampler's own 1/256 of a texel). Daydream DH-2032.
+static inline float illumiAtlasPCF3(depth2d_array<float, access::sample> atlas, sampler s, float2 uv, uint slice, float ref, float texel) {
+    float2 p = uv / texel - 0.5, i = floor(p), f = p - i;
+    float2 wa = 2.0 - f, wb = 1.0 + f;                                     // the pairs (i − 1, i) and (i + 1, i + 2)
+    float2 a = (i - 0.5 + 1.0 / wa) * texel, b = (i + 1.5 + f / wb) * texel;
+    return (atlas.sample_compare(s, a, slice, ref) * wa.x * wa.y
+          + atlas.sample_compare(s, float2(b.x, a.y), slice, ref) * wb.x * wa.y
+          + atlas.sample_compare(s, float2(a.x, b.y), slice, ref) * wa.x * wb.y
+          + atlas.sample_compare(s, b, slice, ref) * wb.x * wb.y) * (1.0 / 9.0);
+}
 
 kernel void illumi_lighting(
     texture2d<half,  access::read>          gAlbedoMet      [[texture(0)]],
@@ -2222,7 +2237,7 @@ kernel void illumi_lighting(
             // Daydream DH-1406 — from the real opening disc (the path lane's law, deterministically). Only for a
             // light the path lane SEES (`giVisible`): a light it never samples has no disc to agree with, and a
             // night window's outward glow sits in its own pane's plane, where the disc lit the muntins beside it.
-            atten = illumiSpotDiscLaw(sl, worldPos, N, spotProfiles, L, dist);
+            atten = illumiSpotDiscLaw(sl, worldPos, N, spotProfiles, L, dist, lf(kLFLampRings), lf(kLFLampRim));
             if (atten <= 0.0) continue;
         } else {
         float3 toLight = sl.position - worldPos;
@@ -2270,17 +2285,7 @@ kernel void illumi_lighting(
                 // sampling a stale footprint (3 texels of a 512 map at 2048 = a 4x-too-wide
                 // blur), which is silent — the shadow just gets softer.
                 float w = 1.0 / float(spotShadowAtlas.get_width());
-                float sum = 0.0;
-                for (int oy = -1; oy <= 1; ++oy) {
-                    for (int ox = -1; ox <= 1; ++ox) {
-                        sum += spotShadowAtlas.sample_compare(
-                            spotShadowSampler,
-                            shadowUV + float2(float(ox), float(oy)) * w,
-                            uint(sl.shadowSliceIndex),
-                            ref);
-                    }
-                }
-                visibility = sum * (1.0 / 9.0);
+                visibility = illumiAtlasPCF3(spotShadowAtlas, spotShadowSampler, shadowUV, uint(sl.shadowSliceIndex), ref, w);
             }
         }
         if (visibility <= 0.0) continue;
@@ -2379,17 +2384,7 @@ kernel void illumi_lighting(
                 if (inFrustum) {
                     float ref = lsZ - frame.spotShadowBias;   // shared atlas ⇒ shared bias
                     float wtx = 1.0 / float(spotShadowAtlas.get_width());   // see the spot PCF above
-                    float sum = 0.0;
-                    for (int oy = -1; oy <= 1; ++oy) {
-                        for (int ox = -1; ox <= 1; ++ox) {
-                            sum += spotShadowAtlas.sample_compare(
-                                spotShadowSampler,
-                                shadowUV + float2(float(ox), float(oy)) * wtx,
-                                uint(al.shadowSliceIndex),
-                                ref);
-                        }
-                    }
-                    visibility = sum * (1.0 / 9.0);
+                    visibility = illumiAtlasPCF3(spotShadowAtlas, spotShadowSampler, shadowUV, uint(al.shadowSliceIndex), ref, wtx);
                 }
             }
         }

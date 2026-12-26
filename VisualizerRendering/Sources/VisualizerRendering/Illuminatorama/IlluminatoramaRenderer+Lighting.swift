@@ -269,7 +269,7 @@ extension IlluminatoramaRenderer {
                     enc.setTexture(local, index: 4)
                     if let tiled {
                         dispatchTiles(enc, tiled.locals, list: 0)
-                        dispatchTiles(enc, tiled.bulbs, list: 5)   // DH-2027
+                        for (form, pipeline) in zip(Self.bulbTileForms, tiled.bulbs) { dispatchTiles(enc, pipeline, list: form.list) }   // DH-2027, DH-2032
                     } else {
                         dispatch(enc, pipeline: split.locals, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
                     }

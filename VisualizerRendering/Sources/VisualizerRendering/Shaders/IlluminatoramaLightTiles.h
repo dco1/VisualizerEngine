@@ -9,6 +9,11 @@
 #define kLightTileSize  16u
 #define kLightTileWords 4u
 #define kLightTileBits  (kLightTileWords * 32u)
+// After the masks, a word a tile: how near its surfaces come to the opening of a spot that reaches it, in opening radii
+// (`illumiSpotDiscLaw`, Daydream DH-2032). 0 = 20 or more, 1 = 10 or more, 2 = nearer, or not known.
+#define kLightTileLampFar  0u
+#define kLightTileLampRim  1u
+#define kLightTileLampNear 2u
 
 /// The tile's mask words, by value (four register reads for the whole pixel).
 struct LightTileMask { uint w[kLightTileWords]; };

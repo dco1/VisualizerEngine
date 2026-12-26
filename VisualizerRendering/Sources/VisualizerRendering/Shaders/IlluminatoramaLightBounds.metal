@@ -47,8 +47,10 @@ kernel void illumi_light_tiles(
     uint tilesHigh = (h + kLightTileSize - 1u) / kLightTileSize;
     if (tile.x >= tilesWide || tile.y >= tilesHigh) return;
     uint base = (tile.y * tilesWide + tile.x) * kLightTileWords;
+    uint nearAt = tilesWide * tilesHigh * kLightTileWords + tile.y * tilesWide + tile.x;
     if ((enabled & 1u) == 0u) {
         for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = 0xFFFFFFFFu;
+        tileMasks[nearAt] = kLightTileLampNear;
         return;
     }
 
@@ -56,6 +58,7 @@ kernel void illumi_light_tiles(
     // lighting kernel's loops run zero times either way.
     if (frame.pointLightCount + frame.spotLightCount + frame.areaLightCount == 0u) {
         for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = 0u;
+        tileMasks[nearAt] = kLightTileLampFar;
         return;
     }
 
@@ -82,6 +85,7 @@ kernel void illumi_light_tiles(
     for (uint k = 0u; k < kLightTileWords; ++k) mask[k] = 0u;
     if (zMax < zMin) {   // no geometry
         for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = 0u;
+        tileMasks[nearAt] = kLightTileLampFar;
         return;
     }
 
@@ -101,6 +105,7 @@ kernel void illumi_light_tiles(
     }
     if (!ok) {   // cannot bound the tile: every light
         for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = 0xFFFFFFFFu;
+        tileMasks[nearAt] = kLightTileLampNear;
         return;
     }
     // Rounding slack: a centimetre plus a part in a thousand of the box.
@@ -129,6 +134,7 @@ kernel void illumi_light_tiles(
     }
     uint nP = frame.pointLightCount, nS = frame.spotLightCount, nA = frame.areaLightCount;
     uint n = min(nP + nS + nA, kLightTileBits);
+    uint lampNear = nP + nS > kLightTileBits ? kLightTileLampNear : kLightTileLampFar;
     for (uint i = 0u; i < n; ++i) {
         bool reach;
         if (i < nP) {
@@ -159,6 +165,11 @@ kernel void illumi_light_tiles(
                 float  outside = lateral * oc - along * sn;
                 if (outside > br && (along > 0.0 || dot(v, v) > br * br)) reach = false;
             }
+            if (reach && ro > 0.0) {
+                float d2 = lightTileDist2(c, lo, hi), r2 = ro * ro;
+                if (d2 < 100.0 * r2)      lampNear = kLightTileLampNear;
+                else if (d2 < 400.0 * r2) lampNear = max(lampNear, kLightTileLampRim);
+            }
         } else {
             uint a = i - nP - nS;
             float3 c = areaLights[a].center;
@@ -183,6 +194,7 @@ kernel void illumi_light_tiles(
         if (reach) mask[i >> 5u] |= 1u << (i & 31u);
     }
     for (uint k = 0u; k < kLightTileWords; ++k) tileMasks[base + k] = mask[k];
+    tileMasks[nearAt] = lampNear;
 }
 
 // ── Which kernel each tile needs (Daydream DH-2016) ─────────────────────────────────────────────────
@@ -197,6 +209,8 @@ kernel void illumi_light_tiles(
 //   list 3  outdoors  — the same with no indoor pixel
 //   list 4  garden    — outdoors: leaves, sky and uncoated untagged surfaces
 //   list 5  bulbs     — lamps, none of them rectangular: their code alone cost 0.55 ms where nothing ran it (DH-2027)
+//   list 7  bulbs    — as 5, every surface 10 or more opening radii from the lamps that reach it
+//   list 8  bulbs    — as 5, 20 or more: what samples a lamp's opening up close is compiled out (DH-2032)
 //   list 6  room, any — nothing but indoor pixels, some of them grained, cloth, leaf or lamp shade
 // `args`: each list's indirect dispatch (the host resets it to 0, 1, 1). `lists`: each list's tiles, x | y << 16.
 kernel void illumi_light_tile_lists(
@@ -227,7 +241,8 @@ kernel void illumi_light_tile_lists(
         if (first < 32u) rects = rects || (m >> first) != 0u;
     }
     if (lit != 0u) {
-        uint lamps = rects ? 0u : 5u;
+        uint near = tileMasks[capacity * kLightTileWords + index];
+        uint lamps = rects ? 0u : near == kLightTileLampFar ? 8u : near == kLightTileLampRim ? 7u : 5u;
         lists[lamps * capacity + atomic_fetch_add_explicit(&args[lamps * 3u], 1u, memory_order_relaxed)] = packed;
     } else {
         for (uint y = p0.y; y < p1.y; ++y)

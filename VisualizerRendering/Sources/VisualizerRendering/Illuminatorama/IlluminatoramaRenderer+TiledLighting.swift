@@ -3,8 +3,8 @@ import Metal
 
 /// Tile-listed split lighting's pipelines and buffers (`IlluminatoramaRenderer+TiledLighting.swift`).
 struct IlluminatoramaTiledLighting {
-    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on list 5; `base` on lists 1...4 (full, room, outdoors, garden) and 6 (room with any material).
-    typealias Pipelines = (locals: MTLComputePipelineState, bulbs: MTLComputePipelineState, base: [MTLComputePipelineState])
+    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on lists 5, 7, 8; `base` on lists 1...4 (full, room, outdoors, garden) and 6 (room with any material).
+    typealias Pipelines = (locals: MTLComputePipelineState, bulbs: [MTLComputePipelineState], base: [MTLComputePipelineState])
     var key: String?
     var pipelines: Pipelines?
     /// The lists, back to back, `capacity` tiles each.
@@ -34,7 +34,10 @@ extension IlluminatoramaRenderer {
         return (0..<Self.tileListCount).map { Int(p[$0 * 3]) }
     }
 
-    static let tileListCount = 7
+    static let tileListCount = 9
+    /// The list each `bulbs` kernel runs on, and what its tiles cannot contain: rectangular lights (`kLFArea`), a surface within
+    /// 10 opening radii of a lamp (bit 21), within 20 (bit 22).
+    static let bulbTileForms: [(list: Int, clear: UInt32)] = [(5, 1 << 2), (7, 1 << 2 | 1 << 21), (8, 1 << 2 | 3 << 21)]
     /// The list each entry of `baseTileForms` runs on.
     static let baseTileLists = [1, 2, 3, 4, 6]
     /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in `baseTileLists` order:
@@ -68,14 +71,14 @@ extension IlluminatoramaRenderer {
         let basePart: UInt32 = apertureGrid ? 3 : 2
         // Every variant is asked for before any is tested, so they compile side by side.
         let locals = variant(1, clear: 0, noSky: false)
-        let bulbs = variant(1, clear: 1 << 2, noSky: false)   // kLFArea
+        let bulbs = Self.bulbTileForms.map { variant(1, clear: $0.clear, noSky: false) }.compactMap { $0 }
         // Rooms whose fill the grid (or nothing) brings: the kernel subtracts the environment's diffuse light again there,
         // cloth's share included, so tiles with no other surface need not work it out (`kLFSkyDiffuse`; 0.4 ms). (No traced pass wants it either: a frame that hands it over is not split.)
         let fillDropped: UInt32 = 262144 | 4194304   // kFrameFlagNoInteriorFill | kFrameFlagSheenTraced
         let roomClear: UInt32 = lean.x & fillDropped == fillDropped ? 1 << 15 : 0
         let base = Self.baseTileForms.map { variant(basePart, clear: $0.clear | ($0.clear & 1 << 14 != 0 ? roomClear : 0), noSky: $0.noSky) }.compactMap { $0 }
         let group = Self.lightTileSize * Self.lightTileSize
-        guard let locals, let bulbs, base.count == Self.baseTileForms.count, ([locals, bulbs] + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
+        guard let locals, bulbs.count == Self.bulbTileForms.count, base.count == Self.baseTileForms.count, ([locals] + bulbs + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
             gbs.tiledLighting.key = nil; gbs.tiledLighting.pipelines = nil
             return nil
         }

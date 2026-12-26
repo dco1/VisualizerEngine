@@ -26,7 +26,7 @@ extension IlluminatoramaRenderer {
         guard let depth = gbs.depthTexture else { return }
         let tilesWide = (depth.width + Self.lightTileSize - 1) / Self.lightTileSize
         let tilesHigh = (depth.height + Self.lightTileSize - 1) / Self.lightTileSize
-        let length = max(1, tilesWide * tilesHigh) * Self.lightTileWords * MemoryLayout<UInt32>.stride
+        let length = max(1, tilesWide * tilesHigh) * (Self.lightTileWords + 1) * MemoryLayout<UInt32>.stride
         /// "Every light, everywhere" — the pre-DH-1625 behaviour — for a frame the kernel cannot serve.
         func allLights() {
             let ones = [UInt32](repeating: .max, count: length / MemoryLayout<UInt32>.stride)
