@@ -906,6 +906,7 @@ public final class VolumetricCloudRenderer {
             bakeDomeStrip(tile, params: params)   // releases `domeSem` via its completion handler
             return
         }
+        domeWholeBakes.append(forced ? "asked for" : domeBakeStrips <= 1 ? "no strips" : "strip kernel not ready")
         domeGeneration &+= 1
         noteDomeWhole()
         if !dispatchKernel(target: outputTexture,
@@ -917,6 +918,8 @@ public final class VolumetricCloudRenderer {
         }
     }
 
+    /// Why each bake that was NOT spread out was not (diagnostic: each is one long stall).
+    public private(set) var domeWholeBakes: [String] = []
     /// Counts every dispatch that writes the dome (`outputTexture`), whatever it wrote.
     public private(set) var domeGeneration = 0
 
@@ -1501,12 +1504,16 @@ public final class VolumetricCloudRenderer {
     /// Camera-position quantum (m) for `skipUnchangedDome`'s comparison.
     public var domeCameraQuantum: Float = 25
     private var lastBakedDomeKey: [UInt8]?
+    private var domeAnchor: SIMD3<Float>?
 
     /// The bytes `skipUnchangedDome` compares: the host-uploaded uniforms, camera quantised.
     private func domeKey(_ uniforms: SkyUniforms) -> [UInt8] {
         var u = uniforms
-        let q = max(domeCameraQuantum, 1e-3)
-        u.cameraPos = SIMD4<Float>((SIMD3<Float>(u.cameraPos.x, u.cameraPos.y, u.cameraPos.z) / q).rounded(.toNearestOrEven) * q, 0)
+        // DH-2036 — the last place the key moved to, kept until the camera is `domeCameraQuantum` away from it. A grid
+        // of cells re-baked every time a line was crossed: an orbit of a house crosses one every second or so.
+        let eye = SIMD3<Float>(u.cameraPos.x, u.cameraPos.y, u.cameraPos.z)
+        if domeAnchor.map({ simd_distance($0, eye) > max(domeCameraQuantum, 1e-3) }) ?? true { domeAnchor = eye }
+        u.cameraPos = SIMD4<Float>(domeAnchor ?? eye, 0)
         var key = withUnsafeBytes(of: &u) { Array($0.prefix(SkyUniforms.hostPrefixLength)) }
         // The sculpted deck's own settings re-bake the dome too (DH-1893).
         var h = sculpt.enabled ? sculpt.host : CloudSculptParamsHost()
