@@ -26,7 +26,7 @@ using namespace metal;
 // summed here over the part of each column in front of the depth buffer. A room no sun enters gets
 // exactly none. The dust's extinction cancels its diffuse in-scatter, so nothing here dims the frame.
 //
-// Deterministic: fixed sub-samples, no jitter, no temporal term. Smooth because the grid is sampled
+// Deterministic: fixed steps with the sun's edge located inside them, no jitter, no temporal term. Smooth because the grid is sampled
 // trilinearly and each pixel reads the running integral at its OWN depth (so a depth edge never mixes
 // the air in front of two surfaces).
 
@@ -84,6 +84,17 @@ static inline float froxelSunVisibility(constant FrameUniforms& frame,
     return 0.0;
 }
 
+/// Sunlit medium at an air sample (0…1): how much medium is there × how much sun reaches it. `m` returns the medium.
+static inline float froxelSunlit(constant FrameUniforms& frame, constant FroxelFogUniforms& u,
+                                 depth2d_array<float, access::sample> shadowMap,
+                                 texture2d_array<float, access::sample> mask, const device float* cloudShadow,
+                                 float3 toSun, bool sunOn, float3 P, thread float& m) {
+    m = froxelMedium(u, mask, P);
+    if (m <= 0.0 || !sunOn) return 0.0;
+    float vis = froxelSunVisibility(frame, shadowMap, P);
+    return vis > 0.0 ? m * vis * illumiCloudSunTransmittance(cloudShadow, P, toSun) : 0.0;
+}
+
 kernel void illumi_froxel_fog_march(
     texture2d<float, access::read>         gDepth       [[texture(0)]],
     texture3d<half, access::write>         outFog       [[texture(1)]],
@@ -120,23 +131,34 @@ kernel void illumi_froxel_fog_march(
     float  sunLen = 0.0;            // running: metres of sunlit medium
     float  mediumSeen = 0.0, sunSeen = 0.0;   // the admittance sums, in front of the depth buffer only
     float  t0 = 0.0;
-    const uint kSub = 2u;
+    // Daydream DH-2042 — sampled at the ENDS of each step, and where the two ends disagree the sun's edge is found
+    // between them. One sample per step counted the whole step (0.3 m at 8 m away) as lit or not, so neighbouring
+    // columns' beams differed by whole steps and a window's beam ended in a staircase.
+    const uint kEdgeSteps = 5u;
+    float ta = 0.0, ma = 0.0;
+    float fa = froxelSunlit(frame, u, shadowMap, mask, cloudShadow, toSun, sunOn, ro, ma);
     for (uint k = 0u; k < u.slices; ++k) {
         float t1 = froxelSliceEnd(u, k);
-        float dts = (t1 - t0) / float(kSub);
-        for (uint s = 0u; s < kSub; ++s) {
-            float t = t0 + (float(s) + 0.5) * dts;
-            float3 P = ro + rd * t;
-            float m = froxelMedium(u, mask, P);
-            if (m <= 0.0) continue;
-            bool seen = t < tDepth;
-            if (seen) mediumSeen += m * dts;
-            if (sunOn) {
-                float vis = froxelSunVisibility(frame, shadowMap, P);
-                if (vis > 0.0) vis *= illumiCloudSunTransmittance(cloudShadow, P, toSun);
-                sunLen += m * vis * dts;
-                if (seen) sunSeen += m * vis * dts;
+        // A slice thinner than 0.2 m (the first 2 m or so) is one step, a deeper one two.
+        uint sub = t1 - t0 < 0.2 ? 1u : 2u;
+        float dts = (t1 - t0) / float(sub);
+        for (uint s = 0u; s < sub; ++s) {
+            float tb = t0 + float(s + 1u) * dts, mb = 0.0;
+            float fb = froxelSunlit(frame, u, shadowMap, mask, cloudShadow, toSun, sunOn, ro + rd * tb, mb);
+            float lit = 0.5 * (fa + fb) * dts;
+            if (abs(fa - fb) > 0.1) {
+                float lo = ta, hi = tb, mid = 0.5 * (fa + fb);
+                for (uint e = 0u; e < kEdgeSteps; ++e) {
+                    float tm = 0.5 * (lo + hi), mm = 0.0;
+                    float fm = froxelSunlit(frame, u, shadowMap, mask, cloudShadow, toSun, sunOn, ro + rd * tm, mm);
+                    if ((fm > mid) == (fa > mid)) lo = tm; else hi = tm;
+                }
+                float edge = 0.5 * (lo + hi);
+                lit = fa * (edge - ta) + fb * (tb - edge);
             }
+            sunLen += lit;
+            if (0.5 * (ta + tb) < tDepth) { mediumSeen += 0.5 * (ma + mb) * dts; sunSeen += lit; }
+            ta = tb; ma = mb; fa = fb;
         }
         outFog.write(half4(0.0h, 0.0h, 0.0h, half(min(sunLen, 60000.0))), uint3(gid, k));
         t0 = t1;
