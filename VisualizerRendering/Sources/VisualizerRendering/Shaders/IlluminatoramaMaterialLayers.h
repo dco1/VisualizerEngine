@@ -253,6 +253,31 @@ static inline float3 illumiDielectricF0UnderCoat(MaterialLayers m, float w) {
     return saturate(tint * illumiF0FromIOR(n));
 }
 
+/// Daydream DH-2052 — the same base with the coat's weight read as COVERAGE: the bare share keeps the base's whole
+/// reflectance, the coated share the relative one. Blending the index instead (above, OpenPBR's shorthand) takes a
+/// fifth of a black chair's reflection for a 14 % coat.
+static inline float3 illumiDielectricF0Covered(MaterialLayers m, float w) {
+    return mix(illumiDielectricF0(m), illumiDielectricF0UnderCoat(m, 1.0), saturate(w));
+}
+
+/// Daydream DH-2052 — a dielectric GGX lobe's directional albedo with the exact Fresnel equations over the same with
+/// Schlick's fit, at index 1.5 (1.33–1.7 stay within a few percent of it), by N·V (0…1, 11 steps) and roughness
+/// (0, 0.25 … 1). Schlick is right head-on and at grazing and up to 27 % low between, where floors and walls are seen.
+constant float kExactFresnelRatio[5][11] = {
+    {0.981f, 0.942f, 0.956f, 1.032f, 1.156f, 1.274f, 1.295f, 1.203f, 1.089f, 1.020f, 1.000f},
+    {0.960f, 0.950f, 0.970f, 1.038f, 1.145f, 1.249f, 1.274f, 1.200f, 1.096f, 1.025f, 1.001f},
+    {0.999f, 1.012f, 1.045f, 1.095f, 1.153f, 1.200f, 1.210f, 1.172f, 1.108f, 1.048f, 1.011f},
+    {1.054f, 1.075f, 1.103f, 1.131f, 1.151f, 1.159f, 1.150f, 1.126f, 1.093f, 1.057f, 1.024f},
+    {1.078f, 1.097f, 1.113f, 1.122f, 1.124f, 1.119f, 1.108f, 1.092f, 1.073f, 1.053f, 1.032f}
+};
+static inline float illumiExactFresnelRatio(float NdotV, float roughness) {
+    float x = saturate(NdotV) * 10.0, y = saturate(roughness) * 4.0;
+    int i = min(int(x), 9), j = min(int(y), 3);
+    float a = mix(kExactFresnelRatio[j][i], kExactFresnelRatio[j][i + 1], x - float(i));
+    float b = mix(kExactFresnelRatio[j + 1][i], kExactFresnelRatio[j + 1][i + 1], x - float(i));
+    return mix(a, b, y - float(j));
+}
+
 /// The base's diffuse darkening under the coat (see the section comment); float3(1) unless set.
 static inline float3 illumiCoatDarkening(MaterialLayers m, float3 albedo, float w) {
     if (!m.coatParams || !(m.coatDarkening > 0.0) || !(w > 0.0)) return float3(1.0);

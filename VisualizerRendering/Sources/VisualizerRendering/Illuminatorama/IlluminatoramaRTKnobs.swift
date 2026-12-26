@@ -432,6 +432,9 @@ final class RTKnobs {
     var rtReflProgressiveCone: Bool = false
     /// Daydream DH-2021 — draw reflection rays from the GGX lobe itself instead of evenly from a narrow cone. Off by default.
     var rtReflGGXLobe: Bool = false
+    /// Daydream DH-2052 — traced reflections off a non-metal are weighted by the exact Fresnel equations, and a coat's
+    /// weight is how much of the surface it covers. Off = Schlick's fit and a blended index.
+    var rtReflExactFresnel: Bool = false
     /// Daydream DH-2020 — a surface seen in a traced reflection shows the sun's highlight (path lane only). Off by default.
     var rtReflHitSunGloss: Bool = false
     /// Daydream DH-2007 — a cloth's sheen takes the traced / grid bounce where that replaces the host's room fill,

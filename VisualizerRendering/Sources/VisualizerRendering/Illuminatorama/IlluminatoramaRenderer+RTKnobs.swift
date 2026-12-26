@@ -112,6 +112,8 @@ extension IlluminatoramaRenderer {
     public var rtReflRays: Int { get { kRT.rtReflRays } set { kRT.rtReflRays = newValue } _modify { yield &kRT.rtReflRays } }
     public var rtSheenTracedLight: Bool { get { kRT.rtSheenTracedLight } set { kRT.rtSheenTracedLight = newValue } _modify { yield &kRT.rtSheenTracedLight } }
     public var rtReflThinCoatReadsCache: Bool { get { kRT.rtReflThinCoatReadsCache } set { kRT.rtReflThinCoatReadsCache = newValue } _modify { yield &kRT.rtReflThinCoatReadsCache } }
+    /// Daydream DH-2052.
+    public var rtReflExactFresnel: Bool { get { kRT.rtReflExactFresnel } set { kRT.rtReflExactFresnel = newValue } _modify { yield &kRT.rtReflExactFresnel } }
     public var rtReflGGXLobe: Bool { get { kRT.rtReflGGXLobe } set { kRT.rtReflGGXLobe = newValue } _modify { yield &kRT.rtReflGGXLobe } }
     /// Daydream DH-2020 — see `IlluminatoramaRTKnobs.rtReflHitSunGloss`.
     public var rtReflHitSunGloss: Bool { get { kRT.rtReflHitSunGloss } set { kRT.rtReflHitSunGloss = newValue } _modify { yield &kRT.rtReflHitSunGloss } }

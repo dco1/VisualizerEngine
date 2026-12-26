@@ -2477,6 +2477,8 @@ kernel void illumi_rt_lighting_tlas(
         }
     }
     float3 dielF0RT = coatWRT > 0.0 ? illumiDielectricF0UnderCoat(mlRT, coatWRT) : illumiDielectricF0(mlRT);
+    const bool exactFresnel = (u.reflSampling & 32u) != 0u;   // DH-2052
+    if (exactFresnel && coatWRT > 0.0) dielF0RT = illumiDielectricF0Covered(mlRT, coatWRT);
     float3 F0rt = mix(dielF0RT, albedo, metallicRT);
     if (filmRT && mlRT.film) {   // DH-1014 — the film's tint on the primary's reflection Fresnel
         float3 filmT = illumiThinFilmTint(mlRT, NdotVrt, metallicRT);
@@ -2895,6 +2897,10 @@ kernel void illumi_rt_lighting_tlas(
         // DH-1014 — with the layered model on, the split-sum env BRDF the specular IBL this
         // reflection replaces is weighted by (`lw.reflection`); `fres` itself otherwise.
         if ((u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u || coatWRT > 0.0) fres = lw.reflection;
+        if (exactFresnel) {   // DH-2052 — a metal's Fresnel stays as it is
+            fres *= mix(illumiExactFresnelRatio(NdotV, roughness), 1.0, saturate(metalness));
+            lw.coatReflection *= illumiExactFresnelRatio(NdotV, coatRRT);
+        }
         // DH-1961 — and the coat's environment lobe, whose sky share the deferred pass handed over with the base's.
         // Traced at the base's roughness: one ray cannot be both lobes, and a thin coat's level is what matters.
         if ((u.pathFlags & kPathFlagCoatTraced) != 0u && coatWRT > 0.0) fres += lw.coatReflection;
