@@ -128,20 +128,24 @@ inline OctaFrameSample octaSampleFrame(uint id, float3 o, float3 dir, constant O
     float base = dot(P.sphere.xyz - o, b.d);
     float3 l = octaFrameLocal(o + dir * (base / denom), b, P);
     float2 uv = octaAtlasUV(l.xy, id, P);
+    // DH-2038 — the mip comes from the ray's own footprint on the frame's plane. The parallax step below moves
+    // the uv by the leaf depth under each pixel, so the moved uv's derivatives are the crown's roughness: they
+    // picked the coarsest mips, and every crown was a smooth lump whatever its frames held.
+    gradient2d fp = gradient2d(dfdx(uv), dfdy(uv));
     float h = texN.sample(lin, uv).z * 2.0f - 1.0f;
     float t = (base + h * P.sphere.w) / denom;
     l = octaFrameLocal(o + dir * t, b, P);
     uv = octaAtlasUV(l.xy, id, P);
-    float4 a = texA.sample(lin, uv);
+    float4 a = texA.sample(lin, uv, fp);
     s.cov = a.a;
     s.t = t;
     if (!wantShade) return s;
-    float4 nd = texN.sample(lin, uv);
+    float4 nd = texN.sample(lin, uv, fp);
     float2 xy = nd.xy * 2.0f - 1.0f;
     float z = sqrt(max(1.0f - dot(xy, xy), 0.0f));
     s.albedo = a.rgb;
     s.normal = normalize(b.right * xy.x + b.up * xy.y + b.d * z);
-    s.flag = texN.sample(near, uv).w;
+    s.flag = texN.sample(near, uv, fp).w;
     s.t = (base + (nd.z * 2.0f - 1.0f) * P.sphere.w) / denom;
     return s;
 }

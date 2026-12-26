@@ -42,6 +42,10 @@ extension IlluminatoramaOctahedralImpostor {
         public var opaqueTintShare: Float = 1
         /// See `Params.foliageSphereNormal`.
         public var foliageSphereNormal: Float = 0
+        /// Foliage extinction per object unit, for the shade leaves throw on what is behind them (`shadeByDepth`; 0 = none).
+        public var leafShade: Float = 0
+        /// How far round a texel that shade is gathered, object units.
+        public var leafShadeReach: Float = 0.5
         public init() {}
     }
 
@@ -85,6 +89,7 @@ extension IlluminatoramaOctahedralImpostor {
         guard let levels = gpuChain(device: device, library: library, sources: used, params: &params,
                                     ssLevels: ssLevels, mips: mips, label: label) else { return nil }
         var chain = Chain(levels: levels, grid: n, frameSize: fs)
+        chain.shadeByDepth(extinction: settings.leafShade, reach: settings.leafShadeReach, radius: radius, extent: settings.extent)
         chain.fill()
         chain.keepCoverage(cutoff: settings.cutoff)
         let fitLevel = min(1, mips - 1)
