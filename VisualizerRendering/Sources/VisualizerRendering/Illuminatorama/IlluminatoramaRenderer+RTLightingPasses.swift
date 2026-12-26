@@ -185,7 +185,8 @@ extension IlluminatoramaRenderer {
         let rtAreaCount = secondaryAreaLightCount
         u.interiorRoomGainMeta.y = Float(rtAreaCount)
         u.interiorRoomGainMeta.z = Float(max(0, min(secondaryAreaShadowRays, 8)))
-        u.interiorIrrSide = SIMD4(simd_max(interiorIrradianceSide, .zero), 0)
+        let paneCount = pathOn && rtPathPanesDim ? areaLights.count : 0   // DH-2041 — `pathPanesCrossed`
+        u.interiorIrrSide = SIMD4(simd_max(interiorIrradianceSide, .zero), Float(paneCount))
         u.interiorIrrDown = SIMD4(simd_max(interiorIrradianceDown, .zero), 0)
         // C1 — exactly one sun (see `RTSunOwnership`). This pass is ADDITIVE over a
         // complete deferred frame; with the old "compute direct whenever
@@ -246,7 +247,7 @@ extension IlluminatoramaRenderer {
             // instruments that bypass the walk (`kPathFlagDebugPrimaryLocal` 128) or need its brute-force state (8192).
             if rtPathWavefront, (u.pathFlags & (128 | 8192)) == 0 {
                 let objUV = rts.rtObjUVBuffer ?? instData
-                let areas = secondaryAreaLightCount > 0 ? areaLightBuffer : instData
+                let areas = secondaryAreaLightCount + paneCount > 0 ? areaLightBuffer : instData
                 let rcK = rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, rcD = rcOn ? rts.rcDataBuffer : rts.rcDummyData
                 wavefront = encodeRTPathWavefront(cb, tlas: tlas, giRays: Int(u.giRays), maxBounces: Int(u.pathBounces)) { e in
                     e.setTexture(equirectSky ?? ibls.dummySkyTexture, index: 4)
@@ -320,7 +321,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(shd.spotProfileBuffer, offset: 0, index: 23)   // DH-0540 — the spot-profile rows
         enc.setBuffer(cloudShadowBinding, offset: 0, index: 25)      // DH-1462 — cloud sun transmittance
         // DH-0718 — area lights (buffer 20); a dummy when none are read.
-        enc.setBuffer(secondaryAreaLightCount > 0 ? areaLightBuffer : instData, offset: 0, index: 20)
+        enc.setBuffer(secondaryAreaLightCount + paneCount > 0 ? areaLightBuffer : instData, offset: 0, index: 20)
         enc.setTexture(ibls.irradianceCube, index: 6)
         enc.setTexture(albedoAtlas.texture, index: 7)
         // C2 — the noisy diffuse (soft shadow + GI) goes to its own buffer so the

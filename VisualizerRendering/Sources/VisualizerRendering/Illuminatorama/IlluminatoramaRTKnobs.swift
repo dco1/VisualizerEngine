@@ -414,6 +414,9 @@ final class RTKnobs {
     /// lobe; the layered (multiscatter) weights already remove it, the legacy path did not, so the traced GI lit chrome
     /// like white paint. Off by default so other hosts' look is unchanged.
     var rtMetalNoDiffuseGI: Bool = false
+    /// Daydream DH-2041 — a path on the path-traced lane is dimmed by each window pane it crosses (`apertureOpacity` of the
+    /// frame's aperture area lights). Off: it walks out through a window as through an open hole.
+    var rtPathPanesDim: Bool = false
     /// Daydream DH-1961 — the traced reflection replaces the layered COAT's environment lobe as well as the base's
     /// (`kPathFlagCoatTraced` + `kFrameFlagCoatTraced`). Off, the coat keeps the prefiltered OUTDOOR sky, which in a
     /// closed lamp-lit room is far brighter than the room it should reflect. Off by default so other hosts' look is unchanged.

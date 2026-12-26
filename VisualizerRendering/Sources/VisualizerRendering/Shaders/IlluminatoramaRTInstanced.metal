@@ -783,6 +783,31 @@ static inline float pathPortalCrossing(RTAreaLight al, float3 o, float3 d) {
     return (abs(u) <= 1.0 && abs(v) <= 1.0) ? t : -1.0;
 }
 
+/// Daydream DH-2041 — what the window panes a ray crosses before `tHit` let through (`rtPathPanesDim`; the pane count rides
+/// `interiorIrrSide.w`, 0 ⇒ 1). A pane is no triangle in the acceleration structure, so a traced path used to walk out through
+/// a window as through a hole and bring back a fifth too much daylight. `1 − apertureOpacity` is the pane's average over the
+/// hemisphere; each face loses its Fresnel reflection, so it passes more head-on and little at a graze. 0.8478 is the
+/// cosine-weighted mean of (1 − F)² for F0 = 0.04. Either side: a path comes back in through the glass too.
+static inline float pathPanesCrossed(constant RTInstUniforms& u, SecondaryScene sec, float3 o, float3 d, float tHit) {
+    uint n = uint(max(0.0, u.interiorIrrSide.w));
+    float through = 1.0;
+    for (uint i = 0u; i < n; ++i) {
+        RTAreaLight al = sec.areaLights[i];
+        if (al.isAperture <= 0.5 || al.apertureOpacity <= 0.0) continue;
+        float3 nL = cross(al.ex, al.ey);
+        float len = length(nL), denom = dot(d, nL);
+        if (len < 1e-8 || abs(denom) < 1e-6 * len) continue;
+        float t = dot(nL, al.center - o) / denom;
+        if (t <= 1e-4 || t >= tHit) continue;
+        float3 q = o + d * t - al.center;
+        if (abs(dot(q, al.ex)) > dot(al.ex, al.ex) || abs(dot(q, al.ey)) > dot(al.ey, al.ey)) continue;
+        float m = 1.0 - saturate(abs(denom) / len), m2 = m * m;
+        float pass = 1.0 - (0.04 + 0.96 * m2 * m2 * m);
+        through *= min((1.0 - saturate(al.apertureOpacity)) * pass * pass * (1.0 / 0.8478), 1.0);
+    }
+    return through;
+}
+
 /// The vertex's selection weight for portal `al`: unshadowed clamped-cosine form factor × level.
 /// Zero exactly where no continuation from this vertex could cross the portal (behind it, or
 /// wholly below this vertex's horizon), which is what keeps the partition above exact.
@@ -1383,6 +1408,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                     float nlS = saturate(dot(N, sr.direction));
                     add = u.sunColor * cT * nlS * (s.st.WdA * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
                 }
+                add *= pathPanesCrossed(u, sec, Pofs, sr.direction, INFINITY);   // DH-2041 — sunlight on this vertex came through the glass
                 if (Defer) sunC = add; else Lv += add;
             }
         }
@@ -1543,6 +1569,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
         sunHit = (u.sunColor / c.sunOmega) * (rB * rB / (1.0 + rB * rB));
     }
     float tHit = (res.type != intersection_type::none) ? res.distance : INFINITY;
+    s.T *= pathPanesCrossed(u, sec, Pofs, dir, tHit);   // DH-2041
     if (c.lightSampling) {
         // DH-1011 — a continuation that leaves through a portal is the OTHER strategy for the
         // aperture integral: keep it, MIS-weighted against the aperture sample's density for
@@ -1906,6 +1933,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 isect.accept_any_intersection(false);
                 if (!blocked) {
                     float cT = illumiCloudSunTransmittance(sec.cloudShadow, P, Ld);   // DH-1462
+                    cT *= pathPanesCrossed(u, sec, Pofs, sr.direction, INFINITY);   // DH-2041
                     if (!st.on) {
                         Lv += u.sunColor * cT * nl * (1.0 / M_PI_F);
                     } else {
@@ -2052,6 +2080,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             res = pathResOf(ir);
         }
         float tHit = (res.type != intersection_type::none) ? res.distance : INFINITY;
+        T *= pathPanesCrossed(u, sec, Pofs, dir, tHit);   // DH-2041
         if (lightSampling) {
             // DH-1011 — a continuation that leaves through a portal is the OTHER strategy for the
             // aperture integral: keep it, MIS-weighted against the aperture sample's density for
