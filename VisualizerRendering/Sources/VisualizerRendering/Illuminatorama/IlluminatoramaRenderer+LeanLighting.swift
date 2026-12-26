@@ -79,6 +79,12 @@ extension IlluminatoramaRenderer {
 
 extension IlluminatoramaRenderer {
 
+    /// Timing only: effects compiled OUT of the lean tonemap though the frame asks for them (bits as in `leanTonemapMask`).
+    nonisolated(unsafe) public static var leanTonemapDiagnosticClear: UInt32 = 0
+
+    /// The effects the current frame's tonemap runs (`leanTonemapMask`'s bits), for a timing report.
+    public var tonemapEffectBits: UInt32 { Self.leanTonemapMask(frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self)) }
+
     /// The tonemap's feature mask for these uniforms: bit n set exactly when effect n's runtime test in
     /// `illumi_tonemap_fs` can pass (`tmf(n)` in IlluminatoramaTonemap.metal).
     static func leanTonemapMask(_ u: IlluminatoramaFrameUniforms) -> UInt32 {
@@ -106,7 +112,7 @@ extension IlluminatoramaRenderer {
         ]
         var m: UInt32 = 0
         for (i, b) in on.enumerated() where b { m |= 1 << UInt32(i) }
-        return m
+        return m & ~leanTonemapDiagnosticClear
     }
 
     /// The frame's tonemap specialised on its own effects (lean lighting on), else nil (the shipped pipeline).
