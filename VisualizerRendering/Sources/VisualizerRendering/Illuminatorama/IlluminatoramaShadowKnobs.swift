@@ -59,6 +59,10 @@ final class ShadowKnobs {
     var sunCascadeTurnFrames: Int = 1
     /// How much wider (fraction of the radius) a turn-taking cascade is fitted.
     var sunCascadeTurnMargin: Float = 1.0 / 32.0
+    /// The same for the NEAR cascade (Daydream DH-2037); 0 = it re-fits every frame, whatever the turn count.
+    var sunNearCascadeTurnMargin: Float = 0
+    /// Fit a turn-taking cascade ahead of a moving view, so its margin lasts twice as long (DH-2037).
+    var sunCascadeTurnLeads = false
     var sunCascadeTexelSnapEnabled: Bool = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_CASCADE_SNAP"] != "1"
     /// Daydream DH-1674 — A/B lever for REGION spot/area-slice re-renders (default on;
     /// `VIZ_ILLUMI_NO_SPOT_REGION=1` starts it off): a slice a bounded change reaches re-rasterises

@@ -226,19 +226,27 @@ extension IlluminatoramaRenderer {
             // whole slice (a sphere inside a sphere, so the sides AND the far plane are covered), and
             // re-fits on its own frame or the moment the slice leaves. Its fit is a margin wider so
             // one frame of camera motion stays inside.
-            let takesTurns = turns > 1 && c >= 1 && !taaEnabled
+            let margin = c == 0 ? sunNearCascadeTurnMargin : sunCascadeTurnMargin
+            let drift = center - (shd.lastSliceCenters[c] ?? center)   // where the slice is heading
+            shd.lastSliceCenters[c] = center
+            let takesTurns = turns > 1 && (c >= 1 || margin > 0) && !taaEnabled
             if takesTurns {
                 if let held = shd.heldCascadeFits[c], (shd.cascadeTurnClock + c) % turns != 0,
                    held.toLight == toLight, held.mapWidth == shd.shadowMap.width,
                    simd_length(center - held.center) + radius <= held.radius,
                    // …and is not much wider than this frame needs: moving in shrinks the slices, and a map fitted from
                    // further out covers them with texels too coarse (DH-2026).
-                   held.radius <= radius * (1 + 2 * sunCascadeTurnMargin) + 1.0 / 16 {
+                   held.radius <= radius * (1 + (c == 0 ? 1 : 2) * margin) + 1.0 / 16 {
                     shd.cascadeVPs[c] = held.vp
                     shd.cascadeFitsHeld += 1
                     continue
                 }
-                radius = ceil(radius * (1 + sunCascadeTurnMargin) * 16) / 16
+                let needed = radius
+                radius = ceil(radius * (1 + margin) * 16) / 16
+                // DH-2037 — fitted ahead of a moving view, with the slice at the trailing edge: the same margin lasts
+                // twice as long. Never further than the margin, so the map covers this frame's slice whole.
+                let speed = simd_length(drift)
+                if sunCascadeTurnLeads, speed > 1e-4 { center += drift / speed * (radius - needed) * 0.9 }
             }
 
             // Build a stable light-space frame. The "up" pick avoids the
@@ -937,6 +945,8 @@ final class ShadowState {
     struct HeldCascadeFit { var vp: simd_float4x4; var center: SIMD3<Float>; var radius: Float; var toLight: SIMD3<Float>; var mapWidth: Int }
     var heldCascadeFits: [HeldCascadeFit?] = Array(repeating: nil, count: 3)
     var cascadeTurnClock = 0
+    /// Each cascade slice's centre last frame (`sunCascadeTurnLeads`).
+    var lastSliceCenters: [Int: SIMD3<Float>] = [:]
     var cascadeFitsHeld = 0
 
     // Phase 4.10 — depth atlas for spot light shadow maps. One slice per

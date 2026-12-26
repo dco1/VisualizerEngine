@@ -18,6 +18,8 @@ extension IlluminatoramaRenderer {
     public var sunCascadeTexelSnapEnabled: Bool { get { kShadow.sunCascadeTexelSnapEnabled } set { kShadow.sunCascadeTexelSnapEnabled = newValue } _modify { yield &kShadow.sunCascadeTexelSnapEnabled } }
     public var sunCascadeTurnFrames: Int { get { kShadow.sunCascadeTurnFrames } set { kShadow.sunCascadeTurnFrames = newValue } }
     public var sunCascadeTurnMargin: Float { get { kShadow.sunCascadeTurnMargin } set { kShadow.sunCascadeTurnMargin = newValue } }
+    public var sunNearCascadeTurnMargin: Float { get { kShadow.sunNearCascadeTurnMargin } set { kShadow.sunNearCascadeTurnMargin = newValue } }
+    public var sunCascadeTurnLeads: Bool { get { kShadow.sunCascadeTurnLeads } set { kShadow.sunCascadeTurnLeads = newValue } }
     /// Cascade fits kept from an earlier frame since this renderer was made (DH-1625, `sunCascadeTurnFrames`).
     public var sunCascadeFitsHeld: Int { shd.cascadeFitsHeld }
     public var sunCascadeReuseEnabled: Bool { get { kShadow.sunCascadeReuseEnabled } set { kShadow.sunCascadeReuseEnabled = newValue } _modify { yield &kShadow.sunCascadeReuseEnabled } }
