@@ -111,6 +111,7 @@ extension IlluminatoramaRenderer {
         // millions of walks either way, and the reads are where the extra paths pay.
         if u.radCacheCell > 0 { u.giRays = min(u.giRays, UInt32(max(1, rtPathRadianceCacheBuildRays))) }
         u.leafFarRatio = pathOn && leafFarFaceTracedThisFrame ? leafTransmittanceRatio : 0   // DH-2049
+        u.leafFacesViewer = leafFacesViewerThisFrame ? 1 : 0   // DH-2050
         // DH-1326 — log2 of the build frame's tile stride (0 ⇒ every pixel).
         if u.radCacheCell > 0 {
             let s = max(1, min(8, Self.cacheBuildStrideLever ?? rtPathRadianceCacheBuildStride))

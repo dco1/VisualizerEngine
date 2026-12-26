@@ -206,7 +206,8 @@ struct RTInstUniforms {
     // DH-1326 — log2 of a cache BUILD frame's tile stride. Was `pathFlags` bits 20–21, but DH-1961 took bit 21 for
     // `kPathFlagDiffSkyLeftOut`: every export's build read a stride of 4 and filled its cache from a quarter of the paths.
     uint  cacheBuildStrideLog;
-    uint  _padLeaf0, _padLeaf1, _padLeaf2;
+    uint  leafFacesViewer;   // DH-2050 — 1 ⇒ a leaf shades with the face the viewer sees
+    uint  _padLeaf1, _padLeaf2;
 };
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
@@ -2428,6 +2429,7 @@ kernel void illumi_rt_lighting_tlas(
     half4 nrH = gNormalRgh.read(gid);
     half4 amH = gAlbedoMet.read(gid);
     float3 N = octDecode(float2(nrH.rg));
+    if (u.leafFacesViewer != 0u) N = leafNormalToViewer(N, float(nrH.a), u.cameraWorldPos - worldPosFromDepth(ndc, depth, u.invViewProjection));   // DH-2050
     float3 P = kRTPreOrigin ? illumiSnapApply(worldPosFromDepth(ndc, depth, u.invViewProjection), u.cameraWorldPos,
                                               preOrigin[gid.y * u.width + gid.x])   // DH-1879 — probed by `illumi_rt_trace_first` / `illumi_path_wf_init`
              : illumiSnapToVisibleSurface(accel, worldPosFromDepth(ndc, depth, u.invViewProjection),
@@ -2440,6 +2442,7 @@ kernel void illumi_rt_lighting_tlas(
     // pass had no such floor and shipped visible edge jitter because of it. Lower this
     // and read `secondaryConeVisible` in IlluminatoramaSecondary.h first.
     float roughness = max(0.045, float(nrH.b));
+    if (u.leafFacesViewer != 0u) roughness = leafGlossRoughness(roughness, float(nrH.a));   // DH-2050
     float3 albedo = float3(amH.rgb);
     // DH-1301 — `albedoMetallic.a`: metalness, or (negative) a pure dielectric's diffuse roughness.
     float  metallicRT = illumiUnpackMetallic(amH.a);
@@ -2932,6 +2935,7 @@ kernel void illumi_rt_lighting_tlas(
         float3 accSky = float3(0.0); uint skyMisses = 0u;   // DH-1953 — `kPathFlagReflSkyOnMiss`
         // Not on a leaf (`normalRoughness.a` < 0.5): the deferred pass keeps 12 % of a leaf's sky reflection, because a
         // crown of flat cards at full strength mirrors the sky and turns blue-grey. Its stand-in already carries that cut.
+        // (DH-2050: tried traced, sky only where the crown is open. Still frosted the crowns; Cycles shows no such veil.)
         const bool skyOnMiss = (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u && nrH.a >= 0.5h;
         isect.accept_any_intersection(false);
         // DH-1961 — with the coat traced (`kPathFlagCoatTraced`) each sample traces BOTH lobes, the base and the coat,
@@ -3380,8 +3384,10 @@ kernel void illumi_rt_trace_first(
 
     float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
     ndc.y = -ndc.y;
-    float3 N = octDecode(float2(gNormalRgh.read(gid).rg));
+    half4 nrH0 = gNormalRgh.read(gid);
+    float3 N = octDecode(float2(nrH0.rg));
     float3 Praw = worldPosFromDepth(ndc, depth, u.invViewProjection);
+    if (u.leafFacesViewer != 0u) N = leafNormalToViewer(N, float(nrH0.a), u.cameraWorldPos - Praw);   // DH-2050
     float snapT = illumiSnapDistance(accel, Praw, u.cameraWorldPos, ndc, depth, u.invViewProjection,
                                      u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
     float3 P = illumiSnapApply(Praw, u.cameraWorldPos, snapT);
@@ -3571,8 +3577,10 @@ kernel void illumi_path_wf_init(
 
     float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
     ndc.y = -ndc.y;
-    float3 N = octDecode(float2(gNormalRgh.read(gid).rg));
+    half4 nrH0 = gNormalRgh.read(gid);
+    float3 N = octDecode(float2(nrH0.rg));
     float3 Praw = worldPosFromDepth(ndc, depth, u.invViewProjection);
+    if (u.leafFacesViewer != 0u) N = leafNormalToViewer(N, float(nrH0.a), u.cameraWorldPos - Praw);   // DH-2050
     float snapT = illumiSnapDistance(accel, Praw, u.cameraWorldPos, ndc, depth, u.invViewProjection,
                                      u.surfaceSnapULPs, N, u.surfaceSnapMinUpY, u.surfaceSnapClearance);
     float3 P = illumiSnapApply(Praw, u.cameraWorldPos, snapT);

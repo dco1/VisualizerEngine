@@ -83,6 +83,22 @@ static inline float3 leafSunTransmission(float3 N, float3 V, float3 Ld, float3 s
     return tau * (1.0f / M_PI_F) * sunColor * (back * visibility * shape);
 }
 
+/// Daydream DH-2050 — a leaf's shading normal, turned to the viewer: the face that is SEEN reflects, the other lets light
+/// through. The G-buffer flips a normal by which way its triangle is wound, but a tree's leaves carry one leaned out of
+/// the crown, free of the card's own plane, so that test turned about half of them AWAY (47 % of a courtyard's leaf
+/// pixels): their two faces swapped, and their reflectance read at N·V = 0, five times too strong.
+/// `toCamera` need not be unit length. Only a leaf whose tag carries a thickness; grass and legacy cards are untouched.
+static inline float3 leafNormalToViewer(float3 N, float tag, float3 toCamera) {
+    return tag > kLeafPhysicalTagMin && tag < 0.5f && dot(N, toCamera) < 0.0f ? -N : N;
+}
+
+/// …and the roughness of its gloss. That normal is the clump's, not the card's (their cosine averages 0.4 on a maple), so
+/// the real faces are spread round it nearly evenly and a lobe of the blade's own width lit whole clumps as one shiny
+/// ball. The spread IS the lobe: the widest one.
+static inline float leafGlossRoughness(float roughness, float tag) {
+    return tag > kLeafPhysicalTagMin && tag < 0.5f ? 1.0f : roughness;
+}
+
 /// Daydream DH-2049 — a leaf pixel whose far face the export's path lane traces: physical-leaf tag, ratio on.
 static inline bool leafFarFaceTraced(float tag, float ratio) {
     return ratio > 0.0f && tag > kLeafPhysicalTagMin && tag < 0.5f;

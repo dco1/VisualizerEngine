@@ -1826,6 +1826,10 @@ kernel void illumi_lighting(
     float3 V = (frame.diagramParams.w > 0.5)
              ? normalize(frame.invView[2].xyz)
              : normalize(frame.cameraWorldPos - worldPos);
+    if ((frameFlags & kFrameFlagLeafFacesViewer) != 0u) {   // DH-2050
+        N = leafNormalToViewer(N, float(nrH.a), V);
+        roughness = leafGlossRoughness(roughness, float(nrH.a));
+    }
 
     // Hair fibre (FurStrandField): the G-buffer normal slot carries the strand TANGENT. Everything that
     // follows shades with the fibre's FACING normal (the view vector minus its tangent component — the
@@ -3294,6 +3298,8 @@ kernel void illumi_sun_light(
     ndc.y = -ndc.y;
     float3 worldPos = worldPosFromDepth(ndc, depth, frame.invViewProjection);
     float3 Ld = normalize(frame.directionalLightDir);
+    if ((frame.frameFlags & kFrameFlagLeafFacesViewer) != 0u)
+        N = leafNormalToViewer(N, float(nrH.a), frame.diagramParams.w > 0.5 ? frame.invView[2].xyz : frame.cameraWorldPos - worldPos);   // DH-2050
     const bool isHair = lf(kLFHair) && (nrH.a > kHairTagLo && nrH.a < kHairTagHi);
     if (isHair) {
         float3 V = frame.diagramParams.w > 0.5 ? normalize(frame.invView[2].xyz) : normalize(frame.cameraWorldPos - worldPos);
