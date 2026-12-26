@@ -4023,7 +4023,15 @@ kernel void illumi_volumetric_rt(
     // (measured −14 % for K = 4). Each segment takes every K-th frame from its own phase, so every one
     // gets exactly 1/K of the frames (no random count to print a pattern of segments).
     uint K = max(u.pixelStride, 1u);
-    if (K > 1u && (rcHash((gid.x >> 5u) * 0x8DA6B343u ^ gid.y * 0xD8163841u) + u.progressiveIndex) % K != 0u) return;
+    uint turn = u.progressiveIndex;
+    if (K > 1u) {
+        turn += rcHash((gid.x >> 5u) * 0x8DA6B343u ^ gid.y * 0xD8163841u) % K;
+        if (turn % K != 0u) return;
+    }
+    // Daydream DH-2043 — the sample index is this pixel's own TRACE count. Every K-th point of a Sobol sequence lies
+    // in the same K-th of the interval, so indexed by the frame a pixel marched the same quarter of every step for the
+    // whole still: grain no number of frames averaged away.
+    uint sampleIndex = turn / K;
     float3 ro = u.cameraWorldPos;
     float3 rd;
     float tEnd = volRTViewRay(gDepth, u, gid, rd);
@@ -4056,7 +4064,7 @@ kernel void illumi_volumetric_rt(
 
     for (uint i = 0u; i < N; ++i) {
         uint salt = 0x564F4C00u + i * 2u;   // 'VOL'
-        float2 q0 = illumiSobolOwen2DShuffled(u.progressiveIndex, illumiPixelSeed(gid, salt));
+        float2 q0 = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, salt));
         float t = (float(i) + q0.x) * dt;
         float3 X = ro + rd * t;
 
@@ -4089,7 +4097,7 @@ kernel void illumi_volumetric_rt(
                 }
                 if (j < u.areaLightCount) {
                     RTAreaLight al = areaLights[j];
-                    float2 pq = illumiSobolOwen2DShuffled(u.progressiveIndex, illumiPixelSeed(gid, salt + 1u));
+                    float2 pq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, salt + 1u));
                     float3 P = al.center + al.ex * (pq.x * 2.0 - 1.0) + al.ey * (pq.y * 2.0 - 1.0);
                     float3 toP = P - X;
                     float dist = length(toP);
