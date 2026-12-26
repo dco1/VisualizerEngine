@@ -3159,7 +3159,7 @@ kernel void illumi_rt_lighting_tlas(
                     cached = rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo);
                 }
                 if (cached) {
-                    float3 mean = insts[res.instance_id].albedoTriBase.xyz;
+                    float3 mean = insts[res.instance_id].albedoTriBase.xyz * secondaryPaint(h, sec);
                     float3 detail = clamp(secondaryAlbedo(h, secFull, sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
                     acc += Lo * detail * rw;
                     continue;

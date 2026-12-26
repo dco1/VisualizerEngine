@@ -49,7 +49,20 @@ extension IlluminatoramaMesh {
         return (positions, indices)
     }
 
-    /// Per-triangle OBJECT-space geometric normals (`float4`, w = 0), computed
+    /// Whether a ray hit sees a surface's painted (vertex) colour (Daydream DH-2046). `VIZ_RT_VERTEX_COLOR=0`
+    /// goes back to hits that saw only the instance's albedo, for an A/B.
+    static let triangleColorsEnabled = getenv("VIZ_RT_VERTEX_COLOR").map { String(cString: $0) } != "0"
+
+    /// A triangle's painted colour in one float (`triangleColorFromNormalW`, IlluminatoramaTriangleColor.h): 0 for
+    /// white, else 1 + r + g·256 + b·65536 with each channel 255·sqrt(c / 8). At most 2²⁴, so a Float holds it exactly.
+    static func packTriangleColor(_ c: SIMD3<Float>) -> Float {
+        guard abs(c.x - 1) > 0.004 || abs(c.y - 1) > 0.004 || abs(c.z - 1) > 0.004 else { return 0 }
+        func q(_ v: Float) -> UInt32 { UInt32((255 * (min(max(v, 0), 8) / 8).squareRoot()).rounded()) }
+        return Float(1 + q(c.x) + q(c.y) << 8 + q(c.z) << 16)
+    }
+
+    /// Per-triangle OBJECT-space geometric normals (`float4`, w = the triangle's painted colour,
+    /// `packTriangleColor`), computed
     /// from this mesh's own (shared-storage) vertex + index buffers. Built once
     /// when the RT BLAS is created; the instanced RT kernel transforms each by
     /// the per-instance normal matrix to get the world normal at a hit. Returns
@@ -67,6 +80,10 @@ extension IlluminatoramaMesh {
         func pos(_ i: Int) -> SIMD3<Float> {
             IlluminatoramaVertex.vec3(vbase, i * stride)
         }
+        func paint(_ i: Int) -> SIMD3<Float> {
+            IlluminatoramaVertex.vec3(vbase, i * stride + IlluminatoramaVertex.colorOffset)
+        }
+        let painted = Self.triangleColorsEnabled
         var out = [SIMD4<Float>](); out.reserveCapacity(triCount)
         for t in 0..<triCount {
             let i0: Int, i1: Int, i2: Int
@@ -97,7 +114,7 @@ extension IlluminatoramaMesh {
             var n = simd_cross(b - a, c - a)
             let len = simd_length(n)
             n = len > 1e-8 ? n / len : SIMD3<Float>(0, 1, 0)
-            out.append(SIMD4<Float>(n, 0))
+            out.append(SIMD4<Float>(n, painted ? Self.packTriangleColor((paint(i0) + paint(i1) + paint(i2)) / 3) : 0))
         }
         return out
     }

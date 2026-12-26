@@ -51,6 +51,7 @@
 #include "IlluminatoramaNightSky.h"
 #include "IlluminatoramaSampling.h"
 #include "IlluminatoramaCloudShadow.h"
+#include "IlluminatoramaTriangleColor.h"
 #include "IlluminatoramaDiffuseRoughness.h"   // DH-1301 — the EON directional albedo at a hit
 
 using namespace metal;
@@ -602,7 +603,12 @@ static inline float4 secondaryAtlasSample(texture2d_array<float, access::sample>
     return atlas.sample(s, st, slice);
 }
 
-/// Albedo at a secondary hit — the atlas texel when the instance carries a slice
+/// The hit triangle's painted (vertex) colour, white when unpainted (Daydream DH-2046).
+static inline float3 secondaryPaint(SecondaryHit h, SecondaryScene sc) {
+    return triangleColorFromNormalW(sc.objNormal[uint(sc.insts[h.instanceID].albedoTriBase.w) + h.primitiveID].w);
+}
+
+/// Albedo at a secondary hit, painted colour included — the atlas texel when the instance carries a slice
 /// AND the mesh's UVs are resident, else the per-instance mean (the old behaviour,
 /// which stays the fallback for untextured / GPU-private meshes).
 ///
@@ -618,7 +624,8 @@ static inline float3 secondaryAlbedo(SecondaryHit h,
                                      SecondaryScene sc,
                                      texture2d_array<float, access::sample> albedoAtlas) {
     RTInstanceData d = sc.insts[h.instanceID];
-    float3 mean = d.albedoTriBase.xyz;
+    const float3 paint = secondaryPaint(h, sc);
+    float3 mean = d.albedoTriBase.xyz * paint;
     if (p.albedoAtlasEnabled == 0u) { return mean; }
     // Slice is stored PLUS ONE so the memset-0 default (curve / unslotted
     // instances) decodes to −1 = untextured, instead of silently sampling slice 0.
@@ -630,7 +637,7 @@ static inline float3 secondaryAlbedo(SecondaryHit h,
     float w0 = 1.0 - h.bary.x - h.bary.y;
     float2 uv = w0 * uvA + h.bary.x * uvB + h.bary.y * uvC;
     constexpr sampler texSmp(filter::linear, mip_filter::linear, address::repeat);
-    return secondaryAtlasSample(albedoAtlas, texSmp, uv, uint(slice), sc.uvScale).rgb;
+    return secondaryAtlasSample(albedoAtlas, texSmp, uv, uint(slice), sc.uvScale).rgb * paint;
 }
 
 // ── Per-room interior band level (S3.5 Stage E) ──────────────────────────────

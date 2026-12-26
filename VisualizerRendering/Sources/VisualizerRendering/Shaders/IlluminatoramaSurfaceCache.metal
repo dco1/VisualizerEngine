@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include <metal_raytracing>
+#include "IlluminatoramaTriangleColor.h"
 using namespace metal;
 using namespace raytracing;
 
@@ -177,7 +178,8 @@ static inline float3 sc_cardlessRadiance(
     const device SCInstanceRow* insts, const device float4* objNormal)
 {
     SCInstanceRow d = insts[iid];
-    float3 nObj = objNormal[uint(d.albedoTriBase.w) + prim].xyz;
+    float4 triN = objNormal[uint(d.albedoTriBase.w) + prim];
+    float3 nObj = triN.xyz;
     float3 n = float3x3(d.nrm0.xyz, d.nrm1.xyz, d.nrm2.xyz) * nObj;
     float len = length(n);
     n = len > 1e-8 ? n / len : float3(0.0, 1.0, 0.0);
@@ -193,7 +195,7 @@ static inline float3 sc_cardlessRadiance(
         isect.accept_any_intersection(false);
         if (!occ) irr += (1.0 / M_PI_F) * sunColor * hL;
     }
-    return abs(d.emissionPad.xyz) + d.albedoTriBase.xyz * irr;
+    return abs(d.emissionPad.xyz) + d.albedoTriBase.xyz * triangleColorFromNormalW(triN.w) * irr;
 }
 
 // B3-spline à-trous tap weight (the SVGF spatial kernel) for an offset in

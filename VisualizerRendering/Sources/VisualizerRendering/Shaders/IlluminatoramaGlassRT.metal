@@ -631,7 +631,7 @@ static float3 shadeOpaqueHit(thread intersector<triangle_data, instancing>& isec
         float3 Lo;
         float2 jitter = float2(rnd(seed), rnd(seed));
         if (rcLeaving(st.rcKeys, st.rcData, hitP, hitN, u.radCacheCell, jitter, Lo)) {
-            float3 mean = st.sec.insts[iid].albedoTriBase.xyz;
+            float3 mean = st.sec.insts[iid].albedoTriBase.xyz * secondaryPaint(h, st.sec);
             float3 detail = clamp(secondaryAlbedo(h, p, st.sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
             glassStat(st, kGlassStatHitFromCache);
             return Lo * detail;
