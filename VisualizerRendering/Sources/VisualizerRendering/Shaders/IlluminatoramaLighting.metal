@@ -2047,6 +2047,7 @@ kernel void illumi_lighting(
     // and only when the host sets the ratio; grass and every legacy writer (tag 0) keep the #58
     // backlight just below, unchanged.
     float3 leafTau = float3(0.0);
+    float3 leafSkyHanded = float3(0.0);   // DH-2049 — the far face's sky, where the trace replaces it
     if (lf(kLFLeafScene) && nrH.a > half(kLeafPhysicalTagMin) && nrH.a < 0.5h && frame.leafTransmittanceRatio > 0.0) {
         leafTau = leafTransmittance(albedo, leafThickness(float(nrH.a)), frame.leafTransmittanceRatio);
         transmission = leafSunTransmission(N, V, Ld, frame.directionalLightColor, visibility, leafTau);
@@ -2741,6 +2742,7 @@ kernel void illumi_lighting(
             float3 leafSky = leafTau * skyBehind * (ao * interiorIBLKd * frame.iblIntensity);
             transmission += leafSky;
             transmissionEnv += leafSky;
+            if ((frameFlags & kFrameFlagLeafFarFaceTraced) != 0u) leafSkyHanded = leafSky;
         }
 
         // Specular IBL: sample prefilteredCube along the world reflection
@@ -3147,6 +3149,7 @@ kernel void illumi_lighting(
     // directly (their glossy share comes back through the traced reflections, which see the sky
     // through the same opening).
     if ((frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsApertures)) != 0u) diffSkyInComposite += apertureSum;
+    diffSkyInComposite += leafSkyHanded;   // DH-2049
 
     // Per-term split-render: isolate ONE contribution so a flooded/flat scene
     // can be decomposed. Surfaces only — sky already returned above.
@@ -3236,9 +3239,9 @@ kernel void illumi_lighting(
         float3 tDirect   = directSun + (transmission - transmissionEnv) + dirFillSum + pointSum + spotSum + (areaSum - apertureSum)
                          + (clearcoat + hotdogCC - aovCoatEnv) + plushSheenTerm;
         float3 tSpecular = aovSpecPre + aovCoatEnv;
-        float3 tEnv      = envShare + transmissionEnv + apertureSum - (handed ? envShare + handedAp : float3(0.0));
+        float3 tEnv      = envShare + transmissionEnv + apertureSum - (handed ? envShare + handedAp + leafSkyHanded : float3(0.0));
         float3 tIndirect = indirect - aovSpecPre - envShare
-                         - (handed ? aovDiffSkyPre - envShare - handedAp : float3(0.0));
+                         - (handed ? aovDiffSkyPre - envShare - handedAp - leafSkyHanded : float3(0.0));
         float w = aovU.blend, t = aovAirT;
         aovStore(aovOut, kAOVDirect,       tDirect   * t, w, gid);
         aovStore(aovOut, kAOVIndirect,     tIndirect * t, w, gid);

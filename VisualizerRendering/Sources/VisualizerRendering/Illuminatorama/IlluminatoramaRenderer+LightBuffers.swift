@@ -178,6 +178,7 @@ extension IlluminatoramaRenderer {
         // path-traced lane owns the diffuse indirect this frame, so the lighting pass hands ALL of
         // it over (`kFrameFlagPathOwnsIndirect`).
         if rtPathTracedGI && diffSkyHandoffActive { u.shadowEnabled |= 2 }
+        if leafFarFaceTracedThisFrame { u.shadowEnabled |= 8388608 }   // DH-2049 — `kFrameFlagLeafFarFaceTraced`
         if diffSkyLeftOutThisFrame { u.shadowEnabled |= 1048576 }   // DH-1961 — `kFrameFlagDiffSkyLeftOut`
         if Self.normalFootprintShading { u.shadowEnabled |= 2097152 }   // DH-1984 — `kFrameFlagNormalFootprint`
         // DH-1320 — the one-bounce lane's hand-off of the host's room-fill stand-ins (bits 16/32/64).

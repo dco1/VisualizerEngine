@@ -201,6 +201,12 @@ struct RTInstUniforms {
     uint  reflSampling;
     // 1 ⇒ the host has given up on this frame (`abortCommittedFrame`); written by the CPU while the GPU runs.
     uint  abortRequested;
+    // Daydream DH-2049 — τ/ρ of a leaf whose FAR face this lane traces as well (0 ⇒ off, byte-identical).
+    float leafFarRatio;
+    // DH-1326 — log2 of a cache BUILD frame's tile stride. Was `pathFlags` bits 20–21, but DH-1961 took bit 21 for
+    // `kPathFlagDiffSkyLeftOut`: every export's build read a stride of 4 and filled its cache from a quarter of the paths.
+    uint  cacheBuildStrideLog;
+    uint  _padLeaf0, _padLeaf1, _padLeaf2;
 };
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
@@ -306,10 +312,9 @@ static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, consta
 #define kPathFlagDebugGlossyBrute 8192u
 /// Signack S5 (Daydream DH-1461 / DH-1361) — thin-sheet transmission at path vertices (see the vertex loop).
 #define kPathFlagThinTransmission 32768u
-/// Daydream DH-1326 — bits 20–21: log2 of a radiance-cache BUILD frame's pixel stride
+/// Daydream DH-1326 — `cacheBuildStrideLog`: log2 of a radiance-cache BUILD frame's pixel stride
 /// (`rtPathRadianceCacheBuildStride`). On a build frame only one 16×16 tile in 2^n walks (a per-tile hash rotated
 /// by `giProgressiveIndex`), so the cache's full walks spread over cheaper frames. 0 ⇒ every pixel (byte-identical).
-#define kPathFlagCacheBuildStrideShift 20u
 
 // ── Curve primitives (#60 item 7) ────────────────────────────────────────────
 // `kRTCurvesEnabled` specializes the kernel for a TLAS that contains curve
@@ -2628,20 +2633,33 @@ kernel void illumi_rt_lighting_tlas(
             // frame is held out of every accumulator; only the grid's writes matter). Whole TILES, not pixels: a
             // SIMD group runs as long as its longest walk, so a per-pixel pick (1 in 4) still cost 1.55 s of the
             // unstrided 2.3 s. Each tile walks exactly once every 2^n frames (its hash + the frame index).
-            uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
+            uint rcStrideLog = u.cacheBuildStrideLog;
             bool rcStrideSkip = u.radCacheCell > 0.0 && rcStrideLog > 0u
                 && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u;
+            // DH-2049 — a leaf is lit from both sides: its samples alternate faces, each worth two. The far face's are
+            // weighted by what the blade lets through over what it reflects (the caller multiplies by the albedo).
+            const bool leaf2 = leafFarFaceTraced(float(nrH.a), u.leafFarRatio);
+            const float3 leafFarW = leaf2 ? 2.0 * leafTransmittance(albedo, leafThickness(float(nrH.a)), u.leafFarRatio)
+                                                / max(albedo, 1e-4) : float3(0.0);
             if (kRTPathWavefront) {
-                for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g)
-                    indirect += float3(wfPathL[(gid.y * u.width + gid.x) * u.giRays + g]);
+                for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g) {
+                    float3 Lg = float3(wfPathL[(gid.y * u.width + gid.x) * u.giRays + g]);
+                    if (leaf2) Lg *= leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid) ? leafFarW : float3(2.0);
+                    indirect += Lg;
+                }
             } else
             for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g) {
                 float3 envPart = float3(0.0);
-                indirect += illumiPathTraceIncoming(isect, accel, Pofs - N * max(u.rayTMin, 1e-3), N, primaryLayer,
-                                                    u.giProgressiveIndex * u.giRays + g, gid, u, sec,
+                uint sIdx = u.giProgressiveIndex * u.giRays + g;
+                const bool farS = leaf2 && leafSampleIsFar(sIdx, gid);
+                if (leaf2) sIdx >>= 1u;
+                float3 Lg = illumiPathTraceIncoming(isect, accel, Pofs - N * max(u.rayTMin, 1e-3), farS ? -N : N, primaryLayer,
+                                                    sIdx, gid, u, sec,
                                                     secFull, skyEquirect, irrCube, albedoAtlas, seed, rcKeys, rcData,
                                                     dfgLUT, envPart,
                                                     kRTTraceFirst ? preHits + ((gid.y * u.width + gid.x) * u.giRays + g) : nullptr);
+                if (leaf2) { Lg *= farS ? leafFarW : float3(2.0); envPart *= farS ? leafFarW : float3(2.0); }
+                indirect += Lg;
                 if (kRTAOVEnabled) indirectEnv += envPart;
             }
         } else
@@ -3370,14 +3388,14 @@ kernel void illumi_rt_trace_first(
     preOrigin[gid.y * u.width + gid.x] = snapT;   // every surface pixel: how far the path kernel's origin was snapped
     if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
     if ((u.pathFlags & kPathFlagDebugPrimaryLocal) != 0u) return;
-    uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
+    uint rcStrideLog = u.cacheBuildStrideLog;
     if (u.radCacheCell > 0.0 && rcStrideLog > 0u
         && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u) return;
     // The kernel's `Pofs`, then the path's P0 = Pofs − N·t and its own Pofs = P0 + N·t — the same float ops.
     float tMin = max(u.rayTMin, 1e-3);
     float3 PofsK = P + N * max(u.rayTMin, 1e-3);
     float3 P0 = PofsK - N * max(u.rayTMin, 1e-3);
-    float3 o = P0 + N * tMin;
+    const bool leaf2 = leafFarFaceTraced(float(gNormalRgh.read(gid).a), u.leafFarRatio);   // DH-2049
 
     intersector<triangle_data, instancing> isect;
     isect.set_triangle_cull_mode(triangle_cull_mode::none);
@@ -3387,8 +3405,10 @@ kernel void illumi_rt_trace_first(
     uint base = (gid.y * u.width + gid.x) * u.giRays;
     for (uint g = 0u; g < u.giRays; ++g) {
         uint sampleIndex = u.giProgressiveIndex * u.giRays + g;
+        const float3 Ng = leaf2 && leafSampleIsFar(sampleIndex, gid) ? -N : N;
+        if (leaf2) sampleIndex >>= 1u;
         float2 bq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x50415448u));   // v = 0: dimSalt + 0
-        ray r; r.origin = o; r.direction = illumiCosineHemisphereAxisSafe(N, bq);
+        ray r; r.origin = P0 + Ng * tMin; r.direction = illumiCosineHemisphereAxisSafe(Ng, bq);
         r.min_distance = tMin; r.max_distance = 1e4;
         auto h = isect.intersect(r, accel, u.transportRayMask);
         RTPreHit rec;
@@ -3453,7 +3473,7 @@ struct PathWF {
     packed_float3 Tnee;    float pdfSpec;
     packed_float3 P;       float wSum;
     packed_float3 N;       uint  seed;
-    packed_float3 pick;    float pad0;
+    packed_float3 pick;    uint  leaf2;    // DH-2049 — a two-faced leaf pixel: this path walks point sampleIndex / 2 of its face
     packed_float3 dir;     float pad1;
     packed_float3 stWdA;   float pad2;
     packed_float3 pendSun; float pad3;    // the opened vertex's sun NEE, × throughput, if its ray is unblocked
@@ -3559,7 +3579,7 @@ kernel void illumi_path_wf_init(
     preOrigin[pixel] = snapT;   // every surface pixel: how far the lighting kernel's origin was snapped
     // The lighting kernel's gates for walking this pixel's paths (it reads `wfPathL` under the same ones).
     if (u.giRays == 0u || !(u.giStrength > 0.0) || u.pathBounces == 0u || u.debugSurfCacheCharts != 0) return;
-    uint rcStrideLog = (u.pathFlags >> kPathFlagCacheBuildStrideShift) & 3u;
+    uint rcStrideLog = u.cacheBuildStrideLog;
     if (u.radCacheCell > 0.0 && rcStrideLog > 0u
         && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u) return;
 
@@ -3583,10 +3603,12 @@ kernel void illumi_path_wf_init(
     // The lighting kernel's `Pofs`, then the path's P0 = Pofs − N·t — the same float ops.
     float3 PofsK = P + N * max(u.rayTMin, 1e-3);
     float3 P0 = PofsK - N * max(u.rayTMin, 1e-3);
+    const bool leaf2 = leafFarFaceTraced(float(gNormalRgh.read(gid).a), u.leafFarRatio);   // DH-2049
     uint seed0 = pcgHash((gid.x + gid.y * u.width + u.frameSeed * 9781u) ^ 0x50415448u);
     for (uint g = 0u; g < u.giRays; ++g) {
         PathState s;
-        pathInit(s, P0, N, primaryLayer);
+        pathInit(s, P0, leaf2 && leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid) ? -N : N, primaryLayer);
+        state[base + g].leaf2 = leaf2 ? 1u : 0u;
         wfPack(state[base + g], s, kWFAlive | kWFFresh, pcgHash(seed0 + g), float3(0.0), float3(0.0));
     }
 }
@@ -3629,6 +3651,7 @@ kernel void illumi_path_wf_shade(
     uint pixel = pathId / u.giRays, g = pathId - pixel * u.giRays;
     uint2 gid = uint2(pixel % u.width, pixel / u.width);
     uint sampleIndex = u.giProgressiveIndex * u.giRays + g;
+    if (state[tid].leaf2 != 0u) sampleIndex >>= 1u;
 
     SecondaryScene sec;
     sec.insts = insts;        sec.objNormal = objNormal;

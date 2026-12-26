@@ -64,6 +64,9 @@ using namespace metal;
 // DH-1961 — the lighting pass leaves the diffuse hand-off (`diffSkyInComposite`) out of the frame; the traced
 // pass adds it back where it does not replace it (`kPathFlagDiffSkyLeftOut`). The export's path lane only.
 #define kFrameFlagDiffSkyLeftOut 1048576u
+/// Daydream DH-2049 — the trace gathers the light on a leaf's FAR face too (`leafFarFaceTraced`), so the deferred
+/// estimate of it (the open sky along −N, unshadowed) joins the hand-off. Set only with `kFrameFlagDiffSkyLeftOut`.
+#define kFrameFlagLeafFarFaceTraced 8388608u
 /// Daydream DH-1984 (`IlluminatoramaRenderer.normalFootprintShading`): a surface that turns within one pixel is
 /// shaded for the average of the turn (`IlluminatoramaNormalFootprint.h`). A lane with no history only.
 #define kFrameFlagNormalFootprint 2097152u

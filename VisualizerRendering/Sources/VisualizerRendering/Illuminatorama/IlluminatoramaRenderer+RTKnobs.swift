@@ -95,6 +95,13 @@ extension IlluminatoramaRenderer {
     var diffSkyLeftOutThisFrame: Bool {
         !Self.diffSkySubtractLever && rtPathTracedGI && diffSkyHandoffActive && taaStillAccumulation
     }
+    /// Daydream DH-2049 — the export's paths light a leaf from its FAR face as well as its near one, in place of the
+    /// deferred estimate (the open sky behind it, unshadowed by the crown). `VIZ_LEAF_FAR_TRACED=0` keeps the estimate.
+    var leafFarFaceTracedThisFrame: Bool { Self.leafFarFaceLever && diffSkyLeftOutThisFrame && leafTransmittanceRatio > 0 }
+    static let leafFarFaceLever = getenv("VIZ_LEAF_FAR_TRACED").map { String(cString: $0) != "0" } ?? true
+    /// DH-1326 instrument: force the cache build's tile stride (4 is what every export ran at while DH-1961's flag
+    /// shared the stride's bit).
+    static let cacheBuildStrideLever = getenv("VIZ_RC_BUILD_STRIDE").flatMap { Int(String(cString: $0)) }
     static let diffSkySubtractLever = getenv("VIZ_ILLUMI_DIFFSKY_SUBTRACT").map { String(cString: $0) == "1" } ?? false
     var coatTracedThisFrame: Bool { rtCoatTracedReflection && rtReflectionsEnabled && rtReflRoughnessCutoff >= 1 }
     public var rtTracedReflectionSpecularOcclusion: Bool { get { kRT.rtTracedReflectionSpecularOcclusion } set { kRT.rtTracedReflectionSpecularOcclusion = newValue } _modify { yield &kRT.rtTracedReflectionSpecularOcclusion } }

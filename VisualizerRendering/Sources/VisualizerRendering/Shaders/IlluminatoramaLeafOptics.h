@@ -83,6 +83,14 @@ static inline float3 leafSunTransmission(float3 N, float3 V, float3 Ld, float3 s
     return tau * (1.0f / M_PI_F) * sunColor * (back * visibility * shape);
 }
 
+/// Daydream DH-2049 — a leaf pixel whose far face the export's path lane traces: physical-leaf tag, ratio on.
+static inline bool leafFarFaceTraced(float tag, float ratio) {
+    return ratio > 0.0f && tag > kLeafPhysicalTagMin && tag < 0.5f;
+}
+/// Its GI samples alternate faces (`sampleIndex` + a per-pixel offset), and each face walks its own low-discrepancy
+/// sequence at `sampleIndex / 2` — every other point of ONE sequence covers half of the hemisphere.
+static inline bool leafSampleIsFar(uint sampleIndex, uint2 gid) { return ((sampleIndex + gid.x + gid.y) & 1u) != 0u; }
+
 /// The path lane's thin-transmission lane: `RTInstanceData.nrm2.w` = 1 + ratio when the row has no
 /// clearcoat (a coat row is negative, an untouched row 0). Returns the τ/ρ ratio, 0 for none.
 static inline float thinSheetRatioFromLane(float w) {
