@@ -193,10 +193,11 @@ kernel void illumi_light_tiles(
 //   list 0  lamps     — some light reaches the tile, a rectangular one among them (list 5: none is; elsewhere this kernel writes the lamps' sum itself: 0. The base kernel
 //                       could ask the mask instead, but that read alone cost it 0.5 ms a frame on an M1 Max)
 //   list 1  full      — whatever fits none of the others
-//   list 2  indoors   — opaque untagged surfaces, coated or not
+//   list 2  room      — nothing but indoor pixels: opaque untagged surfaces, coated or not
 //   list 3  outdoors  — the same with no indoor pixel
 //   list 4  garden    — outdoors: leaves, sky and uncoated untagged surfaces
 //   list 5  bulbs     — lamps, none of them rectangular: their code alone cost 0.55 ms where nothing ran it (DH-2027)
+//   list 6  room, any — nothing but indoor pixels, some of them grained, cloth, leaf or lamp shade
 // `args`: each list's indirect dispatch (the host resets it to 0, 1, 1). `lists`: each list's tiles, x | y << 16.
 kernel void illumi_light_tile_lists(
     constant FrameUniforms&         frame      [[buffer(0)]],
@@ -236,7 +237,7 @@ kernel void illumi_light_tile_lists(
     // Four texels a call, as `illumi_light_tiles` scans its depth.
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
     float2 invSize = 1.0 / float2(w, h);
-    bool untagged = true, orLeaf = true, coated = false, sheen = false, indoors = false;
+    bool untagged = true, orLeaf = true, coated = false, sheen = false, indoors = false, onlyIndoors = frame.interiorMask != 0u;
     for (uint y = p0.y; y < p1.y; y += 2u) {
         for (uint x = p0.x; x < p1.x; x += 2u) {
             float2 uv = (float2(x, y) + 1.0) * invSize;
@@ -249,12 +250,15 @@ kernel void illumi_light_tile_lists(
             sheen    = sheen || any(em < -0.001h);
             if (frame.interiorMask != 0u) {
                 uint4 l = gLayer.gather(s, uv);
-                indoors = indoors || any(l != 0xFFFFFFFFu && (l & frame.interiorMask) != 0u);
+                bool4 inRoom = l != 0xFFFFFFFFu && (l & frame.interiorMask) != 0u;
+                indoors = indoors || any(inRoom);
+                onlyIndoors = onlyIndoors && all(inRoom);
             }
         }
     }
     uint list = 1u;
-    if (!sheen && untagged)                               list = indoors ? 2u : 3u;
+    if (onlyIndoors)                                      list = !sheen && untagged ? 2u : 6u;
+    else if (!sheen && untagged && !indoors)              list = 3u;
     else if (!sheen && orLeaf && !coated && !indoors)     list = 4u;
     lists[list * capacity + atomic_fetch_add_explicit(&args[list * 3u], 1u, memory_order_relaxed)] = packed;
 }

@@ -1548,6 +1548,9 @@ constant uint kLightingFeat = is_function_constant_defined(kLightingFeatureMaskF
 #define kLFPlushScene   (1u << 11)   // plushTransmission > 0 || plushSheen > 0
 #define kLFShadeScene   (1u << 12)   // shadeTransmission > 0
 #define kLFLiveGI       (1u << 13)   // the live GI probe grid is on (DH-1567)
+// Tile bits (always set for a frame; a tile list without such pixels clears them):
+#define kLFOpenAir      (1u << 14)   // a surface outside every room
+#define kLFSkyDiffuse   (1u << 15)   // a surface the environment lights diffusely (none in a room whose fill the grid brings)
 // Material bits (the host declares which G-buffer material classes its scene draws):
 #define kLFHair         (1u << 16)   // hair-tagged fibres
 #define kLFAniso        (1u << 17)   // brushed / grained anisotropy (normalRoughness.a > 1)
@@ -2579,7 +2582,7 @@ kernel void illumi_lighting(
         if (le.coatOn) kD *= le.underCoatEnv * le.coatDarken;
 
         // Diffuse: the sky-probe irradiance cube.
-        float3 irradianceSrc = float3(irradianceCube.sample(cubeSampler, N).rgb);
+        float3 irradianceSrc = lf(kLFSkyDiffuse) ? float3(irradianceCube.sample(cubeSampler, N).rgb) : float3(0.0);
         // Phase 4.15 — IBL diffuse saturation boost. Procedural-gradient
         // backdrops that the extractor reuses as the IBL probe integrate
         // down to a near-grey irradiance, and `irradiance * albedo` then
@@ -2710,13 +2713,13 @@ kernel void illumi_lighting(
             // Stage E says how bright this ROOM is, Stage D says where in it you
             // are standing. (A room with its own bands carries its level in them.)
             band *= apBandFactor * (roomOwn ? 1.0 : roomBandGain);
-            irradianceSat = mix(irradianceSat, band, interiorBandW);
+            if (lf(kLFSkyDiffuse)) irradianceSat = mix(irradianceSat, band, interiorBandW);
         }
         // Daydream DH-2000 — OUT OF DOORS near the house: the sky the house leaves open and the light off its walls and
         // paving, from the grid's open-air points, in place of the whole open sky. The reflection keeps the sky's
         // picture and takes the grid's level and colour round R over the open sky's: a shaded deck seen at a low
         // angle mirrored the horizon standing BEHIND the house, and read as white paving.
-        if (lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && liveGI.params.z > 1.5 && !interiorFrag) {
+        if (lf(kLFOpenAir) && lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && liveGI.params.z > 1.5 && !interiorFrag) {
             float3 Ro = reflect(-V, N);
             float4 outR, outN = liveGISampleOutdoorPair(liveGIProbes, liveGI, worldPos, N, N, Ro, &outR);
             giOpenW = outN.a * liveGI.params.x;

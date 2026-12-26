@@ -3,7 +3,7 @@ import Metal
 
 /// Tile-listed split lighting's pipelines and buffers (`IlluminatoramaRenderer+TiledLighting.swift`).
 struct IlluminatoramaTiledLighting {
-    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on list 5; `base` on lists 1...4 (full, indoors, outdoors, garden).
+    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on list 5; `base` on lists 1...4 (full, room, outdoors, garden) and 6 (room with any material).
     typealias Pipelines = (locals: MTLComputePipelineState, bulbs: MTLComputePipelineState, base: [MTLComputePipelineState])
     var key: String?
     var pipelines: Pipelines?
@@ -34,13 +34,16 @@ extension IlluminatoramaRenderer {
         return (0..<Self.tileListCount).map { Int(p[$0 * 3]) }
     }
 
-    static let tileListCount = 6
-    /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in list order from 1:
-    /// full, indoors, outdoors, garden. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces.
+    static let tileListCount = 7
+    /// The list each entry of `baseTileForms` runs on.
+    static let baseTileLists = [1, 2, 3, 4, 6]
+    /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in `baseTileLists` order:
+    /// full, room, outdoors, garden, room with any material. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces;
+    /// bit 14: surfaces outside every room (their grid lookup was compiled into every wall: 0.4 ms of a 4K kitchen).
     private static let baseTileForms: [(clear: UInt32, noSky: Bool)] = {
         let special = IlluminatoramaLeanMaterials.all.subtracting(.coat).rawValue | 1 << 11 | 1 << 12
-        let leaf: UInt32 = 1 << 10, indoor: UInt32 = 1 << 5, coat = IlluminatoramaLeanMaterials.coat.rawValue
-        return [(0, false), (special | leaf, true), (special | leaf | indoor, true), (special | coat | indoor, false)]
+        let leaf: UInt32 = 1 << 10, indoor: UInt32 = 1 << 5, openAir: UInt32 = 1 << 14, coat = IlluminatoramaLeanMaterials.coat.rawValue
+        return [(0, false), (special | leaf | openAir, true), (special | leaf | indoor, true), (special | coat | indoor, false), (openAir, true)]
     }()
 
     /// The kernels, or nil: off, or one is still compiling (split lighting covers the whole frame meanwhile).
@@ -66,7 +69,11 @@ extension IlluminatoramaRenderer {
         // Every variant is asked for before any is tested, so they compile side by side.
         let locals = variant(1, clear: 0, noSky: false)
         let bulbs = variant(1, clear: 1 << 2, noSky: false)   // kLFArea
-        let base = Self.baseTileForms.map { variant(basePart, clear: $0.clear, noSky: $0.noSky) }.compactMap { $0 }
+        // Rooms whose fill the grid (or nothing) brings: the kernel subtracts the environment's diffuse light again there,
+        // cloth's share included, so tiles with no other surface need not work it out (`kLFSkyDiffuse`; 0.4 ms). (No traced pass wants it either: a frame that hands it over is not split.)
+        let fillDropped: UInt32 = 262144 | 4194304   // kFrameFlagNoInteriorFill | kFrameFlagSheenTraced
+        let roomClear: UInt32 = lean.x & fillDropped == fillDropped ? 1 << 15 : 0
+        let base = Self.baseTileForms.map { variant(basePart, clear: $0.clear | ($0.clear & 1 << 14 != 0 ? roomClear : 0), noSky: $0.noSky) }.compactMap { $0 }
         let group = Self.lightTileSize * Self.lightTileSize
         guard let locals, let bulbs, base.count == Self.baseTileForms.count, ([locals, bulbs] + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
             gbs.tiledLighting.key = nil; gbs.tiledLighting.pipelines = nil

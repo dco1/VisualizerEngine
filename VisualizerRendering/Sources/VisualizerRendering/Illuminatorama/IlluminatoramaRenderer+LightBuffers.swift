@@ -458,7 +458,7 @@ extension IlluminatoramaRenderer {
         prepareLiveGIFrame()   // DH-1567 — the grid this frame's lighting reads
         gbs.leanMasks = leanLightingEnabled
             ? SIMD2(u.shadowEnabled, (Self.leanFeatureMask(u, materials: leanLightingMaterials)
-                                      | (liveGIReadable ? 1 << 13 : 0))   // `kLFLiveGI`
+                                      | (liveGIReadable ? 1 << 13 : 0) | 1 << 14 | 1 << 15)   // `kLFLiveGI`; `kLFOpenAir`, `kLFSkyDiffuse` (cleared per tile list)
                                      & ~Self.leanDiagnosticClear)
             : nil
         memcpy(frameUniformBuffer.contents(), &u, MemoryLayout<IlluminatoramaFrameUniforms>.stride)

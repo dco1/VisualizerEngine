@@ -128,40 +128,40 @@ static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, Li
                                             float3 P, float3 N, float3 D1, float3 D2, uint layerBits,
                                             thread float4 *toward2)
 {
-    float spacing = g.originSpacing.w;
-    float3 q = (P - g.originSpacing.xyz) / spacing + N * kLiveGILevelBand;
+    float3 q = (P - g.originSpacing.xyz) / g.originSpacing.w + N * kLiveGILevelBand;
     float3 f = floor(q);
-    float3 t = q - f;
-    int3 base = int3(f);
-    int3 dims = int3(g.dimsEnabled.xyz);
-    float3 sum1 = float3(0.0), sum2 = float3(0.0);
-    float wSum = 0.0, support = 0.0;
-    float unanswerable = 0.0;
+    half3 t = half3(q - f), n = half3(N);
+    int3 base = int3(f), dims = int3(g.dimsEnabled.xyz);
+    // Which facings the two directions lean toward, and how much, is the same at every probe.
+    uint3 k1 = select(uint3(1u, 3u, 5u), uint3(0u, 2u, 4u), D1 >= 0.0), k2 = select(uint3(1u, 3u, 5u), uint3(0u, 2u, 4u), D2 >= 0.0);
+    half3 s1 = half3(D1 * D1), s2 = half3(D2 * D2);
+    half3 sum1 = half3(0.0h), sum2 = half3(0.0h);
+    half wSum = 0.0h, support = 0.0h, unanswerable = 0.0h;
     for (uint i = 0u; i < 8u; ++i) {
-        int3 o = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
-        int3 c = base + o;
+        uint3 o = uint3(i, i >> 1u, i >> 2u) & 1u;
+        int3 c = base + int3(o);
         if (any(c < int3(0)) || any(c >= dims)) continue;
-        float3 tw = mix(1.0 - t, t, float3(o));
-        float w = tw.x * tw.y * tw.z;
-        if (w <= 1e-5) continue;
-        float ahead = dot(float3(c) - q, N);
+        half3 tw = select(1.0h - t, t, bool3(o));
+        half w = tw.x * tw.y * tw.z;
+        if (w <= 1e-5h) continue;
+        half ahead = dot(half3(o) - t, n);
         const device LiveGIProbe& p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
         if (p.updates < g.params.y || (p.room & layerBits) == 0u) {
-            if (ahead < kLiveGILevelBand) unanswerable += w;
+            if (ahead < half(kLiveGILevelBand)) unanswerable += w;
             continue;
         }
-        float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
-        if (accept <= 0.0) { unanswerable += w; continue; }
-        float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
-        sum1 += liveGIProbeToward(p, D1) * (w * facing);
-        sum2 += liveGIProbeToward(p, D2) * (w * facing);
-        wSum += w * facing;
+        half accept = saturate(1.0h + ahead * half(1.0 / kLiveGIBehindFade));
+        if (accept <= 0.0h) { unanswerable += w; continue; }
+        half wf = w * (ahead >= 0.0h ? 0.25h + 0.75h * saturate(ahead * 2.0h) : 0.25h * accept);
+        sum1 += (p.face[k1.x].xyz * s1.x + p.face[k1.y].xyz * s1.y + p.face[k1.z].xyz * s1.z) * wf;
+        sum2 += (p.face[k2.x].xyz * s2.x + p.face[k2.y].xyz * s2.y + p.face[k2.z].xyz * s2.z) * wf;
+        wSum += wf;
         support += w * accept;
     }
-    if (wSum <= 1e-5) { *toward2 = float4(0.0); return float4(0.0); }
-    float a = saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0);
-    *toward2 = float4(sum2 / wSum, a);
-    return float4(sum1 / wSum, a);
+    if (wSum <= 1e-5h) { *toward2 = float4(0.0); return float4(0.0); }
+    float a = saturate(float(support) / max(1.0 - float(unanswerable), 1e-3) * 5.0);
+    *toward2 = float4(float3(sum2) / float(wSum), a);
+    return float4(float3(sum1) / float(wSum), a);
 }
 
 /// Out of doors only every other point of the lattice is solved (a metre apart): the sky a house leaves open changes
@@ -197,36 +197,39 @@ static inline float4 liveGISampleOutdoorPair(const device LiveGIProbe* probes, L
     float use = liveGIOutdoorReach(g, P, N);
     if (use <= 0.0) return float4(0.0);
     float3 at = clamp(q, float3(0.0), top);
-    float3 f = floor(at / coarse), t = at / coarse - f;
+    float3 f = floor(at / coarse);
+    half3 t = half3(at / coarse - f), n = half3(N);
     int3 base = int3(f) * kLiveGIOutdoorStep;
-    float3 from = float3(at.x, q.y, at.z);
-    float3 sum1 = float3(0.0), sum2 = float3(0.0);
-    float wSum = 0.0, support = 0.0, unanswerable = 0.0;
+    half3 first = half3((float3(base) - float3(at.x, q.y, at.z)) / coarse);   // the cell's first corner from the surface, in steps
+    uint3 k1 = select(uint3(1u, 3u, 5u), uint3(0u, 2u, 4u), D1 >= 0.0), k2 = select(uint3(1u, 3u, 5u), uint3(0u, 2u, 4u), D2 >= 0.0);
+    half3 s1 = half3(D1 * D1), s2 = half3(D2 * D2);
+    half3 sum1 = half3(0.0h), sum2 = half3(0.0h);
+    half wSum = 0.0h, support = 0.0h, unanswerable = 0.0h;
     for (uint i = 0u; i < 8u; ++i) {
-        int3 o = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
-        float3 tw = mix(1.0 - t, t, float3(o));
-        float w = tw.x * tw.y * tw.z;
-        if (w <= 1e-5) continue;
-        int3 c = base + o * kLiveGIOutdoorStep;
+        uint3 o = uint3(i, i >> 1u, i >> 2u) & 1u;
+        half3 tw = select(1.0h - t, t, bool3(o));
+        half w = tw.x * tw.y * tw.z;
+        if (w <= 1e-5h) continue;
+        int3 c = base + int3(o) * kLiveGIOutdoorStep;
         if (any(c >= dims)) continue;
-        float ahead = dot(float3(c) - from, N) / coarse;
+        half ahead = dot(first + half3(o), n);
         const device LiveGIProbe& p = probes[uint(c.x) + uint(dims.x) * (uint(c.y) + uint(dims.y) * uint(c.z))];
         if (p.updates < g.params.y || p.sunUpdates >= 0.0) {
-            if (ahead < kLiveGILevelBand) unanswerable += w;
+            if (ahead < half(kLiveGILevelBand)) unanswerable += w;
             continue;
         }
-        float accept = saturate(1.0 + ahead / kLiveGIBehindFade);
-        if (accept <= 0.0) { unanswerable += w; continue; }
-        float facing = ahead >= 0.0 ? 0.25 + 0.75 * saturate(ahead * 2.0) : 0.25 * accept;
-        sum1 += liveGIProbeToward(p, D1) * (w * facing);
-        sum2 += liveGIProbeToward(p, D2) * (w * facing);
-        wSum += w * facing;
+        half accept = saturate(1.0h + ahead * half(1.0 / kLiveGIBehindFade));
+        if (accept <= 0.0h) { unanswerable += w; continue; }
+        half wf = w * (ahead >= 0.0h ? 0.25h + 0.75h * saturate(ahead * 2.0h) : 0.25h * accept);
+        sum1 += (p.face[k1.x].xyz * s1.x + p.face[k1.y].xyz * s1.y + p.face[k1.z].xyz * s1.z) * wf;
+        sum2 += (p.face[k2.x].xyz * s2.x + p.face[k2.y].xyz * s2.y + p.face[k2.z].xyz * s2.z) * wf;
+        wSum += wf;
         support += w * accept;
     }
-    if (wSum <= 1e-5) return float4(0.0);
-    float a = saturate(support / max(1.0 - unanswerable, 1e-3) * 5.0) * use;
-    *toward2 = float4(sum2 / wSum, a);
-    return float4(sum1 / wSum, a);
+    if (wSum <= 1e-5h) return float4(0.0);
+    float a = saturate(float(support) / max(1.0 - float(unanswerable), 1e-3) * 5.0) * use;
+    *toward2 = float4(float3(sum2) / float(wSum), a);
+    return float4(float3(sum1) / float(wSum), a);
 }
 
 /// Daydream DH-2009 — WHAT A REFLECTION OUT OF DOORS MEETS, by the open air's points alone (no rays). It is followed from

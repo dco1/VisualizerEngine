@@ -289,7 +289,7 @@ extension IlluminatoramaRenderer {
                     enc.setTexture(local, index: 27)
                     if apertureGrid { bindApertureGrid(enc) }
                     if let tiled {
-                        for (k, pipeline) in tiled.base.enumerated() { dispatchTiles(enc, pipeline, list: k + 1) }
+                        for (list, pipeline) in zip(Self.baseTileLists, tiled.base) { dispatchTiles(enc, pipeline, list: list) }
                     } else {
                         dispatch(enc, pipeline: split.base, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)
                     }
