@@ -237,6 +237,7 @@ extension IlluminatoramaRenderer {
             completion?.signal(failed: buf.status == .error || buf.error != nil)   // DH-1291
         }
         gbs.lastCommittedFrameCB = cb
+        promiseFrameEnd(cb)   // DH-2034
         cb.commit()
     }
 }

@@ -69,7 +69,15 @@ public final class VolumetricCloudRenderer {
     /// `render(params:)` call (kernel is ~1 ms at the default 256×128),
     /// so PBR lighting tracks the sun smoothly regardless of the dome
     /// throttle. Reference-stable — bind once.
-    public private(set) var lightingEnvironmentTexture: MTLTexture
+    ///
+    /// Drawn only once a host has asked for it (Daydream DH-2035). A host that lights from the dome never reads it,
+    /// and under a cumulus deck the draw is not ~1 ms: it was 4.4 ms of GPU beside every frame of Daydream's, in a
+    /// command buffer of its own that no frame timing counted.
+    public var lightingEnvironmentTexture: MTLTexture { lightingEnvironmentWanted = true; return iblTexture }
+    private let iblTexture: MTLTexture
+    private var lightingEnvironmentWanted = VolumetricCloudRenderer.alwaysDrawsLightingEnvironment
+    /// A/B lever (`VIZ_SKY_IBL_ALWAYS=1`): new renderers draw it from the start, asked or not.
+    nonisolated(unsafe) public static var alwaysDrawsLightingEnvironment = getenv("VIZ_SKY_IBL_ALWAYS") != nil
 
     public let device: MTLDevice
     public let resolution: SIMD2<Int>
@@ -712,7 +720,7 @@ public final class VolumetricCloudRenderer {
                                               width: resolution.x,
                                               height: resolution.y,
                                               label: "VolumetricCloudRenderer.dome")
-        self.lightingEnvironmentTexture = Self.makeTexture(
+        self.iblTexture = Self.makeTexture(
             device: engine.device,
             width: iblResolution.x,
             height: iblResolution.y,
@@ -837,12 +845,12 @@ public final class VolumetricCloudRenderer {
         // took is flushed on its own at the end (once; it is not a per-frame cost).
         defer { flushPendingAtmosphereLUT() }
 
-        // ── IBL pass: cheap, every call ─────────────────────────────
+        // ── IBL pass: every call, for a host that reads it ─────────────────────────────
         // It reads the sculpted deck's LAST bake (DH-1893): the bake (~60 ms of GPU) rides with the
         // throttled, keyed dome bake, not with this every-call pass — re-baking here cost every
         // frame ~60-70 ms of GPU (perf-profile hero: settled 15 → 85 ms).
-        if iblSem.wait(timeout: .now()) == .success {
-            if !dispatchKernel(target: lightingEnvironmentTexture,
+        if lightingEnvironmentWanted, iblSem.wait(timeout: .now()) == .success {
+            if !dispatchKernel(target: iblTexture,
                                resolution: iblResolution,
                                label: "volSkyRender.ibl",
                                pipeline: pipeline,

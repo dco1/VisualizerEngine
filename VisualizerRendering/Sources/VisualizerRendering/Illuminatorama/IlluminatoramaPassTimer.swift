@@ -332,6 +332,11 @@ final class IlluminatoramaPassTimer: @unchecked Sendable {
         for g in gaps.sorted(by: { $0.1 > $1.1 }).prefix(12) {
             out += String(format: "  gap at %7.3f  %7.3f ms  after %@ before %@\n", g.0, g.1, g.2, g.3)
         }
+        // `VIZ_ILLUMI_PASS_TIMELINE_ALL=1`: every frame, one after another (a frame's cost can turn on which maps it draws).
+        if getenv("VIZ_ILLUMI_PASS_TIMELINE_ALL") != nil, let d = out.data(using: .utf8),
+           let fh = FileHandle(forWritingAtPath: path) {
+            fh.seekToEndOfFile(); fh.write(d); try? fh.close(); return
+        }
         try? out.write(toFile: path, atomically: true, encoding: .utf8)
     }
 }

@@ -175,6 +175,7 @@ extension IlluminatoramaRenderer {
         // makeCommandBuffer guard so a failed allocation doesn't leak the slot.
         pfx.presentSync.markInFlight(writeIdx)
         cb.label = "Illuminatorama.frame"
+        awaitPreviousFrame(cb)   // DH-2034
         gbs.passTimer.beginFrame()   // reset per-pass GPU-timer sample assignment (env-gated)
         // DH-1473 — no pass may trace a TLAS that `updateRTAccel` will rebuild later in this frame.
         retireTLASIfTopologyMoved()
