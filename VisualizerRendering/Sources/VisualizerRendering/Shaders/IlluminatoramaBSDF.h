@@ -536,6 +536,37 @@ static inline float pathGGXD(float alpha, float NdotH) {
     return a2 / max(M_PI_F * d * d, 1e-30);
 }
 
+/// `material.r` < −0.5 marks `material.gb` as `octEncode(smooth normal)` in place of a grain direction (written only
+/// for a coated, opaque pixel under `kFrameFlagCoatTraced`; every `.r` reader saturates it to 0). Below −1 it also
+/// carries the grain direction it displaced: `.r = −1 − turn`, turn = the doubled grain angle over 2π in (0, 1].
+static inline bool illumiMaterialHasCoatNormal(half4 m) { return m.r < -0.5h; }
+/// The per-texel grain direction as (cos 2φ, sin 2φ), whichever way the pixel stores it; length² outside 0.5…1.5 = none.
+static inline float2 illumiMaterialGrain(half4 m) {
+    if (!illumiMaterialHasCoatNormal(m)) return float2(m.gb) * 2.0 - 1.0;
+    float turn = -1.0 - float(m.r);
+    if (turn < 0.0005) return float2(0.0);
+    return float2(cos(turn * 2.0 * M_PI_F), sin(turn * 2.0 * M_PI_F));
+}
+
+// ── Anisotropy base tangent (DH-0478) ─────────────────────────────────────────────────────
+// The in-plane direction the grain lobe measures its stretch along when a material has no
+// per-texel grain map: horizontal in the face (or plan-X on a near-horizontal face), or its
+// in-plane perpendicular when the instance asks for VERTICAL grain. ONE definition, used by the
+// lighting kernel (as the grain tangent itself, and as the reference a per-texel angle is
+// decoded against) and by the photo-lane G-buffer (as the reference that angle is ENCODED
+// against) — so the two ends of `material.gb` cannot drift apart.
+static inline float3 anisoBaseTangent(float3 N, bool grainVertical) {
+    float3 up = float3(0.0, 1.0, 0.0);
+    if (abs(dot(N, up)) > 0.95) {
+        // Near-horizontal face (an appliance TOP): "vertical" has no meaning in the ground
+        // plane, so fall back to the plan axes — horizontal = plan-X, vertical = plan-Z.
+        float3 planX = normalize(float3(1.0, 0.0, 0.0) - N * N.x);
+        return grainVertical ? normalize(cross(N, planX)) : planX;
+    }
+    float3 horiz = normalize(cross(N, up));                    // in-plane, horizontal
+    return grainVertical ? normalize(cross(N, horiz)) : horiz; // in-plane, up-aligned (vertical)
+}
+
 /// The exact Smith-GGX masking term G1 — the normaliser of the visible-normal distribution.
 static inline float pathSmithG1(float alpha, float NdotX) {
     float c = max(NdotX, 1e-6);

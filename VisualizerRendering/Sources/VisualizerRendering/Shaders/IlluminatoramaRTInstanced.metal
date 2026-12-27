@@ -296,6 +296,30 @@ static inline float3 reflLobeSample(PathGlossyLobe b, float2 xi, thread float3& 
     return w / max(layeredSmithG_IBL(b.NdotV, NdotL, b.roughness), 1e-6) / (1.0 + lv + ll);
 }
 
+/// Daydream DH-2070 — the same ray on a GRAINED surface (wood, brushed metal; amount `A` along `grainT`): the lobe is wide
+/// along the grain, α(1 + A), and tight across it, α(1 − 0.7 A), as the direct highlight (`brdf`) and Cycles have it. The
+/// round lobe caught too much of the window beside a table top. Visible normals, Heitz 2018; exact correlated masking.
+static inline float3 reflLobeSampleGrained(PathGlossyLobe b, float A, float3 grainT, float2 xi, thread float3& dir) {
+    const float3 T = normalize(grainT - dot(grainT, b.N) * b.N), B = cross(b.N, T);
+    const float at = max(b.alpha * (1.0 + A), 1e-3), ab = max(b.alpha * (1.0 - 0.7 * A), 1e-3);
+    const float3 v = float3(dot(b.wo, T), dot(b.wo, B), b.NdotV);
+    const float3 vh = normalize(float3(at * v.x, ab * v.y, v.z));
+    const float l2 = vh.x * vh.x + vh.y * vh.y;
+    const float3 t1 = l2 > 1e-12 ? float3(-vh.y, vh.x, 0.0) / sqrt(l2) : float3(1.0, 0.0, 0.0), t2 = cross(vh, t1);
+    const float rad = sqrt(xi.x), phi = 2.0 * M_PI_F * xi.y, s = 0.5 * (1.0 + vh.z);
+    const float p1 = rad * cos(phi), p2 = mix(sqrt(max(0.0, 1.0 - p1 * p1)), rad * sin(phi), s);
+    const float3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+    const float3 h = normalize(float3(at * nh.x, ab * nh.y, max(1e-6, nh.z)));
+    const float VdotH = dot(v, h);
+    const float3 l = 2.0 * VdotH * h - v;
+    dir = l.x * T + l.y * B + l.z * b.N;
+    if (l.z <= 0.0 || VdotH <= 0.0) return float3(0.0);
+    const float lv = 0.5 * (sqrt(1.0 + (at * at * v.x * v.x + ab * ab * v.y * v.y) / (v.z * v.z)) - 1.0);
+    const float ll = 0.5 * (sqrt(1.0 + (at * at * l.x * l.x + ab * ab * l.y * l.y) / max(l.z * l.z, 1e-8)) - 1.0);
+    const float m = 1.0 - saturate(VdotH), m2 = m * m;
+    return b.scale * (b.F0 + (1.0 - b.F0) * (m2 * m2 * m)) * ((1.0 + lv) / (1.0 + lv + ll));
+}
+
 /// Daydream DH-2020 — the SUN's highlight on a surface seen in a reflection: its specular and coat lobes toward the
 /// sun's disc, × the sun's irradiance, unshadowed. A reflected surface was shaded matte, so a table never showed the sun
 /// glinting off the window frame it mirrors (0.41 of Cycles at that end). The lobes are the path vertices' own.
@@ -3031,6 +3055,19 @@ kernel void illumi_rt_lighting_tlas(
         const bool reflGGX = (u.reflSampling & 8u) != 0u;   // DH-2021 — the lobe's own shape
         const PathGlossyLobe lobeBase = reflLobe(V, N, F0, reflRough, dfgLUT);
         const PathGlossyLobe lobeCoat = reflLobe(V, Nc, float3(0.04), coatTraceRough, dfgLUT);
+        // DH-2070 — the grain, read as the deferred kernel reads it: amount and axis in the class tag, the per-texel angle in
+        // `material`.
+        float grainA = nrH.a > 2.001h ? float(nrH.a) - 2.0 : (nrH.a > 1.001h ? float(nrH.a) - 1.0 : 0.0);
+        float3 grainDir = float3(0.0);
+        if (reflGGX && grainA > 0.001) {
+            grainDir = anisoBaseTangent(N, nrH.a > 2.001h);
+            float2 e2 = float2(0.0);
+            if (gid.x < gMaterialRT.get_width() && gid.y < gMaterialRT.get_height()) e2 = illumiMaterialGrain(gMaterialRT.read(gid));
+            if (dot(e2, e2) > 0.5 && dot(e2, e2) < 1.5) {
+                const float phi = 0.5 * atan2(e2.y, e2.x);
+                grainDir = normalize(cos(phi) * grainDir + sin(phi) * normalize(cross(N, grainDir)));
+            }
+        } else { grainA = 0.0; }
         for (uint i = 0; i < rrays * lobes; ++i) {
             float rRough = reflRough; float3 rw = float3(1.0);
             float3 Rr = R, Nr = N;
@@ -3048,7 +3085,8 @@ kernel void illumi_rt_lighting_tlas(
                                                         : float2(0.0);
                 if ((u.reflSampling & 1u) == 0u) { cq.x = rnd(seed); cq.y = rnd(seed); }
                 if (reflGGX) {   // DH-2021
-                    rw *= reflLobeSample(pickCoat ? lobeCoat : lobeBase, cq, dir);
+                    rw *= (grainA > 0.0 && !pickCoat) ? reflLobeSampleGrained(lobeBase, grainA, grainDir, cq, dir)
+                                                      : reflLobeSample(pickCoat ? lobeCoat : lobeBase, cq, dir);
                     if (all(rw <= 0.0) || (hasNg && dot(dir, Ng) <= 0.0)) {
                         // Below the surface: a true zero of the lobe (the split-sum weight already counts it). The
                         // stand-in sky still leaves for it, and the filter must see the zero.
@@ -3083,6 +3121,8 @@ kernel void illumi_rt_lighting_tlas(
             auto res = isect.intersect(r, accel, 0x01u);
             reflDistAcc += (res.type == intersection_type::none) ? u.reflMaxDist : res.distance;   // DH-0539
             reflDistN += 1.0;
+            // DH-2070 — what a reflection shows beyond a window came through its glass, as a light path's sky does.
+            rw *= pathPanesCrossed(u, sec, r.origin, dir, res.type == intersection_type::none ? INFINITY : res.distance);
             // DH-1961 — the deferred pass left the coat out (`kFrameFlagCoatTraced`), so a coat ray that leaves the room
             // brings the sky itself. It replaces nothing, so it is not a hit.
             if (res.type == intersection_type::none && pickCoat) {
@@ -3302,7 +3342,8 @@ kernel void illumi_rt_lighting_tlas(
                 float2 q = illumiSobolOwen2DShuffled(reflIndex * kReflSkyRays + k, reflSobolSeed ^ 0x5bd1e995u);
                 float3 dir, rwS = rwBase;
                 if (reflGGX) {
-                    rwS *= reflLobeSample(lobeBase, q, dir);
+                    rwS *= grainA > 0.0 ? reflLobeSampleGrained(lobeBase, grainA, grainDir, q, dir)
+                                        : reflLobeSample(lobeBase, q, dir);
                     if (all(rwS <= 0.0) || (hasNg && dot(dir, Ng) <= 0.0)) continue;
                 } else {
                     dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), q.x, q.y);
@@ -3314,7 +3355,7 @@ kernel void illumi_rt_lighting_tlas(
                 if (isect.intersect(sr, accel, 0x05u).type != intersection_type::none) continue;   // 0x04: as above
                 float3 sky = skyEquirect.sample(skySampX, dirToEquirectUV(dir)).rgb;
                 if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
-                accSky += sky * u.skyIntensity * rwS;
+                accSky += sky * u.skyIntensity * rwS * pathPanesCrossed(u, sec, Pofs, dir, INFINITY);
             }
             isect.accept_any_intersection(false);
             accSky *= float(rrays) / float(rrays + kReflSkyRays);
