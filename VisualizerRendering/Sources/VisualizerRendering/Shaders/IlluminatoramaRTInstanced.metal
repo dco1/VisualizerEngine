@@ -261,6 +261,26 @@ static inline PathGlossyLobe reflLobe(float3 V, float3 N, float3 F0, float rough
     return b;
 }
 
+/// Daydream DH-2053 — a bump's normal, turned back towards the surface's own (`Ng`) just far enough that the view's
+/// mirror direction leaves the surface. A floor's joint seen low has a far wall whose mirror ray points INTO the floor:
+/// no such reflection exists, and tracing it lit the joints with whatever lay behind the boards. The rule and the
+/// closed form are Cycles' (`ensure_valid_specular_reflection`).
+static inline float3 reflNormalClearingSurface(float3 Ng, float3 V, float3 N) {
+    const float Iz = dot(V, Ng);
+    if (Iz <= 1e-4) return N;
+    const float clear = min(0.9 * Iz, 0.01);
+    if (dot(Ng, 2.0 * dot(N, V) * N - V) >= clear) return N;
+    float3 X = N - dot(N, Ng) * Ng;
+    const float xl = length(X);
+    if (xl < 1e-5) return Ng;
+    X /= xl;
+    const float Ix = dot(V, X);
+    const float a = max(Ix * Ix + Iz * Iz, 1e-8), b = 2.0 * (a + Iz * clear), c = (clear + Iz) * (clear + Iz);
+    const float s = sqrt(max(b * b - 4.0 * a * c, 0.0));
+    const float nz2 = saturate(0.25 * (Ix < 0.0 ? b + s : b - s) / a);
+    return sqrt(1.0 - nz2) * X + sqrt(nz2) * Ng;
+}
+
 /// One ray of that lobe and its weight. The split-sum table the pixel multiplies by was baked with the Schlick-GGX image-
 /// lighting shadowing (k = α/2), which loses a fifth of a satin surface's grazing reflectance against the exact Smith
 /// term Cycles uses (0.071 for 0.087 on a ceiling at N·V 0.38). The ray's own weight carries the exact, height-correlated
@@ -2877,6 +2897,14 @@ kernel void illumi_rt_lighting_tlas(
     uint reflSobolSeed = illumiPixelSeed(gid, 0x5246u);
     if (u.reflEnabled != 0 && u.reflStrength > 0.0 && reflFade > 0.0 && reflThisFrame) {
         float3 V = normalize(u.cameraWorldPos - P);
+        const float3 bumpN = N;
+        float3 Ng = float3(0.0);   // DH-2053 — the surface's own normal, where the G-buffer kept it (a coated pixel)
+        if ((u.reflSampling & 64u) != 0u && gid.x < gMaterialRT.get_width() && gid.y < gMaterialRT.get_height()) {
+            const half4 mg = gMaterialRT.read(gid);
+            if (mg.r < -0.5h) Ng = octDecode(float2(mg.gb));
+        }
+        const bool hasNg = dot(Ng, Ng) > 0.5;
+        float3 N = hasNg ? reflNormalClearingSurface(Ng, V, bumpN) : bumpN;
         float3 R = reflect(-V, N);
         float NdotV = saturate(dot(N, V));
         // Metalness-aware Fresnel. Dielectrics keep F0 ≈ 0.04 (a faint glossy
@@ -2896,7 +2924,9 @@ kernel void illumi_rt_lighting_tlas(
         float3 fres = illumiRTReflectionFresnel(u.pathFlags, F0, NdotV, roughness, dfgLUT);   // DH-1949
         // DH-1014 — with the layered model on, the split-sum env BRDF the specular IBL this
         // reflection replaces is weighted by (`lw.reflection`); `fres` itself otherwise.
-        if ((u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u || coatWRT > 0.0) fres = lw.reflection;
+        if ((u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u || coatWRT > 0.0)
+            fres = hasNg ? fres * lw.reflection / max(illumiRTReflectionFresnel(u.pathFlags, F0, saturate(dot(bumpN, V)), roughness, dfgLUT), float3(1e-5))
+                         : lw.reflection;
         if (exactFresnel) {   // DH-2052 — a metal's Fresnel stays as it is
             fres *= mix(illumiExactFresnelRatio(NdotV, roughness), 1.0, saturate(metalness));
             lw.coatReflection *= illumiExactFresnelRatio(NdotV, coatRRT);
@@ -2991,7 +3021,7 @@ kernel void illumi_rt_lighting_tlas(
                 if ((u.reflSampling & 1u) == 0u) { cq.x = rnd(seed); cq.y = rnd(seed); }
                 if (reflGGX) {   // DH-2021
                     rw *= reflLobeSample(pickCoat ? lobeCoat : lobeBase, cq, dir);
-                    if (all(rw <= 0.0)) {
+                    if (all(rw <= 0.0) || (hasNg && dot(dir, Ng) <= 0.0)) {
                         // Below the surface: a true zero of the lobe (the split-sum weight already counts it). The
                         // stand-in sky still leaves for it, and the filter must see the zero.
                         hits += 1u; if (!pickCoat) baseHits += 1u;
@@ -3243,7 +3273,7 @@ kernel void illumi_rt_lighting_tlas(
                 float3 dir, rwS = rwBase;
                 if (reflGGX) {
                     rwS *= reflLobeSample(lobeBase, q, dir);
-                    if (all(rwS <= 0.0)) continue;
+                    if (all(rwS <= 0.0) || (hasNg && dot(dir, Ng) <= 0.0)) continue;
                 } else {
                     dir = coneSample(R, secondaryConeRad(reflRough, kReflConeK), q.x, q.y);
                 }
