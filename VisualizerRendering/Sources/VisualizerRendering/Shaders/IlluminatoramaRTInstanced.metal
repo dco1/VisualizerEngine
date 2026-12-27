@@ -1390,28 +1390,55 @@ static inline PathCtx pathCtx(constant RTInstUniforms& u, SecondaryShadeParams p
 /// Daydream DH-2076 — the primary's rough matte lobe (EON), per path. The pixel multiplies its gathered light by the lobe's
 /// AVERAGE over all directions (`illumiEONAlbedoRatio`), exact only where light arrives evenly; lit mostly from one side (a
 /// chair beside a sun patch) a rough cloth came out up to 20 % too bright against Cycles. Each path's first direction
-/// now carries the lobe's own value over that average. 0 ⇒ Lambert, or the lever off: exactly 1. A cloth's FUZZ is lit by the
-/// same paths (`sheenGI`) and keeps its own weight: under the matte ratio a rug seen toward the window lost its fuzz (25 % too
-/// dark). One word — √albedo 5:6:5, roughness 8, fuzz 8 — so the megakernel and the wavefront lane read the same numbers.
-static inline uint pathPrimaryPack(constant RTInstUniforms& u, float3 albedo, float diffuseRoughness, float emissionAlpha, float muO) {
+/// now carries the lobe's own value over that average. 0 ⇒ Lambert, or the lever off: exactly 1.
+///
+/// A cloth's FUZZ is lit by the same paths (`sheenGI`) and has a lobe of its own: the microfibre layer of Zeltner, Burley &
+/// Chiang ("Practical Multiple-Scattering Sheen Using Linearly Transformed Cosines", 2022), the one Cycles and OpenPBR use, by
+/// MaterialX's rational fits to its tables. Our `clothSheenEnvAlbedo` ignores the fuzz's roughness: against Cycles at 60° from
+/// the normal it was 6x too strong for upholstery (0.3) and 0.6x for a rug's pile (0.6).
+/// One word — √albedo 5:6:5, roughness 6, fuzz strength 7, fuzz band 3 — so both lanes read the same numbers.
+static inline float microfibreAlbedo(float mu, float r) {
+    float s = r * (0.0206607 + 1.58491 * r) / (0.0379424 + r * (1.32227 + r));
+    float m = r * (-0.193854 + r * (-1.14885 + r * (1.7932 - 0.95943 * r * r))) / (0.046391 + r);
+    float o = r * (0.000654023 + (-0.0207818 + 0.119681 * r) * r) / (1.26264 + r * (-1.92021 + r));
+    float x = (mu - m) / s;
+    return saturate(exp(-0.5 * x * x) / (s * 2.5066283) + o);
+}
+/// The lobe toward `wi` over its hemispherical mean: π · lobe / cos θi (the paths are drawn ∝ cos θi).
+static inline float microfibreOverMean(float r, float3 N, float3 V, float3 wi) {
+    float x = saturate(dot(N, V)), z = saturate(dot(N, wi));
+    float a = (2.58126 * x + 0.813703 * r) * r / (1.0 + 0.310327 * x * x + 2.60994 * x * r);
+    float b = sqrt(max(1.0 - x, 0.0)) * (r - 1.0) * r * r * r / (0.0000254053 + 1.71228 * x - 1.71506 * x * r + 1.34174 * r * r);
+    float3 t = V - N * dot(N, V);
+    float tl = length(t);
+    float lx = tl > 1e-4 ? dot(wi, t) / tl : 0.0;
+    float q = (a * lx + b * z) * (a * lx + b * z) + a * a * max(1.0 - z * z - lx * lx, 0.0) + z * z;
+    float k = a / max(q, 1e-6);
+    return k * k;
+}
+static inline uint pathPrimaryPack(constant RTInstUniforms& u, float3 albedo, float diffuseRoughness, float emissionAlpha) {
     if (u.pathPrimaryLobe == 0u || (u.pathFlags & kPathFlagDiffuseRoughness) == 0u || !(diffuseRoughness > 0.0)) return 0u;
-    float fuzz = (u.reflSampling & 4u) != 0u && emissionAlpha < -0.001
-               ? (-emissionAlpha - floor(-emissionAlpha + 1e-3f)) * clothSheenEnvAlbedo(muO) : 0.0;
+    uint fuzz = 0u;
+    if ((u.reflSampling & 4u) != 0u && emissionAlpha < -0.001) {
+        float band = floor(-emissionAlpha + 1e-3f);
+        fuzz = uint(round(saturate(-emissionAlpha - band) * 127.0)) | (min(uint(band), 7u) << 7u);
+    }
     uint3 a = uint3(round(sqrt(saturate(albedo)) * float3(31.0, 63.0, 31.0)));
-    return a.x | (a.y << 5u) | (a.z << 11u) | (max(uint(round(min(diffuseRoughness, 1.0) * 255.0)), 1u) << 16u)
-         | (uint(round(saturate(fuzz) * 255.0)) << 24u);
+    return a.x | (a.y << 5u) | (a.z << 11u) | (max(uint(round(min(diffuseRoughness, 1.0) * 63.0)), 1u) << 16u) | (fuzz << 22u);
 }
 static inline float3 pathPrimaryEON(constant RTInstUniforms& u, uint packed, float3 N, float3 P, float3 wi) {
     if (packed == 0u) return float3(1.0);
     float3 A = float3(packed & 31u, (packed >> 5u) & 63u, (packed >> 11u) & 31u) / float3(31.0, 63.0, 31.0);
     A *= A;
-    float r = float((packed >> 16u) & 255u) / 255.0, fuzz = float(packed >> 24u) / 255.0;
+    float r = float((packed >> 16u) & 63u) / 63.0, strength = float((packed >> 22u) & 127u) / 127.0;
     float3 V = normalize(u.cameraWorldPos - P);
     float mo = saturate(dot(N, V));
     float3 lobe = illumiEONLambertRatio(A, r, saturate(dot(N, wi)), mo, dot(wi, V)), mean = illumiEONAlbedoRatio(A, r, mo);
-    if (fuzz <= 0.0) return lobe / max(mean, float3(1e-3));
-    float3 f = clothSheenTint(A, (u.pathFlags & kPathFlagDyedSheen) != 0u) * fuzz;
-    return (A * lobe + f) / max(A * mean + f, float3(1e-4));
+    if (strength <= 0.0) return lobe / max(mean, float3(1e-3));
+    float rf = clothSheenRoughnessForBand(int(packed >> 29u));
+    float3 f = clothSheenTint(A, (u.pathFlags & kPathFlagDyedSheen) != 0u) * (strength * microfibreAlbedo(mo, rf));
+    float under = 1.0 - max(f.r, max(f.g, f.b));
+    return (A * lobe * under + f * microfibreOverMean(rf, N, V, wi)) / max(A * mean * under + f, float3(1e-4));
 }
 
 struct PathState {
@@ -2616,7 +2643,10 @@ kernel void illumi_rt_lighting_tlas(
                 constexpr sampler ls(filter::linear, address::clamp_to_edge);
                 E = float(dfgLUT.sample(ls, float2(NdotVrt, clothSheenRoughnessForBand(band))).a);
             }
+            const bool microfibre = u.pathPrimaryLobe != 0u && diffRoughRT > 0.0;   // DH-2076 — `pathPrimaryEON` carries its shape
+            if (microfibre) E = microfibreAlbedo(NdotVrt, clothSheenRoughnessForBand(band));
             sheenGI = clothSheenTint(albedo, (u.pathFlags & kPathFlagDyedSheen) != 0u) * ((m - float(band)) * E);
+            if (microfibre) lw.diffuse *= 1.0 - max(sheenGI.r, max(sheenGI.g, sheenGI.b));   // the cloth under it gets the rest
         }
     }
 
@@ -2775,7 +2805,7 @@ kernel void illumi_rt_lighting_tlas(
                                                     secFull, skyEquirect, irrCube, albedoAtlas, seed, rcKeys, rcData,
                                                     dfgLUT, envPart,
                                                     kRTTraceFirst ? preHits + ((gid.y * u.width + gid.x) * u.giRays + g) : nullptr,
-                                                    leaf2 ? 0u : pathPrimaryPack(u, albedo, diffRoughRT, float(gEmission.read(gid).a), NdotVrt));
+                                                    leaf2 ? 0u : pathPrimaryPack(u, albedo, diffRoughRT, float(gEmission.read(gid).a)));
                 if (leaf2) { Lg *= farS ? leafFarW : float3(2.0); envPart *= farS ? leafFarW : float3(2.0); }
                 indirect += Lg;
                 if (kRTAOVEnabled) indirectEnv += envPart;
@@ -3773,7 +3803,7 @@ kernel void illumi_path_wf_init(
     uint seed0 = pcgHash((gid.x + gid.y * u.width + u.frameSeed * 9781u) ^ 0x50415448u);
     half4 am = u.pathPrimaryLobe != 0u ? gAlbedoMet.read(gid) : half4(0.0h);
     uint prim = leaf2 ? 0u : pathPrimaryPack(u, float3(am.rgb), illumiUnpackDiffuseRoughness(am.a),
-                                              am.a < 0.0h ? float(gEmission.read(gid).a) : 0.0, saturate(dot(N, normalize(u.cameraWorldPos - P))));
+                                              am.a < 0.0h ? float(gEmission.read(gid).a) : 0.0);
     for (uint g = 0u; g < u.giRays; ++g) {
         PathState s;
         pathInit(s, P0, leaf2 && leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid) ? -N : N, primaryLayer, prim);
