@@ -730,21 +730,14 @@ static inline float illumiReconWeight(uint kern, float r, float x) {
     return 0.0;
 }
 
-/// One output pixel's reconstruction at `uv`. `s` = internal texels per output pixel, per axis.
-static inline float3 illumiReconstructGather(texture2d<half, access::sample> inHDR,
-                                             float2 uv, float2 s, uint kern, float radius) {
+/// One output pixel's reconstruction at `uv`, at ANY scale and phase. `s` = internal texels per output pixel, per axis.
+static inline float3 illumiReconstructAnySize(texture2d<half, access::sample> inHDR,
+                                              float2 uv, float2 s, uint kern, float radius) {
     int W = int(inHDR.get_width()), H = int(inHDR.get_height());
     float2 inSize = float2(W, H);
     // Narrow (never truncate) a kernel that would reach past the tap budget — `effectiveRadius`.
     float2 r = min(float2(radius), float(kReconMaxHalf) / max(s, float2(1e-3)));
     float2 c = uv * inSize - 0.5;            // continuous texel coordinate; texel j's centre is j
-    // 1:1 with a box (r <= 1/2) or tent (r <= 1): every tap but the pixel's own texel has weight 0, so the
-    // filter is the identity. Read that texel instead of running the weighted loops (whose arrays spill
-    // to memory) - the iPhone's native canvas runs exactly this case.
-    if (all(abs(s - 1.0) < 1e-3) && ((kern == 1u && radius <= 0.5) || (kern == 2u && radius <= 1.0))) {
-        int2 t = clamp(int2(rint(c)), int2(0), int2(W - 1, H - 1));
-        return max(float3(inHDR.read(uint2(t)).rgb), float3(0.0));
-    }
     float2 reach = r * s;
     int2 lo = int2(ceil(c - reach)), hi = int2(floor(c + reach));
 
@@ -775,6 +768,40 @@ static inline float3 illumiReconstructGather(texture2d<half, access::sample> inH
     // cannot be negative. (This removes a negative PIXEL, not the dark halo — which is why the
     // Maximum contract asks for the non-negative Blackman–Harris.)
     return max(outv, float3(0.0));
+}
+
+/// Mitchell–Netravali at radius 2, one texel per pixel, on the texel grid: `illumiReconWeight` at 0, ±1 and ±2 pixels
+/// is 8/9, 1/18 and 0, and they sum to 1.
+constant float kReconMitchellCentre = 8.0 / 9.0, kReconMitchellSide = 1.0 / 18.0;
+
+/// The filter a frame asks for: `illumiReconstructAnySize`, or the few fixed reads it works out to when the frame is
+/// drawn at the output's own size. The general loops cost 6 ms at 3840 × 2160 there for these nine numbers (0.5 ms,
+/// same picture; M1 Max, Daydream DH-2062).
+static inline float3 illumiReconstructGather(texture2d<half, access::sample> inHDR,
+                                             float2 uv, float2 s, uint kern, float radius) {
+    if (all(abs(s - 1.0) < 1e-3)) {
+        int2 last = int2(inHDR.get_width(), inHDR.get_height()) - 1;
+        float2 c = uv * float2(last + 1) - 0.5;
+        int2 t = int2(rint(c));
+        // A box (r <= 1/2) or tent (r <= 1): every tap but the pixel's own texel has weight 0, so the filter is
+        // the identity - the iPhone's native canvas runs exactly this case.
+        if ((kern == 1u && radius <= 0.5) || (kern == 2u && radius <= 1.0)) {
+            return max(float3(inHDR.read(uint2(clamp(t, int2(0), last))).rgb), float3(0.0));
+        }
+        // Only on the grid: a shifted read (chromatic aberration's red and blue) or a frame a few texels off the
+        // output's size has other weights, and takes the general path.
+        if (kern == 3u && abs(radius - 2.0) < 1e-3 && all(abs(c - float2(t)) < 2e-3)) {
+            float3 acc = float3(0.0);
+            for (int y = -1; y <= 1; ++y) {
+                for (int x = -1; x <= 1; ++x) {
+                    float w = (x == 0 ? kReconMitchellCentre : kReconMitchellSide) * (y == 0 ? kReconMitchellCentre : kReconMitchellSide);
+                    acc += w * float3(inHDR.read(uint2(clamp(t + int2(x, y), int2(0), last))).rgb);
+                }
+            }
+            return max(acc, float3(0.0));
+        }
+    }
+    return illumiReconstructAnySize(inHDR, uv, s, kern, radius);
 }
 
 /// **The live canvas's upscale (kernel 5, Catmull–Rom), in five bilinear fetches.** The generic gather
