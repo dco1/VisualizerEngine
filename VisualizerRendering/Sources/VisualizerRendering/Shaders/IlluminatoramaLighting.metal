@@ -613,6 +613,25 @@ static inline float rtSunSoftVisibility(
     return 1.0 - float(hits) / float(rays);
 }
 
+/// Daydream DH-2068 — what the panes between `o` and the sun let through; the law of `pathPanesCrossed`.
+static inline float illumiSunThroughPanes(const device AreaLight* lights, uint n, float3 o, float3 d) {
+    float through = 1.0;
+    for (uint i = 0u; i < n; ++i) {
+        const device AreaLight& al = lights[i];
+        if (al.isAperture <= 0.5 || al.apertureOpacity <= 0.0) continue;
+        float3 ex = al.ex, ey = al.ey, nL = cross(ex, ey);
+        float len = length(nL), denom = dot(d, nL);
+        if (len < 1e-8 || abs(denom) < 1e-6 * len) continue;
+        float t = dot(nL, al.center - o) / denom;
+        if (t <= 1e-4) continue;
+        float3 q = o + d * t - al.center;
+        if (abs(dot(q, ex)) > dot(ex, ex) || abs(dot(q, ey)) > dot(ey, ey)) continue;
+        float m = 1.0 - saturate(abs(denom) / len), m2 = m * m, pass = 0.96 * (1.0 - m2 * m2 * m);
+        through *= min((1.0 - saturate(al.apertureOpacity)) * pass * pass * (1.0 / 0.8478), 1.0);
+    }
+    return through;
+}
+
 // ── S4.3 — ray-traced PORTAL visibility (same variant, same TLAS) ─────────────
 //
 // A window portal's PCF map is one 150° perspective from the portal centre: a
@@ -799,7 +818,8 @@ static inline float3 brdf(
         D = distributionGGXSource(NdotHs, roughness, sourceTan, le.ggxRelative) * sphereNorm;   // DH-1306
     }
 
-    float3 spec = (D * G * F) / (4.0 * NdotV * NdotL + 1e-7);
+    float3 spec = le.exactSmith ? D * F * smithVisibilityExact(NdotV, NdotL, roughness)   // DH-2061
+                                : (D * G * F) / (4.0 * NdotV * NdotL + 1e-7);
     // The diffuse's Fresnel share uses the CENTRE half vector (the rep-point H is a specular-lobe device only).
     float3 kd = (1.0 - (sphereR > 0.0 ? fresnelSchlick(HdotV, F0) : F)) * (1.0 - metallic);
     // DH-1014 — the layered base: multiple scattering puts back what the single-scatter lobe
@@ -1163,7 +1183,7 @@ static inline float3 evalAreaLight(AreaLight al, float3 worldPos, float3 N, floa
         diffuse *= le.underCoatDirect * le.coatDarken;
         spec = spec * le.underCoatDirect
              + (le.coatWeight * le.coatSpecMS)
-               * areaLightSpecular(al, worldPos, N, V, float3(le.coatF0), le.coatRoughness,
+               * areaLightSpecular(al, worldPos, dot(le.coatN, le.coatN) > 0.25 ? le.coatN : N, V, float3(le.coatF0), le.coatRoughness,
                                    ltcMat, ltcMag, ltcEnabled, nL, p0, p1, p2, p3, ff, le.ggxRelative);
     }
 
@@ -1877,6 +1897,7 @@ kernel void illumi_lighting(
     // DH-1014 — the thin film's tint at this pixel's view angle (float3(1) with no film on the instance).
     float3 filmTint = filmOn ? illumiThinFilmTint(ml, saturate(dot(N, V)), metallic) : float3(1.0);
     filmOn = filmOn && ml.film;
+    const bool exactSmith = (frameFlags & kFrameFlagExactSmith) != 0u;   // DH-2061 — its albedo is the LUT's A + B
     LayeredEnergy le = layeredOff();
     le.dielectricF0 = dielF0;
     le.filmOn = filmOn; le.filmTint = filmTint;
@@ -1884,6 +1905,7 @@ kernel void illumi_lighting(
         constexpr sampler leSampler(filter::linear, address::clamp_to_edge);
         float leNdotV = envNdotV;
         float4 leLUT = float4(dfgLUT.sample(leSampler, float2(leNdotV, roughness)));
+        if (exactSmith) leLUT.z = leLUT.x + leLUT.y;
         float  leSheenA = (layeredSheen && sheenStrength > 0.0)
                         ? float(dfgLUT.sample(leSampler, float2(leNdotV, sheenRoughness)).a) : 0.0;
         le = layeredEnergy(albedo, metallic, leLUT, leSheenA, sheenStrength, layeredMS, layeredSheen, dielF0,
@@ -1895,6 +1917,7 @@ kernel void illumi_lighting(
     le.dyedSheen = (frameFlags & kFrameFlagDyedSheen) != 0u;
     // DH-1306 — the unclipped GGX peak (IlluminatoramaBSDF.h `kFrameFlagGGXRelativeGuard`).
     le.ggxRelative = (frameFlags & kFrameFlagGGXRelativeGuard) != 0u;
+    le.exactSmith = exactSmith;
     // DH-1301 — diffuse roughness (EON): the lights with a direction below (sun, points, spots, fill
     // directionals, the SSS diffuse peel) evaluate the full lobe; the integrated sources (LTC area /
     // portal lights, the diffuse IBL + bands, the ambient supplement) its directional albedo.
@@ -1906,9 +1929,15 @@ kernel void illumi_lighting(
     if (layeredCoat && ccW > 0.001) {
         constexpr sampler ccLutSampler(filter::linear, address::clamp_to_edge);
         float4 lutC = float4(dfgLUT.sample(ccLutSampler, float2(envNdotV, ccR)));
+        if (exactSmith) lutC.z = lutC.x + lutC.y;
         // DH-1298 — the coat's own IOR, its colour, and the base's darkening under it.
         le = layeredWithCoat(le, ccW, ccR, illumiCoatF0(ml), lutC, illumiCoatColor(ml),
                              illumiCoatDarkening(ml, albedo, ccW));
+        // DH-2060 — a varnish's highlight sits on the varnish, not on the wood's bump (exports: the flag is theirs).
+        if ((frameFlags & kFrameFlagCoatTraced) != 0u && frame.extendedGBuffer != 0.0) {
+            half4 mc = gMaterial.read(gid);
+            if (illumiMaterialHasCoatNormal(mc)) le.coatN = octDecode(float2(mc.gb));
+        }
     }
 
     // Issue #65 — screen-space SSS. SSS-flagged pixels carry ≈0.95h in
@@ -1972,6 +2001,8 @@ kernel void illumi_lighting(
     // The cumulus deck between this point and the sun (DH-1462) — folded into the SAME visibility, so
     // every sun-driven term below dims together under a cloud.
     if (!kLightingSunPass && !sunBehind) visibility *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
+    if ((frameFlags & kFrameFlagSunThroughPanes) != 0u && visibility > 0.0)   // DH-2068
+        visibility *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos + N * 2e-3, Ld);
     // Terms kept separate so the per-term split-render (frame.debugTerm) can
     // isolate any one of them; the normal path just sums them at the end.
     // Phase 7c — grain anisotropy, now with an AUTHORABLE grain axis. normalRoughness.w packs the

@@ -75,6 +75,12 @@ using namespace metal;
 /// Carried per pixel as `LayeredEnergy.ggxRelative`. Clear ⇒ every lobe is the historical expression,
 /// bit for bit. (The path lane and the RT kernel always used the relative guard.)
 #define kFrameFlagGGXRelativeGuard    16384u
+/// Daydream DH-2061 — the direct lobe's masking-shadowing is the exact height-correlated Smith of its own α, as in the
+/// traced lobes and in Cycles. Off ⇒ Karis's analytic remap k = (r + 1)²/8, which keeps half of a highlight seen at 22°.
+#define kFrameFlagExactSmith          33554432u
+/// Daydream DH-2068 — sunlight on a surface the camera sees pays for the window panes it crossed, as a traced path's does
+/// (`pathPanesCrossed`). A pane is no triangle in the acceleration structure, so the shadow ray never met it.
+#define kFrameFlagSunThroughPanes     67108864u
 /// FrameUniforms.frameFlags bit 7 (128) — DIFFUSE ROUGHNESS (Daydream DH-1301): the master switch for
 /// the EON lobe (IlluminatoramaDiffuseRoughness.h). The per-pixel value rides the sign of
 /// `albedoMetallic.a`, so with the flag set a pixel whose material never set one is still Lambert,
@@ -213,6 +219,9 @@ struct LayeredEnergy {
     float  coatRoughness;     // perceptual; the LUT's axis
     float  coatF0;            // F0 of the coat interface (0.04 = IOR 1.5)
     float  coatSpecMS;        // Turquin multiple-scattering factor of the coat's direct lobe
+    /// Daydream DH-2060 — the coat's own SMOOTH normal (`illumiMaterialHasCoatNormal`): its direct highlight is laid out
+    /// about this, as its traced reflection is (DH-1961). (0,0,0) ⇒ the shading normal, bit for bit.
+    float3 coatN;
     float  coatEnvAlbedo;     // E_env(F0c, μo): the coat's environment lobe albedo (× prefiltered radiance)
     /// What reaches the base and comes back out under a punctual / area light: `1 − w·E_coat,direct(μo)`
     /// (the coat lobe's OWN directional albedo, from the DFG LUT) — × the coat tint (DH-1298).
@@ -228,6 +237,8 @@ struct LayeredEnergy {
     /// Daydream DH-1306 — `kFrameFlagGGXRelativeGuard`: the direct GGX lobe's D uses the relative guard
     /// and widens by the light's angular size. false ⇒ the historical `distributionGGX`, bit for bit.
     bool   ggxRelative;
+    /// Daydream DH-2061 — `kFrameFlagExactSmith`. The caller hands the direct albedos the matching LUT value.
+    bool   exactSmith;
 };
 
 /// The base's F0 every lobe mixes from: `mix(dielectricF0, albedo, metallic)`, times the thin film's
@@ -274,10 +285,10 @@ static inline LayeredEnergy layeredOff() {
     e.eonAlbedoRatio = float3(1.0);
     e.dielectricF0 = float3(0.04);
     e.coatOn = false; e.coatWeight = 0.0; e.coatRoughness = 0.08; e.coatF0 = 0.04;
-    e.coatSpecMS = 1.0; e.coatEnvAlbedo = 0.0;
+    e.coatSpecMS = 1.0; e.coatEnvAlbedo = 0.0; e.coatN = float3(0.0);
     e.underCoatDirect = float3(1.0); e.underCoatEnv = float3(1.0); e.coatDarken = float3(1.0);
     e.filmOn = false; e.filmTint = float3(1.0);
-    e.ggxRelative = false;
+    e.ggxRelative = false; e.exactSmith = false;
     return e;
 }
 
@@ -639,9 +650,19 @@ static inline float3 pathGlossySample(PathGlossyLobe b, float2 u, thread float3&
     return F * b.scale * (layeredSmithG_IBL(b.NdotV, NdotL, b.roughness) / b.G1v);
 }
 
+/// Height-correlated Smith masking of GGX over `4 N·V N·L` (Heitz 2014, eq. 99), the quotient taken in closed form: G and
+/// N·V reach 0 together, and dividing them apart left white sparks wherever a bumped normal turned edge-on to the eye.
+static inline float smithVisibilityExact(float NdotV, float NdotL, float roughness) {
+    float a2 = roughness * roughness; a2 *= a2;
+    float v = NdotL * sqrt(a2 + (1.0 - a2) * NdotV * NdotV), l = NdotV * sqrt(a2 + (1.0 - a2) * NdotL * NdotL);
+    return 0.5 / max(v + l, 1e-6);
+}
+
 /// The coat's direct lobe toward `L` (BRDF × w × multiscatter, NOT × cos): see the section comment.
 /// `sourceTan` — the light's angular radius (its size over its distance); 0 = a point.
 static inline float layeredCoatDirect(float3 N, float3 V, float3 L, LayeredEnergy e, float sourceTan) {
+    float turned = 1.0;      // the caller multiplies by the SHADING normal's cosine; hand it the coat's
+    if (dot(e.coatN, e.coatN) > 0.25) { turned = saturate(dot(e.coatN, L)) / max(dot(N, L), 1e-3); N = e.coatN; }
     float NdotL = dot(N, L);
     float NdotV = max(dot(N, V), 1e-4);
     if (!e.coatOn || NdotL <= 0.0) return 0.0;
@@ -654,5 +675,7 @@ static inline float layeredCoatDirect(float3 N, float3 V, float3 L, LayeredEnerg
     float rk = e.coatRoughness + 1.0, k = rk * rk / 8.0;
     float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
     float F = e.coatF0 + (1.0 - e.coatF0) * pow(1.0 - VdotH, 5.0);
-    return e.coatWeight * e.coatSpecMS * (D * G * F) / (4.0 * NdotV * NdotL);
+    if (e.exactSmith)
+        return turned * e.coatWeight * e.coatSpecMS * D * F * smithVisibilityExact(NdotV, NdotL, e.coatRoughness);
+    return turned * e.coatWeight * e.coatSpecMS * (D * G * F) / (4.0 * NdotV * NdotL);
 }

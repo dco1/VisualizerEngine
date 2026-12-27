@@ -247,6 +247,12 @@ final class LightingKnobs {
     /// historical `+1e-7` guard — a polished highlight kept 24 % of its peak at roughness 0.1 —
     /// byte-identical.
     var ggxRelativeGuardEnabled: Bool = false
+    /// Daydream DH-2061 — `kFrameFlagExactSmith`: a direct highlight's masking is the exact Smith term instead of the
+    /// real-time remap (r + 1)²/8, which halves a highlight seen at 22°. Default off.
+    var exactSmithDirect: Bool = false
+    /// Daydream DH-2068 — `kFrameFlagSunThroughPanes`: the sun on what the camera sees is dimmed by the panes of the
+    /// aperture area lights it came through (`apertureOpacity`). Default off.
+    var sunThroughPanes: Bool = false
     /// **Daydream DH-1406 — a spot's OPENING DISC in the deferred pass.** `true` (the default): a spot with
     /// `openingRadius > 0` lights the primary from its real emitting disc (`openingOffset` along the axis from
     /// the apex) — the exact disc mean of 1/d² times the cone's law (rim feather, IES row, N·L, window)

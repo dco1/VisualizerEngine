@@ -49,6 +49,10 @@ extension IlluminatoramaRenderer {
     public var layeredCoatEnabled: Bool { get { kLighting.layeredCoatEnabled } set { kLighting.layeredCoatEnabled = newValue } _modify { yield &kLighting.layeredCoatEnabled } }
     public var translucencyEnabled: Bool { get { kLighting.translucencyEnabled } set { kLighting.translucencyEnabled = newValue } _modify { yield &kLighting.translucencyEnabled } }
     public var thinFilmEnabled: Bool { get { kLighting.thinFilmEnabled } set { kLighting.thinFilmEnabled = newValue } _modify { yield &kLighting.thinFilmEnabled } }
+    /// See `IlluminatoramaLightingKnobs.sunThroughPanes` (Daydream DH-2068).
+    public var sunThroughPanes: Bool { get { kLighting.sunThroughPanes } set { kLighting.sunThroughPanes = newValue } }
+    /// See `IlluminatoramaLightingKnobs.exactSmithDirect` (Daydream DH-2061).
+    public var exactSmithDirect: Bool { get { kLighting.exactSmithDirect } set { kLighting.exactSmithDirect = newValue } }
     public var ggxRelativeGuardEnabled: Bool { get { kLighting.ggxRelativeGuardEnabled } set { kLighting.ggxRelativeGuardEnabled = newValue } _modify { yield &kLighting.ggxRelativeGuardEnabled } }
     public var spotOpeningDiscEnabled: Bool { get { kLighting.spotOpeningDiscEnabled } set { kLighting.spotOpeningDiscEnabled = newValue } _modify { yield &kLighting.spotOpeningDiscEnabled } }
     public var lightScreenCullEnabled: Bool { get { kLighting.lightScreenCullEnabled } set { kLighting.lightScreenCullEnabled = newValue } _modify { yield &kLighting.lightScreenCullEnabled } }

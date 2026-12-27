@@ -198,6 +198,8 @@ extension IlluminatoramaRenderer {
         if dfgLUTEnabled && layeredCoatEnabled { u.shadowEnabled |= 512 }   // DH-1309 — `kFrameFlagLayeredCoat`
         if thinFilmEnabled { u.shadowEnabled |= 4096 }   // DH-1014 — `kFrameFlagThinFilm`
         if translucencyEnabled { u.shadowEnabled |= 8192 }   // DH-1302 — `kFrameFlagTranslucency`
+        if exactSmithDirect { u.shadowEnabled |= 33554432 }       // DH-2061 — `kFrameFlagExactSmith`
+        if sunThroughPanes { u.shadowEnabled |= 67108864 }        // DH-2068 — `kFrameFlagSunThroughPanes`
         if ggxRelativeGuardEnabled { u.shadowEnabled |= 16384 }   // DH-1306 — `kFrameFlagGGXRelativeGuard`
         // DH-0952 — `kFrameFlagSkipHandedApertures`. Not with SSR on: its gather reads the lit HDR
         // BEFORE the traced pass takes the handed share out, so there the aperture term is not dead.
