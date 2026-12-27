@@ -1397,25 +1397,6 @@ static inline PathCtx pathCtx(constant RTInstUniforms& u, SecondaryShadeParams p
 /// MaterialX's rational fits to its tables. Our `clothSheenEnvAlbedo` ignores the fuzz's roughness: against Cycles at 60° from
 /// the normal it was 6x too strong for upholstery (0.3) and 0.6x for a rug's pile (0.6).
 /// One word — √albedo 5:6:5, roughness 6, fuzz strength 7, fuzz band 3 — so both lanes read the same numbers.
-static inline float microfibreAlbedo(float mu, float r) {
-    float s = r * (0.0206607 + 1.58491 * r) / (0.0379424 + r * (1.32227 + r));
-    float m = r * (-0.193854 + r * (-1.14885 + r * (1.7932 - 0.95943 * r * r))) / (0.046391 + r);
-    float o = r * (0.000654023 + (-0.0207818 + 0.119681 * r) * r) / (1.26264 + r * (-1.92021 + r));
-    float x = (mu - m) / s;
-    return saturate(exp(-0.5 * x * x) / (s * 2.5066283) + o);
-}
-/// The lobe toward `wi` over its hemispherical mean: π · lobe / cos θi (the paths are drawn ∝ cos θi).
-static inline float microfibreOverMean(float r, float3 N, float3 V, float3 wi) {
-    float x = saturate(dot(N, V)), z = saturate(dot(N, wi));
-    float a = (2.58126 * x + 0.813703 * r) * r / (1.0 + 0.310327 * x * x + 2.60994 * x * r);
-    float b = sqrt(max(1.0 - x, 0.0)) * (r - 1.0) * r * r * r / (0.0000254053 + 1.71228 * x - 1.71506 * x * r + 1.34174 * r * r);
-    float3 t = V - N * dot(N, V);
-    float tl = length(t);
-    float lx = tl > 1e-4 ? dot(wi, t) / tl : 0.0;
-    float q = (a * lx + b * z) * (a * lx + b * z) + a * a * max(1.0 - z * z - lx * lx, 0.0) + z * z;
-    float k = a / max(q, 1e-6);
-    return k * k;
-}
 static inline uint pathPrimaryPack(constant RTInstUniforms& u, float3 albedo, float diffuseRoughness, float emissionAlpha) {
     if (u.pathPrimaryLobe == 0u || (u.pathFlags & kPathFlagDiffuseRoughness) == 0u || !(diffuseRoughness > 0.0)) return 0u;
     uint fuzz = 0u;

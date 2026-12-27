@@ -84,6 +84,8 @@ using namespace metal;
 /// Daydream DH-2052 — a light's highlight on a non-metal follows the exact Fresnel equations, as the traced reflections
 /// do (`rtReflExactFresnel`). Clear ⇒ Schlick's fit, up to 23 % low at the angles low sun meets a floor.
 #define kFrameFlagExactFresnel        134217728u
+/// Daydream DH-2080 — cloth fuzz under every light with a direction is the microfibre layer (`microfibreOverMean`).
+#define kFrameFlagMicrofibreSheen     268435456u
 /// FrameUniforms.frameFlags bit 7 (128) — DIFFUSE ROUGHNESS (Daydream DH-1301): the master switch for
 /// the EON lobe (IlluminatoramaDiffuseRoughness.h). The per-pixel value rides the sign of
 /// `albedoMetallic.a`, so with the flag set a pixel whose material never set one is still Lambert,
@@ -182,6 +184,28 @@ inline int clothSheenBandForRoughness(float r) {
     return best;
 }
 
+// ── The microfibre fuzz (DH-2076 / DH-2080) ─────────────────────────────────────────
+// Zeltner, Burley & Chiang 2022's sheen, the one Cycles and OpenPBR use, by MaterialX's rational fits to its tables.
+// The Charlie lobe above answers a light 5-10x too strongly on upholstery (roughness 0.3) at most angles.
+static inline float microfibreAlbedo(float mu, float r) {
+    float s = r * (0.0206607 + 1.58491 * r) / (0.0379424 + r * (1.32227 + r));
+    float m = r * (-0.193854 + r * (-1.14885 + r * (1.7932 - 0.95943 * r * r))) / (0.046391 + r);
+    float o = r * (0.000654023 + (-0.0207818 + 0.119681 * r) * r) / (1.26264 + r * (-1.92021 + r));
+    float x = (mu - m) / s;
+    return saturate(exp(-0.5 * x * x) / (s * 2.5066283) + o);
+}
+/// The lobe toward `wi` over its hemispherical mean: π · lobe / cos θi (the paths are drawn ∝ cos θi).
+static inline float microfibreOverMean(float r, float3 N, float3 V, float3 wi) {
+    float x = saturate(dot(N, V)), z = saturate(dot(N, wi));
+    float a = (2.58126 * x + 0.813703 * r) * r / (1.0 + 0.310327 * x * x + 2.60994 * x * r);
+    float b = sqrt(max(1.0 - x, 0.0)) * (r - 1.0) * r * r * r / (0.0000254053 + 1.71228 * x - 1.71506 * x * r + 1.34174 * r * r);
+    float3 t = V - N * dot(N, V);
+    float tl = length(t);
+    float lx = tl > 1e-4 ? dot(wi, t) / tl : 0.0;
+    float q = (a * lx + b * z) * (a * lx + b * z) + a * a * max(1.0 - z * z - lx * lx, 0.0) + z * z;
+    float k = a / max(q, 1e-6);
+    return k * k;
+}
 // ── The per-pixel energy terms ────────────────────────────────────────────────────────────────
 
 /// What one LUT read buys a shaded pixel. Built by `layeredEnergy` (or `layeredOff`); read by
@@ -204,6 +228,8 @@ struct LayeredEnergy {
     float  sheenAlbedo;
     /// Daydream DH-1316 — the sheen lobe takes the dye's colour (`clothSheenColorDyed`).
     bool   dyedSheen;
+    /// Daydream DH-2080 — the direct sheen is the microfibre lobe, not Charlie.
+    bool   microfibre;
     /// Daydream DH-1301 — the pixel's diffuse roughness (OpenPBR `base_diffuse_roughness`, EON);
     /// 0 ⇒ Lambert. Read by `brdf` / `brdfDiffuse` (the full lobe, per light direction).
     float  diffuseRoughness;
@@ -303,6 +329,7 @@ static inline LayeredEnergy layeredOff() {
     e.baseUnderSheen = 1.0;
     e.sheenAlbedo = 0.0;
     e.dyedSheen = false;
+    e.microfibre = false;
     e.multiscatter = false;
     e.diffuseRoughness = 0.0;
     e.eonAlbedoRatio = float3(1.0);

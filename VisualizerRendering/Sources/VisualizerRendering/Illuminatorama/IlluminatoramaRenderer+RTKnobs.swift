@@ -119,6 +119,8 @@ extension IlluminatoramaRenderer {
     public var rtReflClearsSurface: Bool { get { kRT.rtReflClearsSurface } set { kRT.rtReflClearsSurface = newValue } _modify { yield &kRT.rtReflClearsSurface } }
     /// Daydream DH-2076.
     public var rtPathPrimaryRoughLobe: Bool { get { kRT.rtPathPrimaryRoughLobe } set { kRT.rtPathPrimaryRoughLobe = newValue } _modify { yield &kRT.rtPathPrimaryRoughLobe } }
+    /// Daydream DH-2080.
+    public var rtPathMicrofibreDirect: Bool { get { kRT.rtPathMicrofibreDirect } set { kRT.rtPathMicrofibreDirect = newValue } _modify { yield &kRT.rtPathMicrofibreDirect } }
     /// Daydream DH-2052.
     public var rtReflExactFresnel: Bool { get { kRT.rtReflExactFresnel } set { kRT.rtReflExactFresnel = newValue } _modify { yield &kRT.rtReflExactFresnel } }
     public var rtReflGGXLobe: Bool { get { kRT.rtReflGGXLobe } set { kRT.rtReflGGXLobe = newValue } _modify { yield &kRT.rtReflGGXLobe } }

@@ -775,6 +775,12 @@ static inline float3 illumiSphereRepresentativeH(float3 N, float3 V, float3 L, f
     return normalize(V + Ls);
 }
 
+/// The fuzz lobe toward one light: the microfibre layer (DH-2080), or Charlie × Neubelt.
+static inline float clothSheenLobe(LayeredEnergy le, float3 N, float3 V, float3 L, float NdotH, float NdotV, float NdotL, float r) {
+    if (le.microfibre) return microfibreAlbedo(NdotV, r) * microfibreOverMean(r, N, V, L) / M_PI_F;
+    return clothSheenD(r, NdotH) * clothSheenV(NdotV, NdotL);
+}
+
 static inline float3 brdf(
     float3 N, float3 V, float3 L, float3 albedo, float metallic, float roughness, float3 lightColor,
     float anisotropy = 0.0, float3 grainT = float3(0.0),
@@ -841,8 +847,7 @@ static inline float3 brdf(
         float3 coated = (diff * le.coatDarken + spec) * le.underCoatDirect
                       + float3(layeredCoatDirect(N, V, L, le, sourceTan)) * specScale;   // the coat lobe is specular too
         if (!(sheenStrength > 0.0)) return coated * lightColor * NdotL;
-        float3 sheenC = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * clothSheenD(sheenRoughness, NdotH)
-                                                   * clothSheenV(NdotV, NdotL));
+        float3 sheenC = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * clothSheenLobe(le, N, V, L, NdotH, NdotV, NdotL, sheenRoughness));
         if (sheenOut != nullptr) *sheenOut += sheenC * lightColor * NdotL;
         // DH-1299 — fuzz over coat over base: the sheen sits on top of the coated stack.
         return (coated * le.baseUnderSheen + sheenC) * lightColor * NdotL;
@@ -851,9 +856,7 @@ static inline float3 brdf(
     // `brdf` has always returned; a surface with no cloth sheen therefore cannot move by a bit.
     if (!(sheenStrength > 0.0)) return (diff + spec) * lightColor * NdotL;
 
-    float  Ds = clothSheenD(sheenRoughness, NdotH);
-    float  Vs = clothSheenV(NdotV, NdotL);
-    float3 sheen = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * Ds * Vs);   // DH-1316
+    float3 sheen = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * clothSheenLobe(le, N, V, L, NdotH, NdotV, NdotL, sheenRoughness));   // DH-1316
     if (sheenOut != nullptr) *sheenOut += sheen * lightColor * NdotL;
     // DH-1014 — the sheen layer sits ON TOP: what it reflects never reaches the base.
     return ((diff + spec) * le.baseUnderSheen + sheen) * lightColor * NdotL;
@@ -1915,6 +1918,11 @@ kernel void illumi_lighting(
     // DH-1316 — the dyed sheen colour applies to the bolted-on sheen too (the layered BSDF is a host
     // opt-in of its own); `layeredOff()` leaves it false, so a host that sets neither is bit-identical.
     le.dyedSheen = (frameFlags & kFrameFlagDyedSheen) != 0u;
+    le.microfibre = (frameFlags & kFrameFlagMicrofibreSheen) != 0u && sheenStrength > 0.0;   // DH-2080
+    if (le.microfibre) {   // the cloth under the fuzz gets what the fuzz did not reflect
+        float3 c = clothSheenTint(albedo, le.dyedSheen);
+        le.baseUnderSheen = saturate(1.0 - sheenStrength * max(c.r, max(c.g, c.b)) * microfibreAlbedo(envNdotV, sheenRoughness));
+    }
     // DH-1306 — the unclipped GGX peak (IlluminatoramaBSDF.h `kFrameFlagGGXRelativeGuard`).
     le.ggxRelative = (frameFlags & kFrameFlagGGXRelativeGuard) != 0u;
     le.exactSmith = exactSmith;

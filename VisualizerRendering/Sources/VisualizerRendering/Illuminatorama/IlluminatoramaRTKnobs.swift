@@ -446,6 +446,8 @@ final class RTKnobs {
     /// Daydream DH-2076 — path lane: light on a rough matte surface is weighed by the direction it came from, not by the
     /// lobe's average over every direction. Off by default (byte-identical).
     var rtPathPrimaryRoughLobe: Bool = false
+    /// Daydream DH-2080 — cloth fuzz under direct lights is the microfibre layer too. Off by default (byte-identical).
+    var rtPathMicrofibreDirect: Bool = false
     /// Daydream DH-2053 — a bump never reflects the view into the surface it is on (`reflNormalClearingSurface`).
     var rtReflClearsSurface: Bool = false
     /// Daydream DH-2056 — a traced reflection (the glass pass's too) holds a radiance-cache cell to 1.5x the brightest of
