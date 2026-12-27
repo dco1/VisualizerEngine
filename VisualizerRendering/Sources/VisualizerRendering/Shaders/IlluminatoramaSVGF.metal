@@ -252,6 +252,8 @@ struct SVGFAtrousUniforms {
     // in `illumi_rt_gi_temporal`), so multiply the centre pixel's albedo back in on write — set on
     // the LAST level only. Clear ⇒ the filter returns what it was handed, exactly as before.
     // Was `_pad0` — same 4 bytes.
+    // Daydream DH-1415 — bit 3: the input was already smoothed by narrower levels, so its luminance shows where the
+    // light really changes: stop there, against its own propagated noise. Same weight from both sides of a pair.
     // Daydream DH-1344 — bit 2: NO luminance edge-stop (`wLum = 1`; depth + normal stops kept).
     uint  flags;
     float sigmaL;  float sigmaZ;  float sigmaN;  float lumFloor;
@@ -421,6 +423,10 @@ kernel void illumi_svgf_atrous(
             // Hall, Sunset Gallery): with the stop −0.09…−0.24 st on every surface, without it
             // 0.00 ± 0.03 st, and no in-plane indirect shadow edge any wider.
             float  wLum = (u.flags & 4u) != 0u ? 1.0 : exp(-lDif / lumSigma);
+            if ((u.flags & 8u) != 0u) {
+                const float s = u.sigmaL * sqrt(max(gVar, 0.0) + max(float(varIn.read(np).r), 0.0)) + u.lumFloor * 0.5 * (lumCenter + lumN);
+                wLum = exp(-(lDif * lDif) / max(s * s, 1e-12));
+            }
 
             // Daydream DH-1016 — the variance gate as a SYMMETRIC pair weight, min(g_centre, g_tap): a gate on
             // the output (mix toward the pixel) is not energy-conserving — the noisy pixels that spread

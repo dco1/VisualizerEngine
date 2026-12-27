@@ -355,6 +355,11 @@ final class RTKnobs {
     /// protecting no in-plane indirect shadow edge (Oak Credenza Hall, Sunset Gallery, 2026-10-14).
     /// Depth and normal stops keep geometric edges either way. Default `true`: byte-identical.
     var svgfStillLuminanceStop: Bool = true
+    /// Daydream DH-1415 — with the luminance stop off, a still filter's wide levels (step 4 up) stop where the light the
+    /// narrow levels already smoothed changes by more than this many sigmas of its noise, plus `svgfStillGuideFloor` of its
+    /// own level. 0 = off (byte-identical): soft contact shade then blurs over the filter's whole reach.
+    var svgfStillGuideSigma: Float = 0
+    var svgfStillGuideFloor: Float = 0.15
     /// Daydream DH-1016 — relative-noise threshold of the still filter's variance gate (`√Var / lum`);
     /// 0 = off (default, byte-identical). See `varGate` in IlluminatoramaSVGF.metal.
     var svgfStillVarianceGate: Float = 0

@@ -601,11 +601,12 @@ extension IlluminatoramaRenderer {
             enc.setTexture(cOut,             index: 4)
             enc.setTexture(vOut,             index: 5)
             enc.setTexture(gbs.gbufferAlbedoMet, index: 6)
+            let guided = svgfStillGuideSigma > 0 && level >= 2 && !svgfStillLuminanceStop && rtGIStaticAccumulation   // DH-1415
             let flags: UInt32 = (giIrradianceMode && level == levels - 1 ? 1 : 0)
-                | (!svgfStillLuminanceStop && rtGIStaticAccumulation ? 4 : 0)
+                | (!svgfStillLuminanceStop && rtGIStaticAccumulation ? (guided ? 8 : 4) : 0)
             var u = SVGFAtrousUniforms(width: W, height: H, stepSize: stepSize, flags: flags,
-                                        sigmaL: svgfSigmaL, sigmaZ: svgfSigmaZ, sigmaN: svgfSigmaN,
-                                        lumFloor: effectiveSVGFLumFloor,
+                                        sigmaL: guided ? svgfStillGuideSigma : svgfSigmaL, sigmaZ: svgfSigmaZ, sigmaN: svgfSigmaN,
+                                        lumFloor: guided ? svgfStillGuideFloor : effectiveSVGFLumFloor,
                                         varGate: rtGIStaticAccumulation ? svgfStillVarianceGate : 0)
             enc.setBytes(&u, length: MemoryLayout<SVGFAtrousUniforms>.stride, index: 0)
             enc.setBuffer(frameUniformBuffer, offset: 0, index: 1)  // invProjection for linear depth

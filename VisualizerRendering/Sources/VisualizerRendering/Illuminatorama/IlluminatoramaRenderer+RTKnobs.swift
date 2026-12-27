@@ -66,6 +66,8 @@ extension IlluminatoramaRenderer {
     public var rtPathRadianceCacheBuildStride: Int { get { kRT.rtPathRadianceCacheBuildStride } set { kRT.rtPathRadianceCacheBuildStride = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildStride } }
     public var rtPathRadianceCacheBuildRays: Int { get { kRT.rtPathRadianceCacheBuildRays } set { kRT.rtPathRadianceCacheBuildRays = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildRays } }
     public var svgfStillLuminanceStop: Bool { get { kRT.svgfStillLuminanceStop } set { kRT.svgfStillLuminanceStop = newValue } _modify { yield &kRT.svgfStillLuminanceStop } }
+    public var svgfStillGuideSigma: Float { get { kRT.svgfStillGuideSigma } set { kRT.svgfStillGuideSigma = max(0, newValue) } _modify { yield &kRT.svgfStillGuideSigma } }
+    public var svgfStillGuideFloor: Float { get { kRT.svgfStillGuideFloor } set { kRT.svgfStillGuideFloor = max(0, newValue) } _modify { yield &kRT.svgfStillGuideFloor } }
     public var svgfStillVarianceGate: Float { get { kRT.svgfStillVarianceGate } set { kRT.svgfStillVarianceGate = newValue } _modify { yield &kRT.svgfStillVarianceGate } }
     public var rtReflectionsEnabled: Bool { get { kRT.rtReflectionsEnabled } set { kRT.rtReflectionsEnabled = newValue } _modify { yield &kRT.rtReflectionsEnabled } }
     public var rtTLASForReflections: Bool { get { kRT.rtTLASForReflections } set { kRT.rtTLASForReflections = newValue } _modify { yield &kRT.rtTLASForReflections } }
