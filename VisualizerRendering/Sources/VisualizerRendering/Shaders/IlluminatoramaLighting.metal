@@ -800,7 +800,7 @@ static inline float3 brdf(
     }
 
     float3 F0 = layeredBaseF0(le, albedo, metallic);   // DH-1300
-    float3 F  = fresnelSchlick(HdotVs, F0);
+    float3 F  = layeredFresnel(le, HdotVs, F0, metallic);   // DH-2052
     float  G  = geometrySmith(NdotV, NdotL, roughness);
     float  D;
     if (anisotropy > 0.001 && dot(grainT, grainT) > 0.25) {
@@ -821,7 +821,7 @@ static inline float3 brdf(
     float3 spec = le.exactSmith ? D * F * smithVisibilityExact(NdotV, NdotL, roughness)   // DH-2061
                                 : (D * G * F) / (4.0 * NdotV * NdotL + 1e-7);
     // The diffuse's Fresnel share uses the CENTRE half vector (the rep-point H is a specular-lobe device only).
-    float3 kd = (1.0 - (sphereR > 0.0 ? fresnelSchlick(HdotV, F0) : F)) * (1.0 - metallic);
+    float3 kd = (1.0 - (sphereR > 0.0 ? layeredFresnel(le, HdotV, F0, metallic) : F)) * (1.0 - metallic);
     // DH-1014 — the layered base: multiple scattering puts back what the single-scatter lobe
     // dropped, and the diffuse gets what the specular layer (now including that energy) did
     // not reflect. A white surface under a uniform light then returns exactly 1.
@@ -875,7 +875,7 @@ static inline float3 brdfDiffuse(
     float3 H = normalize(V + L);
     float  HdotV = saturate(dot(H, V));
     float3 F0 = layeredBaseF0(le, albedo, metallic);   // DH-1300
-    float3 F  = fresnelSchlick(HdotV, F0);
+    float3 F  = layeredFresnel(le, HdotV, F0, metallic);
     float3 kd = (1.0 - F) * (1.0 - metallic);
     // DH-1014 — must stay `brdf`'s diffuse exactly (the SSS composite subtracts it).
     if (le.multiscatter) kd = le.diffuseDirect;
@@ -1918,6 +1918,13 @@ kernel void illumi_lighting(
     // DH-1306 — the unclipped GGX peak (IlluminatoramaBSDF.h `kFrameFlagGGXRelativeGuard`).
     le.ggxRelative = (frameFlags & kFrameFlagGGXRelativeGuard) != 0u;
     le.exactSmith = exactSmith;
+    // DH-2052 — the exact Fresnel, and under the layered rule the matte gives up what the taller lobe now takes.
+    le.exactFresnel = (frameFlags & kFrameFlagExactFresnel) != 0u;
+    if (le.exactFresnel && le.multiscatter && metallic < 0.999) {
+        float3 taken = 1.0 - le.diffuseDirect / (1.0 - metallic);
+        taken *= mix(illumiExactFresnelRatio(envNdotV, roughness), 1.0, saturate(metallic));
+        le.diffuseDirect = (1.0 - metallic) * (1.0 - saturate(taken));
+    }
     // DH-1301 — diffuse roughness (EON): the lights with a direction below (sun, points, spots, fill
     // directionals, the SSS diffuse peel) evaluate the full lobe; the integrated sources (LTC area /
     // portal lights, the diffuse IBL + bands, the ambient supplement) its directional albedo.
@@ -1932,7 +1939,8 @@ kernel void illumi_lighting(
         if (exactSmith) lutC.z = lutC.x + lutC.y;
         // DH-1298 — the coat's own IOR, its colour, and the base's darkening under it.
         le = layeredWithCoat(le, ccW, ccR, illumiCoatF0(ml), lutC, illumiCoatColor(ml),
-                             illumiCoatDarkening(ml, albedo, ccW));
+                             illumiCoatDarkening(ml, albedo, ccW),
+                             le.exactFresnel ? illumiExactFresnelRatio(envNdotV, ccR) : 1.0);
         // DH-2060 — a varnish's highlight sits on the varnish, not on the wood's bump (exports: the flag is theirs).
         if ((frameFlags & kFrameFlagCoatTraced) != 0u && frame.extendedGBuffer != 0.0) {
             half4 mc = gMaterial.read(gid);

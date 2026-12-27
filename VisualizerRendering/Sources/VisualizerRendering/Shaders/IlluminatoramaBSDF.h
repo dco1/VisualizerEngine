@@ -81,6 +81,9 @@ using namespace metal;
 /// Daydream DH-2068 — sunlight on a surface the camera sees pays for the window panes it crossed, as a traced path's does
 /// (`pathPanesCrossed`). A pane is no triangle in the acceleration structure, so the shadow ray never met it.
 #define kFrameFlagSunThroughPanes     67108864u
+/// Daydream DH-2052 — a light's highlight on a non-metal follows the exact Fresnel equations, as the traced reflections
+/// do (`rtReflExactFresnel`). Clear ⇒ Schlick's fit, up to 23 % low at the angles low sun meets a floor.
+#define kFrameFlagExactFresnel        134217728u
 /// FrameUniforms.frameFlags bit 7 (128) — DIFFUSE ROUGHNESS (Daydream DH-1301): the master switch for
 /// the EON lobe (IlluminatoramaDiffuseRoughness.h). The per-pixel value rides the sign of
 /// `albedoMetallic.a`, so with the flag set a pixel whose material never set one is still Lambert,
@@ -239,6 +242,8 @@ struct LayeredEnergy {
     bool   ggxRelative;
     /// Daydream DH-2061 — `kFrameFlagExactSmith`. The caller hands the direct albedos the matching LUT value.
     bool   exactSmith;
+    /// Daydream DH-2052 — `kFrameFlagExactFresnel`: a non-metal answers a light by the exact equations (`layeredFresnel`).
+    bool   exactFresnel;
 };
 
 /// The base's F0 every lobe mixes from: `mix(dielectricF0, albedo, metallic)`, times the thin film's
@@ -246,6 +251,24 @@ struct LayeredEnergy {
 static inline float3 layeredBaseF0(LayeredEnergy e, float3 albedo, float metallic) {
     float3 f0 = mix(e.dielectricF0, albedo, metallic);
     return e.filmOn ? saturate(f0 * e.filmTint) : f0;
+}
+
+/// Daydream DH-2052 — the exact unpolarised Fresnel of a non-metal whose head-on reflectance is `f0`, over Schlick's fit
+/// of it: 0.77 at 55°, 0.87 at 67°, past 1 above 75°.
+static inline float illumiExactOverSchlick(float cosT, float f0) {
+    f0 = clamp(f0, 1e-4, 0.9);
+    float c = saturate(cosT), s = sqrt(f0), n = (1.0 + s) / (1.0 - s);
+    float g = sqrt(n * n - 1.0 + c * c);
+    float a = (g - c) / (g + c), b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * a * a * (1.0 + b * b) / (f0 + (1.0 - f0) * pow(1.0 - c, 5.0));
+}
+
+/// The base's Fresnel toward one light: Schlick, or for a non-metal with `exactFresnel` the exact equations.
+static inline float3 layeredFresnel(LayeredEnergy e, float cosT, float3 F0, float metallic) {
+    float3 F = F0 + (1.0 - F0) * pow(saturate(1.0 - cosT), 5.0);
+    if (!e.exactFresnel) return F;
+    float d = max(e.dielectricF0.r, max(e.dielectricF0.g, e.dielectricF0.b));
+    return saturate(F * mix(illumiExactOverSchlick(cosT, d), 1.0, saturate(metallic)));
 }
 
 /// Fdez-Agüera 2019 ("A Multiple-Scattering Microfacet Model for Real-Time Image-Based
@@ -288,7 +311,7 @@ static inline LayeredEnergy layeredOff() {
     e.coatSpecMS = 1.0; e.coatEnvAlbedo = 0.0; e.coatN = float3(0.0);
     e.underCoatDirect = float3(1.0); e.underCoatEnv = float3(1.0); e.coatDarken = float3(1.0);
     e.filmOn = false; e.filmTint = float3(1.0);
-    e.ggxRelative = false; e.exactSmith = false;
+    e.ggxRelative = false; e.exactSmith = false; e.exactFresnel = false;
     return e;
 }
 
@@ -377,7 +400,7 @@ static inline LayeredEnergy layeredWithDiffuseRoughness(LayeredEnergy e, float3 
 /// (μo, r), the coat tint (DH-1298, 1 = clear) and the base's diffuse darkening (1 = none).
 /// `w ≤ 0` returns `e` unchanged.
 static inline LayeredEnergy layeredWithCoat(LayeredEnergy e, float w, float r, float f0, float4 lutC,
-                                            float3 tint, float3 darken) {
+                                            float3 tint, float3 darken, float directScale = 1.0) {
     if (!(w > 0.0)) return e;
     e.coatOn = true;
     e.coatWeight = saturate(w);
@@ -386,7 +409,7 @@ static inline LayeredEnergy layeredWithCoat(LayeredEnergy e, float w, float r, f
     float Ed = clamp(lutC.z, 1e-3, 1.0);
     float AB = max(lutC.x + lutC.y, 1e-4);
     e.coatSpecMS = 1.0 + f0 * ((1.0 - Ed) / Ed);
-    float EcD = saturate(Ed * (f0 * lutC.x + lutC.y) / AB * e.coatSpecMS);
+    float EcD = saturate(Ed * (f0 * lutC.x + lutC.y) / AB * e.coatSpecMS * directScale);   // DH-2052
     e.coatEnvAlbedo = saturate(layeredEnvSpecular(float3(f0), lutC.xy).x);
     float3 t = mix(float3(1.0), tint, e.coatWeight);
     e.underCoatDirect = (1.0 - e.coatWeight * EcD) * t;
@@ -706,6 +729,7 @@ static inline float layeredCoatDirect(float3 N, float3 V, float3 L, LayeredEnerg
     float rk = e.coatRoughness + 1.0, k = rk * rk / 8.0;
     float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
     float F = e.coatF0 + (1.0 - e.coatF0) * pow(1.0 - VdotH, 5.0);
+    if (e.exactFresnel) F = saturate(F * illumiExactOverSchlick(VdotH, e.coatF0));   // DH-2052
     if (e.exactSmith)
         return turned * e.coatWeight * e.coatSpecMS * D * F * smithVisibilityExact(NdotV, NdotL, e.coatRoughness);
     return turned * e.coatWeight * e.coatSpecMS * (D * G * F) / (4.0 * NdotV * NdotL);

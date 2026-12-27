@@ -143,6 +143,7 @@ final class IlluminatoramaAOAccumulator {
                 dispatch: (MTLComputeCommandEncoder, MTLComputePipelineState, Int, Int) -> Void,
                 depth: MTLTexture, rawAO: MTLTexture,
                 tlas: MTLAccelerationStructure,
+                declare: (MTLComputeCommandEncoder) -> Void,
                 key newKey: Key,
                 shapeChanged: Bool,
                 rays: Int,
@@ -169,6 +170,9 @@ final class IlluminatoramaAOAccumulator {
             enc.setTexture(depth, index: 0)
             enc.setTexture(rawAO, index: 1)
             enc.setAccelerationStructure(tlas, bufferIndex: 0)
+            // The per-mesh structures the TLAS points at: undeclared, Metal neither keeps them in memory nor waits for
+            // their build, and the trace could hang the GPU until macOS aborted the frame (an export after another house).
+            declare(enc)
             enc.setBytes(&u, length: MemoryLayout<RTAOv2Uniforms>.stride, index: 1)
             dispatch(enc, rtao, newKey.halfWidth, newKey.halfHeight)
             enc.endEncoding()

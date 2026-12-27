@@ -138,6 +138,7 @@ extension IlluminatoramaRenderer {
     /// enabled (env-gated; #60 task 4 / #6), else a plain encoder. The `label`
     /// keys the per-pass breakdown.
     func timedComputeEncoder(_ cb: MTLCommandBuffer, _ label: String) -> MTLComputeCommandEncoder? {
+        IlluminatoramaGPUBreadcrumbs.mark(cb, label)
         if let pd = gbs.passTimer.descriptor(label: label) {
             return cb.makeComputeCommandEncoder(descriptor: pd)
         }
@@ -158,7 +159,8 @@ extension IlluminatoramaRenderer {
     func timedRenderEncoder(_ cb: MTLCommandBuffer,
                                     _ pass: MTLRenderPassDescriptor,
                                     _ label: String) -> MTLRenderCommandEncoder? {
-        cb.makeRenderCommandEncoder(descriptor: gbs.passTimer.attach(to: pass, label: label))
+        IlluminatoramaGPUBreadcrumbs.mark(cb, label)
+        return cb.makeRenderCommandEncoder(descriptor: gbs.passTimer.attach(to: pass, label: label))
     }
 
     func encodeLightingPass(_ cb: MTLCommandBuffer) {
@@ -248,6 +250,7 @@ extension IlluminatoramaRenderer {
         // this frame, the extra binding is simply unread).
         if rtSunShadowLightingActive, let tlas = rts.rtTLAS {
             enc.setAccelerationStructure(tlas, bufferIndex: 8)
+            rts.declareTraceResources(enc, curves: true)
         }
         if let rate, let variants = lightingShadingRatePipelines() {
             // Same bindings; the tile map at texture(24). Coarse quads first (a thread per quad),

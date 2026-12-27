@@ -250,6 +250,9 @@ final class LightingKnobs {
     /// Daydream DH-2061 — `kFrameFlagExactSmith`: a direct highlight's masking is the exact Smith term instead of the
     /// real-time remap (r + 1)²/8, which halves a highlight seen at 22°. Default off.
     var exactSmithDirect: Bool = false
+    /// Daydream DH-2052 — `kFrameFlagExactFresnel`: a direct highlight on a non-metal follows the exact Fresnel equations
+    /// instead of Schlick's fit, which is up to 23 % low between 40° and 65°. Default off.
+    var exactFresnelDirect: Bool = false
     /// Daydream DH-2068 — `kFrameFlagSunThroughPanes`: the sun on what the camera sees is dimmed by the panes of the
     /// aperture area lights it came through (`apertureOpacity`). Default off.
     var sunThroughPanes: Bool = false

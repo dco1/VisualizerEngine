@@ -53,6 +53,8 @@ extension IlluminatoramaRenderer {
     public var sunThroughPanes: Bool { get { kLighting.sunThroughPanes } set { kLighting.sunThroughPanes = newValue } }
     /// See `IlluminatoramaLightingKnobs.exactSmithDirect` (Daydream DH-2061).
     public var exactSmithDirect: Bool { get { kLighting.exactSmithDirect } set { kLighting.exactSmithDirect = newValue } }
+    /// See `IlluminatoramaLightingKnobs.exactFresnelDirect` (Daydream DH-2052).
+    public var exactFresnelDirect: Bool { get { kLighting.exactFresnelDirect } set { kLighting.exactFresnelDirect = newValue } }
     public var ggxRelativeGuardEnabled: Bool { get { kLighting.ggxRelativeGuardEnabled } set { kLighting.ggxRelativeGuardEnabled = newValue } _modify { yield &kLighting.ggxRelativeGuardEnabled } }
     public var spotOpeningDiscEnabled: Bool { get { kLighting.spotOpeningDiscEnabled } set { kLighting.spotOpeningDiscEnabled = newValue } _modify { yield &kLighting.spotOpeningDiscEnabled } }
     public var lightScreenCullEnabled: Bool { get { kLighting.lightScreenCullEnabled } set { kLighting.lightScreenCullEnabled = newValue } _modify { yield &kLighting.lightScreenCullEnabled } }

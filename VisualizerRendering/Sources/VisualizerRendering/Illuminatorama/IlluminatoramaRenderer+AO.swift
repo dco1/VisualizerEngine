@@ -60,6 +60,7 @@ extension IlluminatoramaRenderer {
             enc.setTexture(gbs.gbufferNormalRgh, index: 1)
             enc.setTexture(aos.aoTexture, index: 2)
             enc.setAccelerationStructure(tlas, bufferIndex: 0)
+            rts.declareTraceResources(enc, curves: true)
             let fu = frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self)
             var u = RTAOUniforms(invViewProjection: fu.invViewProjection,
                                  radius: max(0.02, rtaoRadius),
@@ -131,6 +132,7 @@ extension IlluminatoramaRenderer {
                                  encoder: { [unowned self] label in self.timedComputeEncoder(cb, label) },
                                  dispatch: { [unowned self] enc, p, w, h in self.dispatch(enc, pipeline: p, width: w, height: h) },
                                  depth: gbs.depthTexture, rawAO: aos.aoTexture, tlas: tlas,
+                                 declare: { [unowned self] enc in self.rts.declareTraceResources(enc, curves: true) },
                                  key: key, shapeChanged: gbs.instanceShapeStableFrames == 0,
                                  rays: rays, intensity: intensity,
                                  uniforms: u, invProjection: fu.invProjection,
