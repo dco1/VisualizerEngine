@@ -208,7 +208,7 @@ struct RTInstUniforms {
     uint  cacheBuildStrideLog;
     uint  leafFacesViewer;   // DH-2050 — 1 ⇒ a leaf shades with the face the viewer sees
     float reflNoiseTarget;   // DH-2072 — > 0 ⇒ noisy blocks trace up to `kReflAdaptiveMaxRays` reflection rays
-    uint  _padLeaf2;
+    uint  pathPrimaryLobe;   // DH-2076 — 1 ⇒ a rough matte primary weighs each path by its own direction (`pathPrimaryEON`)
 };
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
@@ -1387,7 +1387,35 @@ static inline PathCtx pathCtx(constant RTInstUniforms& u, SecondaryShadeParams p
     return c;
 }
 
+/// Daydream DH-2076 — the primary's rough matte lobe (EON), per path. The pixel multiplies its gathered light by the lobe's
+/// AVERAGE over all directions (`illumiEONAlbedoRatio`), exact only where light arrives evenly; lit mostly from one side (a
+/// chair beside a sun patch) a rough cloth came out up to 20 % too bright against Cycles. Each path's first direction
+/// now carries the lobe's own value over that average. 0 ⇒ Lambert, or the lever off: exactly 1. A cloth's FUZZ is lit by the
+/// same paths (`sheenGI`) and keeps its own weight: under the matte ratio a rug seen toward the window lost its fuzz (25 % too
+/// dark). One word — √albedo 5:6:5, roughness 8, fuzz 8 — so the megakernel and the wavefront lane read the same numbers.
+static inline uint pathPrimaryPack(constant RTInstUniforms& u, float3 albedo, float diffuseRoughness, float emissionAlpha, float muO) {
+    if (u.pathPrimaryLobe == 0u || (u.pathFlags & kPathFlagDiffuseRoughness) == 0u || !(diffuseRoughness > 0.0)) return 0u;
+    float fuzz = (u.reflSampling & 4u) != 0u && emissionAlpha < -0.001
+               ? (-emissionAlpha - floor(-emissionAlpha + 1e-3f)) * clothSheenEnvAlbedo(muO) : 0.0;
+    uint3 a = uint3(round(sqrt(saturate(albedo)) * float3(31.0, 63.0, 31.0)));
+    return a.x | (a.y << 5u) | (a.z << 11u) | (max(uint(round(min(diffuseRoughness, 1.0) * 255.0)), 1u) << 16u)
+         | (uint(round(saturate(fuzz) * 255.0)) << 24u);
+}
+static inline float3 pathPrimaryEON(constant RTInstUniforms& u, uint packed, float3 N, float3 P, float3 wi) {
+    if (packed == 0u) return float3(1.0);
+    float3 A = float3(packed & 31u, (packed >> 5u) & 63u, (packed >> 11u) & 31u) / float3(31.0, 63.0, 31.0);
+    A *= A;
+    float r = float((packed >> 16u) & 255u) / 255.0, fuzz = float(packed >> 24u) / 255.0;
+    float3 V = normalize(u.cameraWorldPos - P);
+    float mo = saturate(dot(N, V));
+    float3 lobe = illumiEONLambertRatio(A, r, saturate(dot(N, wi)), mo, dot(wi, V)), mean = illumiEONAlbedoRatio(A, r, mo);
+    if (fuzz <= 0.0) return lobe / max(mean, float3(1e-3));
+    float3 f = clothSheenTint(A, (u.pathFlags & kPathFlagDyedSheen) != 0u) * fuzz;
+    return (A * lobe + f) / max(A * mean + f, float3(1e-4));
+}
+
 struct PathState {
+    uint   prim;        // DH-2076 — `pathPrimaryPack` of the surface the camera sees
     float3 L, T, P, N;
     uint   layerBits;   // the vertex's light layers (the local-light / room mask)
     uint   v;           // the vertex being walked (0 = the primary)
@@ -1409,7 +1437,8 @@ struct PathState {
     float3 dir; float pdfSpec; float wSum;
 };
 
-static inline void pathInit(thread PathState& s, float3 P0, float3 N0, uint primaryLayerBits) {
+static inline void pathInit(thread PathState& s, float3 P0, float3 N0, uint primaryLayerBits, uint prim) {
+    s.prim = prim;
     s.L = float3(0.0); s.T = float3(1.0);
     s.P = P0; s.N = N0;
     s.layerBits = primaryLayerBits;
@@ -1518,6 +1547,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
     // a scene with more apertures than the cache re-evaluates for the pick.
     float wCache[kPathPortalCache];
     float wSum = 0.0;
+    float3 primNEE = float3(1.0);
     if ((u.pathFlags & kPathFlagDebugNoApertures) == 0u)
     for (uint i = 0u; i < portalCount; ++i) {
         float w = pathPortalWeightAt(sec.areaLights[i], P, N, layerBits, c.lightSampling);
@@ -1544,6 +1574,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
             float dist = length(toX);
             float3 d = toX / max(dist, 1e-6);
             float cosR = dot(N, d);
+            if (v == 0u) primNEE = pathPrimaryEON(u, s.prim, N, P, d);
             float3 nL = cross(al.ex, al.ey);
             float area4 = 4.0 * length(nL);                     // |2ex × 2ey|
             float cosL = abs(dot(normalize(nL), d));
@@ -1582,6 +1613,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
         }
     }
     if (s.bruteV) Lv = Lv * s.bruteWdA + LvBrute;   // instrument: sun/lamps the diffuse share only
+    if (v == 0u) Lv *= primNEE;                     // DH-2076 — at the primary, `Lv` is the window aperture alone
     float3 Tw = s.st.on ? s.Tnee : s.T;             // DH-1363 inc. 2b — the stack's NEE rides the arriving throughput
     s.L += Tw * Lv;
     if (Defer) {
@@ -1601,6 +1633,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
         s.T *= s.bruteWdA + M_PI_F * (pathGlossyEval(s.lobe, dir, pd0) + pathGlossyEval(s.lobeC, dir, pd1));
     } else if (!s.specV) {
         dir = illumiCosineHemisphereAxisSafe(N, bq);
+        if (v == 0u) s.T *= pathPrimaryEON(u, s.prim, N, P, dir);
     } else {
         float3 w = pathGlossySample(s.lobe, bq, dir, pdfSpec);
         if (pdfSpec <= 0.0 || all(w <= 0.0)) return false;     // reflected below the horizon: no light
@@ -1918,7 +1951,8 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                                              // The rest is `indirect`. Written only in the AOV variant.
                                              thread float3& LenvOut,
                                              // DH-1879 — the first continuation, pre-traced (trace-first variant); null ⇒ trace it here.
-                                             const device RTPreHit* preHit)
+                                             const device RTPreHit* preHit,
+                                             uint prim)   // DH-2076 — `pathPrimaryPack`
 {
     uint portalCount = uint(max(0.0, u.interiorRoomGainMeta.y));
     float3 Lenv = float3(0.0);
@@ -2055,6 +2089,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         // a scene with more apertures than the cache re-evaluates for the pick.
         float wCache[kPathPortalCache];
         float wSum = 0.0;
+        float3 primNEE = float3(1.0);
         if ((u.pathFlags & kPathFlagDebugNoApertures) == 0u)
         for (uint i = 0u; i < portalCount; ++i) {
             float w = pathPortalWeightAt(sec.areaLights[i], P, N, layerBits, lightSampling);
@@ -2078,6 +2113,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 float dist = length(toX);
                 float3 d = toX / max(dist, 1e-6);
                 float cosR = dot(N, d);
+                if (v == 0u) primNEE = pathPrimaryEON(u, prim, N, P, d);
                 float3 nL = cross(al.ex, al.ey);
                 float area4 = 4.0 * length(nL);                     // |2ex × 2ey|
                 float cosL = abs(dot(normalize(nL), d));
@@ -2116,6 +2152,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             }
         }
         if (bruteV) Lv = Lv * bruteWdA + LvBrute;   // instrument: sun/lamps the diffuse share only
+        if (v == 0u) Lv *= primNEE;                 // DH-2076
         L += (st.on ? Tnee : T) * Lv;               // DH-1363 inc. 2b — the stack's NEE rides the arriving throughput
         if (kRTAOVEnabled && v == 0u) Lenv += (st.on ? Tnee : T) * Lv;   // DH-1304 — at the primary, `Lv` is the window aperture alone
         if (v == maxB) break;
@@ -2130,6 +2167,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             T *= bruteWdA + M_PI_F * (pathGlossyEval(lobe, dir, pd0) + pathGlossyEval(lobeC, dir, pd1));
         } else if (!specV) {
             dir = illumiCosineHemisphereAxisSafe(N, bq);
+            if (v == 0u) T *= pathPrimaryEON(u, prim, N, P, dir);
         } else {
             float3 w = pathGlossySample(lobe, bq, dir, pdfSpec);
             if (pdfSpec <= 0.0 || all(w <= 0.0)) break;     // reflected below the horizon: no light
@@ -2736,7 +2774,8 @@ kernel void illumi_rt_lighting_tlas(
                                                     sIdx, gid, u, sec,
                                                     secFull, skyEquirect, irrCube, albedoAtlas, seed, rcKeys, rcData,
                                                     dfgLUT, envPart,
-                                                    kRTTraceFirst ? preHits + ((gid.y * u.width + gid.x) * u.giRays + g) : nullptr);
+                                                    kRTTraceFirst ? preHits + ((gid.y * u.width + gid.x) * u.giRays + g) : nullptr,
+                                                    leaf2 ? 0u : pathPrimaryPack(u, albedo, diffRoughRT, float(gEmission.read(gid).a), NdotVrt));
                 if (leaf2) { Lg *= farS ? leafFarW : float3(2.0); envPart *= farS ? leafFarW : float3(2.0); }
                 indirect += Lg;
                 if (kRTAOVEnabled) indirectEnv += envPart;
@@ -3316,7 +3355,7 @@ kernel void illumi_rt_lighting_tlas(
                     cacheIrr += illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits,
                                                         (u.giProgressiveIndex * baseRays * lobes + (extraRay == 0u ? i : i % lobes)) * gathers + g,
                                                         gid + uint2(7919u, 3571u) + extraRay * uint2(1013u, 6197u), u, sec, secFull, skyEquirect, irrCube,
-                                                        albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr)
+                                                        albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr, 0u)
                               + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
                 }
                 cacheIrr /= float(gathers);
@@ -3597,7 +3636,7 @@ struct PathWF {
     packed_float3 P;       float wSum;
     packed_float3 N;       uint  seed;
     packed_float3 pick;    uint  leaf2;    // DH-2049 — a two-faced leaf pixel: this path walks point sampleIndex / 2 of its face
-    packed_float3 dir;     float pad1;
+    packed_float3 dir;     uint  prim;     // DH-2076 — `pathPrimaryPack`
     packed_float3 stWdA;   float pad2;
     packed_float3 pendSun; float pad3;    // the opened vertex's sun NEE, × throughput, if its ray is unblocked
     packed_float3 pendLoc; float pad4;    // …and its picked local light's
@@ -3640,7 +3679,7 @@ static inline PathState wfUnpack(const device PathWF& w, uint flags) {
     s.Lenv = float3(0.0);
     s.rcN = (flags >> kWFRcNShift) & 3u;
     for (uint k = 0u; k < kRCMaxVerts; ++k) { s.rcSlot[k] = w.rcSlot[k]; s.rcT[k] = float3(w.rcT[k]); s.rcL[k] = float3(w.rcL[k]); }
-    s.dir = float3(w.dir); s.pdfSpec = w.pdfSpec; s.wSum = w.wSum;
+    s.dir = float3(w.dir); s.pdfSpec = w.pdfSpec; s.wSum = w.wSum; s.prim = w.prim;
     return s;
 }
 
@@ -3654,7 +3693,7 @@ static inline void wfPack(device PathWF& w, thread const PathState& s, uint flag
     w.P = s.P; w.wSum = s.wSum;
     w.N = s.N; w.seed = seed;
     w.pick = s.pick;
-    w.dir = s.dir;
+    w.dir = s.dir; w.prim = s.prim;
     w.stWdA = s.st.WdA;
     w.pendSun = pendSun; w.pendLoc = pendLoc;
     for (uint k = 0u; k < kRCMaxVerts; ++k) { w.rcSlot[k] = s.rcSlot[k]; w.rcT[k] = s.rcT[k]; w.rcL[k] = s.rcL[k]; }
@@ -3674,6 +3713,8 @@ static inline uint wfAppend(device atomic_uint* counter, uint n) {
 kernel void illumi_path_wf_init(
     texture2d<float, access::read>  gDepth     [[texture(0)]],
     texture2d<half,  access::read>  gNormalRgh [[texture(1)]],
+    texture2d<half,  access::read>  gAlbedoMet [[texture(2)]],
+    texture2d<half,  access::read>  gEmission  [[texture(3)]],
     instance_acceleration_structure accel      [[buffer(0)]],
     const device RTInstanceData*    insts      [[buffer(1)]],
     constant RTInstUniforms&        u          [[buffer(3)]],
@@ -3730,9 +3771,12 @@ kernel void illumi_path_wf_init(
     float3 P0 = PofsK - N * max(u.rayTMin, 1e-3);
     const bool leaf2 = leafFarFaceTraced(float(gNormalRgh.read(gid).a), u.leafFarRatio);   // DH-2049
     uint seed0 = pcgHash((gid.x + gid.y * u.width + u.frameSeed * 9781u) ^ 0x50415448u);
+    half4 am = u.pathPrimaryLobe != 0u ? gAlbedoMet.read(gid) : half4(0.0h);
+    uint prim = leaf2 ? 0u : pathPrimaryPack(u, float3(am.rgb), illumiUnpackDiffuseRoughness(am.a),
+                                              am.a < 0.0h ? float(gEmission.read(gid).a) : 0.0, saturate(dot(N, normalize(u.cameraWorldPos - P))));
     for (uint g = 0u; g < u.giRays; ++g) {
         PathState s;
-        pathInit(s, P0, leaf2 && leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid) ? -N : N, primaryLayer);
+        pathInit(s, P0, leaf2 && leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid) ? -N : N, primaryLayer, prim);
         state[base + g].leaf2 = leaf2 ? 1u : 0u;
         wfPack(state[base + g], s, kWFAlive | kWFFresh, pcgHash(seed0 + g), float3(0.0), float3(0.0));
     }

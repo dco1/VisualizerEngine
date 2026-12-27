@@ -293,7 +293,7 @@ extension IlluminatoramaRenderer {
         /// DH-2050 — `leafFacesViewer`.
         var leafFacesViewer: UInt32 = 0
         /// DH-2072 — `reflNoiseTarget`.
-        var reflNoiseTarget: Float = 0, padLeaf2: UInt32 = 0
+        var reflNoiseTarget: Float = 0, pathPrimaryLobe: UInt32 = 0   // DH-2076
 
         mutating func setInteriorRoomGains(_ gains: [Float], enabled: Bool) {
             let p = InteriorRoomGains.pack(gains, enabled: enabled)

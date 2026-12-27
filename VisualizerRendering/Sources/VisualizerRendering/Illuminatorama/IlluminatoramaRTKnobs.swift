@@ -443,6 +443,9 @@ final class RTKnobs {
     /// Daydream DH-2052 — traced reflections off a non-metal are weighted by the exact Fresnel equations, and a coat's
     /// weight is how much of the surface it covers. Off = Schlick's fit and a blended index.
     var rtReflExactFresnel: Bool = false
+    /// Daydream DH-2076 — path lane: light on a rough matte surface is weighed by the direction it came from, not by the
+    /// lobe's average over every direction. Off by default (byte-identical).
+    var rtPathPrimaryRoughLobe: Bool = false
     /// Daydream DH-2053 — a bump never reflects the view into the surface it is on (`reflNormalClearingSurface`).
     var rtReflClearsSurface: Bool = false
     /// Daydream DH-2056 — a traced reflection (the glass pass's too) holds a radiance-cache cell to 1.5x the brightest of
