@@ -113,6 +113,7 @@ extension IlluminatoramaRenderer {
     public var rtSheenTracedLight: Bool { get { kRT.rtSheenTracedLight } set { kRT.rtSheenTracedLight = newValue } _modify { yield &kRT.rtSheenTracedLight } }
     public var rtReflThinCoatReadsCache: Bool { get { kRT.rtReflThinCoatReadsCache } set { kRT.rtReflThinCoatReadsCache = newValue } _modify { yield &kRT.rtReflThinCoatReadsCache } }
     /// Daydream DH-2053.
+    public var rtRadianceCacheDespeckle: Bool { get { kRT.rtRadianceCacheDespeckle } set { kRT.rtRadianceCacheDespeckle = newValue } _modify { yield &kRT.rtRadianceCacheDespeckle } }
     public var rtReflClearsSurface: Bool { get { kRT.rtReflClearsSurface } set { kRT.rtReflClearsSurface = newValue } _modify { yield &kRT.rtReflClearsSurface } }
     /// Daydream DH-2052.
     public var rtReflExactFresnel: Bool { get { kRT.rtReflExactFresnel } set { kRT.rtReflExactFresnel = newValue } _modify { yield &kRT.rtReflExactFresnel } }

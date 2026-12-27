@@ -129,7 +129,8 @@ struct GlassRTUniforms {
     // Daydream DH-1837 — > 0.5: an opaque hit that is the surface already visible at some pixel takes that
     // pixel of the pre-glass composite (`viewProjection` / `invViewProjection` + the scene depth find it).
     float  hitFromScreen;
-    float _nightPad2;
+    // Daydream DH-2056 — > 0.5: those cache reads go through `rcLeavingDespeckled`.
+    float  radCacheDespeckle;
     // ── Interior irradiance bands (mirror of FrameUniforms.interiorIrr*) ─────
     // The room seen THROUGH a pane must agree with the room beside it: without
     // these, the deferred pass fixes the lawn-green ceiling and the same ceiling
@@ -630,7 +631,9 @@ static float3 shadeOpaqueHit(thread intersector<triangle_data, instancing>& isec
     if (u.radCacheCell > 0.0 && all(secondaryEmission(iid, st.sec.insts) <= 0.0)) {
         float3 Lo;
         float2 jitter = float2(rnd(seed), rnd(seed));
-        if (rcLeaving(st.rcKeys, st.rcData, hitP, hitN, u.radCacheCell, jitter, Lo)) {
+        if (u.radCacheDespeckle > 0.5
+                ? rcLeavingDespeckled(st.rcKeys, st.rcData, hitP, hitN, u.radCacheCell, jitter, Lo)
+                : rcLeaving(st.rcKeys, st.rcData, hitP, hitN, u.radCacheCell, jitter, Lo)) {
             float3 mean = st.sec.insts[iid].albedoTriBase.xyz * secondaryPaint(h, st.sec);
             float3 detail = clamp(secondaryAlbedo(h, p, st.sec, albedoAtlas) / max(mean, 0.02), 0.25, 4.0);
             glassStat(st, kGlassStatHitFromCache);

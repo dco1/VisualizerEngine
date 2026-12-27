@@ -466,6 +466,7 @@ extension IlluminatoramaRenderer {
         u.interiorMask = (rtShade && glassHitInteriorFillEnabled) ? interiorLayerMask : 0
         u.radCacheCell = (rtShade && gls.radianceCacheRead && rts.rcKeysBuffer != nil && rts.rcDataBuffer != nil)
             ? rts.rcReadCell : 0
+        u.radCacheDespeckle = rtRadianceCacheDespeckle ? 1 : 0   // DH-2056
         u.interiorIBLUp = max(0, interiorIBLUp)
         u.interiorIBLSide = max(0, interiorIBLSide)
         u.interiorAmbient = max(0, interiorAmbient)

@@ -3242,7 +3242,9 @@ kernel void illumi_rt_lighting_tlas(
                     cached = got[0] && got[1] && max(la, lb) <= kReflThinCoatOutlier * min(la, lb);
                     if (cached) Lo = 0.5 * (pair[0] + pair[1]);
                 } else {
-                    cached = rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo);
+                    cached = (u.reflSampling & 128u) != 0u   // DH-2056
+                        ? rcLeavingDespeckled(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo)
+                        : rcLeaving(rcKeys, rcData, h.P, h.N, -u.radCacheCell, jitter, Lo);
                 }
                 if (cached) {
                     float3 mean = insts[res.instance_id].albedoTriBase.xyz * secondaryPaint(h, sec);

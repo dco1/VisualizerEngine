@@ -195,7 +195,8 @@ struct IlluminatoramaGlassRTUniforms {
     var radCacheCell: Float = 0
     /// DH-1837 — 1 ⇒ an opaque hit that is the surface visible at some pixel takes that pixel of the pre-glass composite.
     var hitFromScreen: Float = 0
-    var _nightPad2: Float = 0
+    /// DH-2056 — 1 ⇒ a cache cell far brighter than all its neighbours is held to them.
+    var radCacheDespeckle: Float = 0
     // Interior irradiance bands — mirror of the Metal GlassRTUniforms tail.
     var interiorIrrUp: SIMD4<Float> = .zero
     var interiorIrrSide: SIMD4<Float> = .zero

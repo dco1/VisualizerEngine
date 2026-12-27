@@ -437,6 +437,9 @@ final class RTKnobs {
     var rtReflExactFresnel: Bool = false
     /// Daydream DH-2053 — a bump never reflects the view into the surface it is on (`reflNormalClearingSurface`).
     var rtReflClearsSurface: Bool = false
+    /// Daydream DH-2056 — a traced reflection (the glass pass's too) holds a radiance-cache cell to 1.5x the brightest of
+    /// the four around it: a cell spoiled by one freak path showed as a white speck in a picture's glass. Default false.
+    var rtRadianceCacheDespeckle: Bool = false
     /// Daydream DH-2020 — a surface seen in a traced reflection shows the sun's highlight (path lane only). Off by default.
     var rtReflHitSunGloss: Bool = false
     /// Daydream DH-2007 — a cloth's sheen takes the traced / grid bounce where that replaces the host's room fill,
