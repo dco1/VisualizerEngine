@@ -37,6 +37,9 @@ final class SpecDenoiseState {
     var auxA: MTLTexture!, auxB: MTLTexture!          // (m1, m2, count, viewZ) ping-pong, rgba32Float
     var varT: MTLTexture!, varA: MTLTexture!, varB: MTLTexture!
     var atrousA: MTLTexture!, atrousB: MTLTexture!
+    var noise: MTLTexture?                             // DH-2072 — r32Float, one texel per 8x8 block
+    var noiseFrames = 0                                // frames in its running mean (0 ⇒ not valid)
+    var noisePipeline: MTLComputePipelineState?
     var standIn: MTLTexture!                           // 1×1 stand-in for the history a still does not keep
     var lastStill = false
     var toggle = false
@@ -104,6 +107,7 @@ extension IlluminatoramaRenderer {
             s.raw = raw; s.fres = fr; s.colorA = ca; s.colorB = nil; s.auxA = nil; s.auxB = nil
             s.varT = vt; s.varA = va; s.varB = vb; s.atrousA = aa; s.atrousB = ab
             s.width = width; s.height = height; s.needsFirstFrame = true
+            s.noise = nil; s.noiseFrames = 0
         }
         // The temporal history (a second colour buffer + the moments) exists only where there IS a history: a
         // frozen still averages its frames in the colour resolve and keeps none, which at the export's
@@ -173,6 +177,7 @@ extension IlluminatoramaRenderer {
             dispatch(enc, pipeline: tp, width: width, height: height)
             enc.endEncoding()
         }
+        encodeReflectionNoise(cb, frameWasFirst: s.needsFirstFrame)
         s.toggle.toggle()
         s.needsFirstFrame = false
 
@@ -206,5 +211,28 @@ extension IlluminatoramaRenderer {
             dispatch(enc, pipeline: cp, width: width, height: height)
             enc.endEncoding()
         }
+    }
+
+    /// Daydream DH-2072 — fold this frame's reflection noise into the per-block mean the next frame's rays are dealt by.
+    private func encodeReflectionNoise(_ cb: MTLCommandBuffer, frameWasFirst: Bool) {
+        let s = rts.spec
+        guard rtReflNoiseTarget > 0, taaStillAccumulation else { s.noiseFrames = 0; return }
+        if s.noise == nil {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: (width + 7) / 8, height: (height + 7) / 8, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]; d.storageMode = .private
+            s.noise = device.makeTexture(descriptor: d); s.noise?.label = "Illuminatorama.spec.noise"; s.noiseFrames = 0
+        }
+        if s.noisePipeline == nil { s.noisePipeline = engine.pipelineCache.pipelineState(name: "illumi_spec_noise", device: device) }
+        if frameWasFirst { s.noiseFrames = 0 }
+        guard let noise = s.noise, let p = s.noisePipeline, let enc = timedComputeEncoder(cb, "spec.noise") else { s.noiseFrames = 0; return }
+        var u = (rtReflNoiseTarget, UInt32(s.noiseFrames), UInt32(max(1, rtReflRays)), UInt32(0))
+        enc.label = "Illuminatorama.spec.noise"
+        enc.setComputePipelineState(p)
+        enc.setTexture(s.varT, index: 0); enc.setTexture(s.fres, index: 1); enc.setTexture(s.raw, index: 2)
+        enc.setTexture(pfx.hdrCompositeTexture, index: 3); enc.setTexture(noise, index: 4)
+        enc.setBytes(&u, length: 16, index: 0)
+        dispatch(enc, pipeline: p, width: noise.width, height: noise.height)
+        enc.endEncoding()
+        s.noiseFrames += 1
     }
 }

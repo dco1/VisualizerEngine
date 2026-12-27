@@ -97,6 +97,7 @@ extension IlluminatoramaRenderer {
         u.layerInstanceCount = UInt32(instances.count)                       // DH-1300
         let specDenoiseOn = prepareSpecularDenoise()                         // DH-0539
         u.specDenoise = specDenoiseOn ? 1 : 0
+        u.reflNoiseTarget = specDenoiseOn && rts.spec.noiseFrames > 0 && taaStillAccumulation ? rtReflNoiseTarget : 0   // DH-2072
         u.pathGlossyLampMinRoughness = pathOn ? max(0, rtPathGlossyLampMinRoughness) : 0
         // DH-1293 — the lamps' near-field levers (0 ⇒ the shipped point-source law).
         u.pathLampMinDist = pathOn ? rtPathLampMinDistance : 0
@@ -347,6 +348,7 @@ extension IlluminatoramaRenderer {
         bindHitSunCascadeCull(enc)                         // DH-1588 — texture 17, buffers 27–28
         enc.setTexture(specDenoiseOn ? rts.spec.raw : rts.rtDiffuseTexture, index: 15)   // DH-0539 — the reflection's own target (a stand-in when off)
         enc.setTexture(specDenoiseOn ? rts.spec.fres : rts.rtDiffuseTexture, index: 16)
+        enc.setTexture(rts.spec.noise ?? specIBLDummyTexture, index: 20)   // DH-2072
         // DH-0653 hit/miss counters (buffer 19). Dummy = instData, never added to while
         // `surfStatsEnabled` is 0.
         enc.setBuffer(hitStats ?? instData, offset: 0, index: 19)

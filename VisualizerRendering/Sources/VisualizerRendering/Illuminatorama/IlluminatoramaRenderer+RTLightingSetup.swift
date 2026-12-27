@@ -291,7 +291,9 @@ extension IlluminatoramaRenderer {
         /// DH-2049 — `leafFarRatio`; DH-1326 — `cacheBuildStrideLog` (Metal twins appended last, padded to 16).
         var leafFarRatio: Float = 0, cacheBuildStrideLog: UInt32 = 0
         /// DH-2050 — `leafFacesViewer`.
-        var leafFacesViewer: UInt32 = 0, padLeaf1: UInt32 = 0, padLeaf2: UInt32 = 0
+        var leafFacesViewer: UInt32 = 0
+        /// DH-2072 — `reflNoiseTarget`.
+        var reflNoiseTarget: Float = 0, padLeaf2: UInt32 = 0
 
         mutating func setInteriorRoomGains(_ gains: [Float], enabled: Bool) {
             let p = InteriorRoomGains.pack(gains, enabled: enabled)

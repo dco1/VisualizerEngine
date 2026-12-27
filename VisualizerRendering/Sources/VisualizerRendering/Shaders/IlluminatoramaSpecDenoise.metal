@@ -28,6 +28,7 @@
 #include <metal_stdlib>
 #include "IlluminatoramaCommon.h"
 #include "IlluminatoramaDenoise.h"
+#include "IlluminatoramaSampling.h"
 using namespace metal;
 
 struct SpecDenoiseUniforms {
@@ -237,6 +238,39 @@ kernel void illumi_spec_atrous(
     if (wsum < 1e-6) { cOut.write(c0, gid); vOut.write(vIn.read(gid), gid); return; }
     cOut.write(half4(half3(sum / wsum), 1.0h), gid);
     vOut.write(half4(half(vsum / (wsum * wsum))), gid);
+}
+
+// ── the noise each 8x8 block's reflection still carries (Daydream DH-2072) ───────────────────────
+// Per-ray noise of the block over its brightness, averaged over the still's frames. The next frame's reflection rays are
+// dealt out by it (`illumiReflRaysForNoise`). `count` = frames already in the average (0 ⇒ start over).
+struct SpecNoiseUniforms { float target; uint count; uint baseRays; uint _pad; };
+kernel void illumi_spec_noise(
+    texture2d<half,  access::read>        vIn   [[texture(0)]],   // this frame's own variance (3x3), Fresnel divided out
+    texture2d<half,  access::read>        fres  [[texture(1)]],
+    texture2d<half,  access::read>        raw   [[texture(2)]],   // a = traced
+    texture2d<half,  access::read>        hdr   [[texture(3)]],
+    texture2d<float, access::read_write>  noise [[texture(4)]],
+    constant SpecNoiseUniforms&           u     [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= noise.get_width() || gid.y >= noise.get_height()) return;
+    const uint2 dim = uint2(hdr.get_width(), hdr.get_height());
+    float var = 0.0, lum = 0.0, n = 0.0;
+    for (uint j = 0u; j < 8u; ++j) for (uint i = 0u; i < 8u; ++i) {
+        uint2 p = gid * 8u + uint2(i, j);
+        if (p.x >= dim.x || p.y >= dim.y) continue;
+        n += 1.0; lum += max(specLum(float3(hdr.read(p).rgb)), 0.0);
+        if (raw.read(p).a <= 0.0h) continue;
+        const float f = specLum(float3(fres.read(p).rgb));
+        var += float(vIn.read(p).r) * f * f;
+    }
+    if (n < 1.0) { noise.write(float4(0.0), gid); return; }
+    const float prev = u.count == 0u ? 0.0 : noise.read(gid).r;
+    const float rays = float(u.count == 0u ? u.baseRays : max(u.baseRays, illumiReflRaysForNoise(prev, u.target)));
+    const float mean = max(lum / n, 1e-5);
+    const float now = var / n * rays / (mean * mean);           // per ray, relative, squared
+    const float blend = max(1.0 / float(u.count + 1u), 0.05);
+    noise.write(float4(sqrt(mix(prev * prev, now, blend))), gid);
 }
 
 // ── 3 · composite ────────────────────────────────────────────────────────────

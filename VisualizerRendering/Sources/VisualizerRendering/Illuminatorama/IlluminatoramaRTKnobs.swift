@@ -427,6 +427,9 @@ final class RTKnobs {
     var rtTracedReflectionSpecularOcclusion: Bool = true
     /// Glossy samples per pixel (1 = mirror-sharp; TAA denoises the rest).
     var rtReflRays: Int = 1
+    /// Daydream DH-2072 — in a frozen-camera still with the specular chain on, a block whose reflection is noisier than this
+    /// (per ray, relative to its brightness) traces up to 8 rays a frame. 0 = every pixel the same count (byte-identical).
+    var rtReflNoiseTarget: Float = 0
     /// Daydream DH-0952 — draw the reflection cone from the pixel's progressive Sobol stream (frame-contiguous,
     /// like the GI's) instead of an independent PCG draw per frame. Same cost; an averaged still converges faster.
     var rtReflProgressiveCone: Bool = false

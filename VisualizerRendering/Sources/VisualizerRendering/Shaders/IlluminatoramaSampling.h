@@ -86,6 +86,13 @@ static inline float2 illumiSobolOwen2DShuffled(uint index, uint seed) {
     return illumiSobolOwen2D(illumiOwenScramble(index, illumiPCG(seed ^ 0x5BD1E995u)), seed);
 }
 
+/// Daydream DH-2072 — how many reflection rays a pixel traces this frame, from the running relative noise of its 8x8 block
+/// (`illumi_spec_noise`): in proportion to the noise, which is where a ray buys most. 1 = as before.
+constant uint kReflAdaptiveMaxRays = 8u;
+static inline uint illumiReflRaysForNoise(float relNoise, float target) {
+    return target > 0.0 ? uint(clamp(round(relNoise / target), 1.0, float(kReflAdaptiveMaxRays))) : 1u;
+}
+
 /// A per-pixel scramble seed (not a linear function of the coordinates, so no lattice shows).
 static inline uint illumiPixelSeed(uint2 pixel, uint salt) {
     return illumiPCG(illumiPCG(pixel.x ^ (pixel.y << 16u)) ^ salt);

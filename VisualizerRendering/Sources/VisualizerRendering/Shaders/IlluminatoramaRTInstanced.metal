@@ -207,7 +207,8 @@ struct RTInstUniforms {
     // `kPathFlagDiffSkyLeftOut`: every export's build read a stride of 4 and filled its cache from a quarter of the paths.
     uint  cacheBuildStrideLog;
     uint  leafFacesViewer;   // DH-2050 — 1 ⇒ a leaf shades with the face the viewer sees
-    uint  _padLeaf1, _padLeaf2;
+    float reflNoiseTarget;   // DH-2072 — > 0 ⇒ noisy blocks trace up to `kReflAdaptiveMaxRays` reflection rays
+    uint  _padLeaf2;
 };
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
@@ -2463,6 +2464,7 @@ kernel void illumi_rt_lighting_tlas(
     // TLAS id below `u.layerInstanceCount`) indexes; read only under kPathFlagLayeredSpecular.
     texture2d<uint, access::read>         gMaterialLayer [[texture(14)]],
     texture2d<half, access::read>         gMaterialRT [[texture(19)]],   // DH-1961 — the coat's smooth normal (`illumiMaterialHasCoatNormal`)
+    texture2d<float, access::read>        reflNoise   [[texture(20)]],   // DH-2072 — read only when `u.reflNoiseTarget` > 0
     const device float4*                  layerInstances [[buffer(26)]],
     // Daydream DH-1588 — the sun cascades as a shadow PROOF at GI / reflection hits (`illumiSunCascadeProvesShadow`);
     // `cascadeCull.enabled` 0 ⇒ never read (the host binds a 1-slice stand-in), and the counters only under `audit`.
@@ -3005,7 +3007,11 @@ kernel void illumi_rt_lighting_tlas(
         // The shared `secondaryConeVisible` therefore changes NOTHING here today —
         // but if that clamp is ever lowered, this site is protected by the same
         // rule as glass instead of quietly going live.
-        uint rrays = max(1u, u.reflRays);
+        const uint baseRays = max(1u, u.reflRays);
+        uint rrays = baseRays;
+        // DH-2072 — one ray in many finds a small sunlit patch across a room, and a satin floor showed it as blotches. The
+        // count comes from EARLIER frames' noise, never this frame's samples, so each frame's mean stays unbiased.
+        if (u.reflNoiseTarget > 0.0) rrays = max(baseRays, illumiReflRaysForNoise(reflNoise.read(gid / 8u).r, u.reflNoiseTarget));
         // The glass path's OTHER half — "a cone worth tracing is a cone worth averaging" —
         // deliberately does NOT apply here, and the reason is the roughness floor above.
         // `secondaryConeSamples` returns 1 only when the cone is sub-pixel; the floor of 0.045
@@ -3081,8 +3087,11 @@ kernel void illumi_rt_lighting_tlas(
             float3 dir = Rr;
             if (secondaryConeVisible(rRough, kReflConeK)) {
                 // DH-0952 — the pixel's progressive Sobol stream
-                float2 cq = (u.reflSampling & 1u) != 0u ? illumiSobolOwen2DShuffled(reflIndex * rrays + i / lobes, reflSobolSeed)
-                                                        : float2(0.0);
+                // An extra ray walks a stream of its own: the base one must stay contiguous from frame to frame.
+                const uint rayN = i / lobes, extra = rayN < baseRays ? 0u : rayN - baseRays + 1u;
+                float2 cq = (u.reflSampling & 1u) == 0u ? float2(0.0)
+                    : extra == 0u ? illumiSobolOwen2DShuffled(reflIndex * baseRays + rayN, reflSobolSeed)
+                                  : illumiSobolOwen2DShuffled(reflIndex, reflSobolSeed ^ (extra * 0x9E3779B9u));
                 if ((u.reflSampling & 1u) == 0u) { cq.x = rnd(seed); cq.y = rnd(seed); }
                 if (reflGGX) {   // DH-2021
                     rw *= (grainA > 0.0 && !pickCoat) ? reflLobeSampleGrained(lobeBase, grainA, grainDir, cq, dir)
@@ -3301,11 +3310,12 @@ kernel void illumi_rt_lighting_tlas(
                 // DH-1965 — a sharp lobe that skipped the cache shows this hit's light as a PICTURE, one gather per
                 // pixel per frame and no filter after it: average `kReflSharpGathers` of them (mirror pixels only).
                 const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? kReflSharpGathers : 1u;
+                const uint extraRay = i / lobes < baseRays ? 0u : i / lobes - baseRays + 1u;   // DH-2072 — its own stream here too
                 cacheIrr = float3(0.0);
                 for (uint g = 0u; g < gathers; ++g) {
                     cacheIrr += illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits,
-                                                        (u.giProgressiveIndex * rrays * lobes + i) * gathers + g,
-                                                        gid + uint2(7919u, 3571u), u, sec, secFull, skyEquirect, irrCube,
+                                                        (u.giProgressiveIndex * baseRays * lobes + (extraRay == 0u ? i : i % lobes)) * gathers + g,
+                                                        gid + uint2(7919u, 3571u) + extraRay * uint2(1013u, 6197u), u, sec, secFull, skyEquirect, irrCube,
                                                         albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr)
                               + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
                 }

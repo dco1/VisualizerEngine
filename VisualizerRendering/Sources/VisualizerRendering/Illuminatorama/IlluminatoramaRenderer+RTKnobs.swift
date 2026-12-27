@@ -120,6 +120,8 @@ extension IlluminatoramaRenderer {
     public var rtReflGGXLobe: Bool { get { kRT.rtReflGGXLobe } set { kRT.rtReflGGXLobe = newValue } _modify { yield &kRT.rtReflGGXLobe } }
     /// Daydream DH-2020 — see `IlluminatoramaRTKnobs.rtReflHitSunGloss`.
     public var rtReflHitSunGloss: Bool { get { kRT.rtReflHitSunGloss } set { kRT.rtReflHitSunGloss = newValue } _modify { yield &kRT.rtReflHitSunGloss } }
+    /// Daydream DH-2072 — see `IlluminatoramaRTKnobs.rtReflNoiseTarget`.
+    public var rtReflNoiseTarget: Float { get { kRT.rtReflNoiseTarget } set { kRT.rtReflNoiseTarget = max(0, newValue) } _modify { yield &kRT.rtReflNoiseTarget } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }
     public var rtReflStillStride: Int { get { kRT.rtReflStillStride } set { kRT.rtReflStillStride = newValue } _modify { yield &kRT.rtReflStillStride } }
     public var rtReflStillStrideMaxFresnel: Float { get { kRT.rtReflStillStrideMaxFresnel } set { kRT.rtReflStillStrideMaxFresnel = newValue } _modify { yield &kRT.rtReflStillStrideMaxFresnel } }
