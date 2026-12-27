@@ -589,18 +589,22 @@ struct SecondaryHit {
 /// letterboxed source fills; (1,1) takes the hardware-repeat fast path, otherwise
 /// the letterboxed axis is tiled manually and half-texel inset so filtering never
 /// bleeds into the empty band.
+/// Always the FINEST level, said out loud (Daydream DH-2057): a fragment caller would otherwise take a level
+/// from derivatives across rays that landed on different surfaces, and the glass pass's fragment and compute
+/// halves disagreed over 12 % of a clear pane. A level picked from the ray's width was built and measured on
+/// four exports against Cycles: no change in error, grain, mottle or time.
 static inline float4 secondaryAtlasSample(texture2d_array<float, access::sample> atlas,
                                           sampler s, float2 uv, uint slice,
                                           const device float2* uvScale) {
     float2 sc = uvScale[slice];
-    if (sc.x >= 0.999f && sc.y >= 0.999f) { return atlas.sample(s, uv, slice); }
+    if (sc.x >= 0.999f && sc.y >= 0.999f) { return atlas.sample(s, uv, slice, level(0.0)); }
     float2 texSize = float2(atlas.get_width(), atlas.get_height());
     float2 halfTexel = 0.5f / texSize;
     float2 manual = clamp(fract(uv) * sc, halfTexel, sc - halfTexel);
     float2 st;
     st.x = (sc.x >= 0.999f) ? uv.x : manual.x;
     st.y = (sc.y >= 0.999f) ? uv.y : manual.y;
-    return atlas.sample(s, st, slice);
+    return atlas.sample(s, st, slice, level(0.0));
 }
 
 /// The hit triangle's painted (vertex) colour, white when unpainted (Daydream DH-2046).
