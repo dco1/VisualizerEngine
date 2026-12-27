@@ -326,6 +326,32 @@ static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, consta
     return f * u.sunColor * nl;
 }
 
+/// Daydream DH-2055 — a MATTE path vertex that sends back as much light as the real surface does. Without glossy vertices
+/// a bounce is Lambert × base colour, and what the varnish, the polish or the paint's own gloss reflects is lost: a dark
+/// polished floor returns 0.25 of the light, not its colour's 0.20, and a room lit by its floor came out dim. Returns the
+/// layered stack's total reflectance over the base colour (coat + gloss + the diffuse beneath, whose EON factor is
+/// `eon`), the glossy vertex's own layer weights, scattered evenly: right in amount, not in direction, and no new noise.
+#define kPathFlagMatteTotal (1u << 20)
+static inline float3 pathStackOverLambert(SecondaryHit h, float3 dir, float3 A, float3 eon, SecondaryScene sec,
+                                          texture2d<half, access::sample> dfgLUT) {
+    const float2 mr = secondaryMaterial(h.instanceID, sec.insts);
+    if (mr.x < 0.0) return eon;
+    constexpr sampler ls(filter::linear, address::clamp_to_edge);
+    const float NdotV = saturate(-dot(h.N, dir));
+    const MaterialLayers ml = illumiMaterialLayersAt(sec.layerInsts, h.instanceID, sec.layerCount);
+    const float2 cc = secondaryCoat(h.instanceID, sec.insts);
+    const float ccS = max(cc.x, 0.0);
+    const float3 F0 = mix(ccS > 0.0 ? illumiDielectricF0UnderCoat(ml, ccS) : illumiDielectricF0(ml), A, mr.x);
+    const float3 Es = saturate(layeredEnvSpecular(F0, float2(dfgLUT.sample(ls, float2(NdotV, max(0.045, mr.y))).xy)));
+    float Ec = 0.0; float3 under = float3(1.0);
+    if (ccS > 0.0) {
+        Ec = saturate(ccS * layeredEnvSpecular(float3(illumiCoatF0(ml)), float2(dfgLUT.sample(ls, float2(NdotV, max(0.045, cc.y))).xy)).x);
+        under = (1.0 - Ec) * mix(float3(1.0), illumiCoatColor(ml), saturate(ccS));
+    }
+    const float3 diff = under * (1.0 - mr.x) * (1.0 - Es) * illumiCoatDarkening(ml, A, ccS) * eon * A;
+    return min(diff + under * Es + Ec, 1.0) / max(A, 1e-3);
+}
+
 /// DH-1308 INSTRUMENT: an independent estimator of the same vertex BSDF — no lobe pick, no VNDF: a cosine
 /// continuation weighted by the WHOLE stack, Wd·A + π·(f_spec + f_coat). Its window (aperture) NEE is the whole
 /// stack too; its sun and lamp NEE keep only the diffuse share, so it is a valid cross-check only with those
@@ -1768,6 +1794,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
     if (!c.glossy && !thinT) {
         Alam = saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
         if (c.diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
+        if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT);
     }
     if (c.rcRead && !specNext && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * c.rcCell)) {
         uint sl = rcFind(rcKeys, rcKey(h.P, h.N, c.rcCell), false);
@@ -2276,6 +2303,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         if (!glossy && !thinT) {
             Alam = saturate(secondaryAlbedo(h, pFull, sec, albedoAtlas));
             if (diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
+            if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT);
         }
         if (rcRead && !specNext && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * rcCell)) {
             uint s = rcFind(rcKeys, rcKey(h.P, h.N, rcCell), false);

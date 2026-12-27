@@ -386,6 +386,12 @@ public final class IlluminatoramaRenderer {
     public var rtPathGlossyVertices: Bool = false {
         didSet { if rtPathGlossyVertices != oldValue { rts.rcNeedsClear = true } }   // the cache changes meaning
     }
+    /// Daydream DH-2055 — a matte path vertex returns the surface's TOTAL reflectance (coat, gloss and diffuse), not its
+    /// base colour alone, still scattered evenly. The cheap half of `rtPathGlossyVertices` (which overrides it): the
+    /// amount of light without its direction, and no added noise. Needs `dfgLUTEnabled`. Default false ⇒ unchanged.
+    public var rtPathMatteTotal: Bool = false {
+        didSet { if rtPathMatteTotal != oldValue { rts.rcNeedsClear = true } }
+    }
     /// Signack S5 (Daydream DH-1461 / DH-1361) — a path vertex on an instance with `thinTransmission`
     /// > 0 (and no clearcoat) is a THIN SHEET: with probability ∝ its transmittance the path crosses
     /// it (cosine about −N, τ from `IlluminatoramaLeafOptics.h` `thinSheetTransmittance`) and the

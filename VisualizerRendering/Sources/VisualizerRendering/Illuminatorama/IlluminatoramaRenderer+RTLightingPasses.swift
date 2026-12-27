@@ -82,6 +82,7 @@ extension IlluminatoramaRenderer {
             | (!pathOn && rtGIHitFill ? 1024 : 0)            // DH-1320 — `kPathFlagOneBounceHitFill`
             // DH-1308 — `kPathFlagGlossyVertices`: only with light sampling + the DFG LUT (the lobe's albedo).
             | (pathOn && rtPathGlossyVertices && rtPathLightSampling && dfgLUTEnabled ? 2048 : 0)
+            | (pathOn && rtPathMatteTotal && !rtPathGlossyVertices && dfgLUTEnabled ? 0x0010_0000 : 0)   // DH-2055 — `kPathFlagMatteTotal`
             | (pathOn && rtPathThinTransmission ? 32768 : 0)   // Signack S5 — `kPathFlagThinTransmission`
         u.pathFlags |= rtTLASAblationFlags & 0x0F00_0000   // DH-0952 instrument (`kRTAblate*`)
         u.pathFlags |= rtTracedReflectionSpecularOcclusion ? 0 : 0x1000_0000   // DH-1932 — `kPathFlagNoReflSpecOcclusion`
