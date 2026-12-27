@@ -67,6 +67,8 @@ extension IlluminatoramaRenderer {
     public var rtPathRadianceCacheBuildRays: Int { get { kRT.rtPathRadianceCacheBuildRays } set { kRT.rtPathRadianceCacheBuildRays = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildRays } }
     public var svgfStillLuminanceStop: Bool { get { kRT.svgfStillLuminanceStop } set { kRT.svgfStillLuminanceStop = newValue } _modify { yield &kRT.svgfStillLuminanceStop } }
     public var svgfStillGuideSigma: Float { get { kRT.svgfStillGuideSigma } set { kRT.svgfStillGuideSigma = max(0, newValue) } _modify { yield &kRT.svgfStillGuideSigma } }
+    /// Daydream DH-2082.
+    public var svgfStillDespeckle: Bool { get { kRT.svgfStillDespeckle } set { kRT.svgfStillDespeckle = newValue } _modify { yield &kRT.svgfStillDespeckle } }
     public var svgfStillGuideFloor: Float { get { kRT.svgfStillGuideFloor } set { kRT.svgfStillGuideFloor = max(0, newValue) } _modify { yield &kRT.svgfStillGuideFloor } }
     public var svgfStillVarianceGate: Float { get { kRT.svgfStillVarianceGate } set { kRT.svgfStillVarianceGate = newValue } _modify { yield &kRT.svgfStillVarianceGate } }
     public var rtReflectionsEnabled: Bool { get { kRT.rtReflectionsEnabled } set { kRT.rtReflectionsEnabled = newValue } _modify { yield &kRT.rtReflectionsEnabled } }

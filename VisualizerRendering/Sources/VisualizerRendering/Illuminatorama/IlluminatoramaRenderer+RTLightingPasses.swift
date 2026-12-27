@@ -605,6 +605,7 @@ extension IlluminatoramaRenderer {
             let guided = svgfStillGuideSigma > 0 && level >= 2 && !svgfStillLuminanceStop && rtGIStaticAccumulation   // DH-1415
             let flags: UInt32 = (giIrradianceMode && level == levels - 1 ? 1 : 0)
                 | (!svgfStillLuminanceStop && rtGIStaticAccumulation ? (guided ? 8 : 4) : 0)
+                | (svgfStillDespeckle && rtGIStaticAccumulation && level == levels - 1 ? 16 : 0)   // DH-2082
             var u = SVGFAtrousUniforms(width: W, height: H, stepSize: stepSize, flags: flags,
                                         sigmaL: guided ? svgfStillGuideSigma : svgfSigmaL, sigmaZ: svgfSigmaZ, sigmaN: svgfSigmaN,
                                         lumFloor: guided ? svgfStillGuideFloor : effectiveSVGFLumFloor,

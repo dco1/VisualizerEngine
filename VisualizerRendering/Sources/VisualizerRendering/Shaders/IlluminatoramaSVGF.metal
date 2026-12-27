@@ -254,6 +254,8 @@ struct SVGFAtrousUniforms {
     // Was `_pad0` — same 4 bytes.
     // Daydream DH-1415 — bit 3: the input was already smoothed by narrower levels, so its luminance shows where the
     // light really changes: stop there, against its own propagated noise. Same weight from both sides of a pair.
+    // Daydream DH-2082 — bit 4: a pixel the kernel found few like it (a thin rounded edge) is held to its second-brightest
+    // neighbour. Set on the last level only.
     // Daydream DH-1344 — bit 2: NO luminance edge-stop (`wLum = 1`; depth + normal stops kept).
     uint  flags;
     float sigmaL;  float sigmaZ;  float sigmaN;  float lumFloor;
@@ -381,6 +383,7 @@ kernel void illumi_svgf_atrous(
     float3 colorSum  = float3(0.0);
     float  varSum    = 0.0;
     float  weightSum = 0.0;
+    float  shapeSum  = 0.0;   // DH-2082: the depth and normal stops alone
 
     int step = int(u.stepSize);
     for (int j = -2; j <= 2; ++j) {
@@ -441,6 +444,7 @@ kernel void illumi_svgf_atrous(
             colorSum  += giN * w;
             varSum    += float(varIn.read(np).r) * (w * w);
             weightSum += w;
+            shapeSum  += hW * wDepth * wNorm;
         }
     }
 
@@ -451,6 +455,24 @@ kernel void illumi_svgf_atrous(
     }
 
     float3 filtered = max(float3(0.0), colorSum / weightSum);
+    if ((u.flags & 16u) != 0u) {
+        // DH-2082 — on a thin rounded edge every tap turns away or falls behind, so the pixel keeps its own few paths and a
+        // lucky one shows as a white speck. Second-brightest, not brightest: a lit line one pixel wide has two neighbours on it.
+        // The shape stops only: the variance gate also empties `weightSum`, on a wall that is simply clean.
+        const float alone = 1.0 - smoothstep(0.3, 0.6, shapeSum);   // a flat surface sums to about 1
+        if (alone > 0.0) {
+            float a = 0.0, b = 0.0;
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+                if (i == 0 && j == 0) continue;
+                uint2 q = uint2(clamp(int2(gid) + int2(i, j), int2(0), int2(int(u.width) - 1, int(u.height) - 1)));
+                float l = dot(float3(giIn.read(q).rgb), float3(0.2126, 0.7152, 0.0722));
+                if (l > a) { b = a; a = l; } else { b = max(b, l); }
+            }
+            const float lf = dot(filtered, float3(0.2126, 0.7152, 0.0722));
+            const float top = 1.15 * b;   // the form of a leaf or a fold is not a speck
+            if (lf > top) filtered *= mix(1.0, top / max(lf, 1e-8), alone);
+        }
+    }
     giOut.write(half4(half3(remodOut ? filtered * albedoC : filtered), 1.0h), gid);
     varOut.write(half4(half(varSum / (weightSum * weightSum))), gid);
 }

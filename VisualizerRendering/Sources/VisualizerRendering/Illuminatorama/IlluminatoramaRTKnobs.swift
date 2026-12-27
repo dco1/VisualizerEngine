@@ -360,6 +360,8 @@ final class RTKnobs {
     /// own level. 0 = off (byte-identical): soft contact shade then blurs over the filter's whole reach.
     var svgfStillGuideSigma: Float = 0
     var svgfStillGuideFloor: Float = 0.15
+    /// Daydream DH-2082 — a still's pixel with few like it nearby is held to its second-brightest neighbour. Off: byte-identical.
+    var svgfStillDespeckle: Bool = false
     /// Daydream DH-1016 — relative-noise threshold of the still filter's variance gate (`√Var / lum`);
     /// 0 = off (default, byte-identical). See `varGate` in IlluminatoramaSVGF.metal.
     var svgfStillVarianceGate: Float = 0
