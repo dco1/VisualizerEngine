@@ -54,6 +54,7 @@ extension IlluminatoramaRenderer {
     public var motionBlurStrength: Float { get { kFilm.motionBlurStrength } set { kFilm.motionBlurStrength = newValue } _modify { yield &kFilm.motionBlurStrength } }
     public var motionBlurMaxPx: Float { get { kFilm.motionBlurMaxPx } set { kFilm.motionBlurMaxPx = newValue } _modify { yield &kFilm.motionBlurMaxPx } }
     public var aerialPerspectiveDensity: Float { get { kFilm.aerialPerspectiveDensity } set { kFilm.aerialPerspectiveDensity = newValue } _modify { yield &kFilm.aerialPerspectiveDensity } }
+    public var aerialPerspectiveStart: Float { get { kFilm.aerialPerspectiveStart } set { kFilm.aerialPerspectiveStart = newValue } _modify { yield &kFilm.aerialPerspectiveStart } }
     public var aerialPerspectiveAirlightScale: Float { get { kFilm.aerialPerspectiveAirlightScale } set { kFilm.aerialPerspectiveAirlightScale = newValue } _modify { yield &kFilm.aerialPerspectiveAirlightScale } }
     public var aerialPerspectiveAirlightFromHorizon: Bool { get { kFilm.aerialPerspectiveAirlightFromHorizon } set { kFilm.aerialPerspectiveAirlightFromHorizon = newValue } _modify { yield &kFilm.aerialPerspectiveAirlightFromHorizon } }
     public var sssStrength: Float { get { kFilm.sssStrength } set { kFilm.sssStrength = newValue } _modify { yield &kFilm.sssStrength } }

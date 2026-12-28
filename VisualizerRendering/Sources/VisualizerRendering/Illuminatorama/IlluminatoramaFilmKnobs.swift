@@ -223,6 +223,9 @@ final class FilmKnobs {
     /// (≈4 % haze at 400 m) — this is the far-field cue that keeps a distant ground plane
     /// from arriving at the horizon fully saturated, not a fog effect.
     var aerialPerspectiveDensity: Float = 0
+    /// Metres from the eye before that haze starts (Daydream DH-2088). The airlight is the open sky's, which a
+    /// closed room's air never receives, so a host with interiors keeps the haze past the room. 0 = at the eye.
+    var aerialPerspectiveStart: Float = 0
     /// Multiplier on the aerial-perspective AIRLIGHT (default 1 = unchanged). The airlight is a
     /// coarse-mip sample of the prefiltered sky cube just above the horizon, so it averages in
     /// the brighter sky (and any moon aureole) above — by day that is the right broad inscatter,

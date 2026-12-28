@@ -3240,7 +3240,8 @@ kernel void illumi_lighting(
     float3 aovSpecPre = float3(0.0), aovDiffSkyPre = float3(0.0);
     if (kLightingAOVEnabled) { aovSpecPre = float3(specIBLInComposite); aovDiffSkyPre = float3(diffSkyInComposite); }   // DH-1304
     if (lf(kLFAerial) && frame.aerialPerspectiveDensity > 0.0 && (kLightingWhole || frame.debugTerm == 0u) && kLightingIBLEnabled) {
-        float viewDist = length(frame.cameraWorldPos - worldPos);
+        // DH-2088 — a room has no sky-lit air between its walls: the haze may start further out.
+        float viewDist = max(0.0f, length(frame.cameraWorldPos - worldPos) - frame.filmMedium.w);
         float t = exp(-frame.aerialPerspectiveDensity * viewDist);
         if (t < 0.9999) {
             float3 vd = worldPos - frame.cameraWorldPos;

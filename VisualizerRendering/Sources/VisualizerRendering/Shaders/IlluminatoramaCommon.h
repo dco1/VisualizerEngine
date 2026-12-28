@@ -602,7 +602,8 @@ struct FrameUniforms {
     // exposed signal, i.e. constant in log exposure / density (0 ⇒ the sensor block is exactly
     // DH-0992's), y = how much of that grain the three dye layers share. It rides in the sensor
     // block as a second variance term — one draw, one σ — so film grain and sensor noise are
-    // one noise and cannot stack. zw reserved. ONE new 16-byte cluster (stride 1696 → 1712).
+    // one noise and cannot stack. z = multi-bounce AO (DH-0953); w = metres of clear air before the
+    // distance haze starts (Daydream DH-2088; 0 = at the eye). ONE new 16-byte cluster (stride 1696 → 1712).
     float4   filmMedium;
 };
 static_assert(sizeof(FrameUniforms) == 1712, "FrameUniforms must match IlluminatoramaFrameUniforms (1712 bytes)");

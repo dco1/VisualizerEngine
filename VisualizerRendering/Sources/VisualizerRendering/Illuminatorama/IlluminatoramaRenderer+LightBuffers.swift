@@ -295,7 +295,8 @@ extension IlluminatoramaRenderer {
         // summing to 1 and the chain gains or loses energy.
         u.sensorNoise = SIMD4(max(0, sensorNoiseStrength), max(1, sensorElectronsPerUnit),
                               max(0, sensorReadNoise), min(max(sensorChannelCorrelation, 0), 1))
-        u.filmMedium = SIMD4(max(0, filmDensityGrain), min(max(filmDensityGrainCorrelation, 0), 1), aoMultiBounce ? 1 : 0, 0)
+        u.filmMedium = SIMD4(max(0, filmDensityGrain), min(max(filmDensityGrainCorrelation, 0), 1), aoMultiBounce ? 1 : 0,
+                             max(0, aerialPerspectiveStart))   // w: DH-2088
         u.bloomParams = SIMD4(max(0, bloomSoftKnee),
                               min(max(bloomScatter, 0), 1),
                               max(0, bloomTentRadius),
