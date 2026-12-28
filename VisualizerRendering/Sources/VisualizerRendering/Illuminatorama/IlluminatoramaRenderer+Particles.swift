@@ -124,7 +124,7 @@ extension IlluminatoramaRenderer {
                                                    options: .storageModePrivate),
               let vertTriList = device.makeBuffer(length: listBytes,
                                                   options: .storageModePrivate),
-              let cb = commandQueue.makeCommandBuffer() else {
+              let cb = commandQueue.makeFaultNamedCommandBuffer() else {
             // Couldn't allocate / encode — leave the placeholder normals and
             // zero tangents rather than crashing; clear the flags so we don't
             // retry every frame.
@@ -325,7 +325,7 @@ extension IlluminatoramaRenderer {
         // Copy via blit so we can handle both .private and .shared source
         // buffers uniformly without `memcpy(...buffer.contents()...)`.
         // Reuse the renderer's shared SimEngine queue — no per-operation queue.
-        guard let cb = commandQueue.makeCommandBuffer(),
+        guard let cb = commandQueue.makeFaultNamedCommandBuffer(),
               let blit = cb.makeBlitCommandEncoder() else { return nil }
         blit.copy(from: descriptor.bodyIndexBuffer, sourceOffset: 0,
                   to: combined, destinationOffset: 0, size: bodyBytes)

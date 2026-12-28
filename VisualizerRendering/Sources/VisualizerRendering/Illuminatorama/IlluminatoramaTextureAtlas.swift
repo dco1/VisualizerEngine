@@ -384,7 +384,7 @@ public final class IlluminatoramaTextureAtlas {
         d.usage = [.shaderRead, .renderTarget]
         d.storageMode = .shared
         guard let newTex = device.makeTexture(descriptor: d),
-              let cb = blitQueue.makeCommandBuffer(),
+              let cb = blitQueue.makeFaultNamedCommandBuffer(),
               let blit = cb.makeBlitCommandEncoder() else {
             return false
         }

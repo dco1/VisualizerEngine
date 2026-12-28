@@ -115,7 +115,7 @@ public final class IlluminatoramaStillBatches {
     /// render): add its accumulator into the sum, and return its tiles in row-major order. Blocks until
     /// the GPU has finished (one small compute pass over the frame). Empty on a size change.
     public func foldBatch() -> [Tile] {
-        guard sizesUnchanged, let cb = queue.makeCommandBuffer() else { return [] }
+        guard sizesUnchanged, let cb = queue.makeFaultNamedCommandBuffer() else { return [] }
         cb.label = "Illuminatorama.still.fold"
         var p = params()
         let tgSize = MTLSize(width: 16, height: 16, depth: 1)
@@ -153,7 +153,7 @@ public final class IlluminatoramaStillBatches {
     /// The host then renders one frame with the accumulator held (TAA blend 0) to print it.
     @discardableResult
     public func writeMeanToHistory() -> Bool {
-        guard batches > 0, sizesUnchanged, let cb = queue.makeCommandBuffer(),
+        guard batches > 0, sizesUnchanged, let cb = queue.makeFaultNamedCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else { return false }
         cb.label = "Illuminatorama.still.writeMean"
         var p = params()

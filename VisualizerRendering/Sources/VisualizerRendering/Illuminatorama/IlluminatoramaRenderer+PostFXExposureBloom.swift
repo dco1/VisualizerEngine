@@ -276,7 +276,7 @@ extension IlluminatoramaRenderer {
         guard let readBuf = device.makeBuffer(length: count * 16, options: .storageModeShared),
               let ubuf = device.makeBuffer(length: MemoryLayout<IlluminatoramaFrameUniforms>.stride,
                                            options: .storageModeShared),
-              let cb = commandQueue.makeCommandBuffer() else { return nil }
+              let cb = commandQueue.makeFaultNamedCommandBuffer() else { return nil }
         var u = frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self)
         u.bloomThreshold = 0
         u.bloomParams = SIMD4(0, 0, 1, 1)

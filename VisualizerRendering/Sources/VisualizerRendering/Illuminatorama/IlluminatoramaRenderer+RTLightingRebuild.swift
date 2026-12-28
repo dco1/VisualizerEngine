@@ -214,7 +214,7 @@ extension IlluminatoramaRenderer {
                 }
                 enc.endEncoding()
             } else {
-                guard let cmd = commandQueue.makeCommandBuffer(),
+                guard let cmd = commandQueue.makeFaultNamedCommandBuffer(),
                       let enc = cmd.makeAccelerationStructureCommandEncoder() else { return }
                 for (blas, d, scratch) in pending {
                     enc.build(accelerationStructure: blas, descriptor: d,
@@ -421,7 +421,7 @@ extension IlluminatoramaRenderer {
             enc.endEncoding()
             frameCB.addCompletedHandler { Self.recordASBuildError($0, "rebuildRTAccel.frame") }
         } else {
-            guard let cmd = commandQueue.makeCommandBuffer(),
+            guard let cmd = commandQueue.makeFaultNamedCommandBuffer(),
                   let enc = cmd.makeAccelerationStructureCommandEncoder() else { return }
             enc.build(accelerationStructure: tlas, descriptor: tdesc,
                       scratchBuffer: scratch, scratchBufferOffset: 0)

@@ -445,7 +445,7 @@ extension IlluminatoramaRenderer {
 
     /// Enqueue the one-time DFG LUT bake on the shared queue (later CBs on the queue sequence after it).
     @MainActor static func encodeDFGBake(dfg: MTLTexture, dfgBake: MTLComputePipelineState, commandQueue: MTLCommandQueue) {
-        if let cb  = commandQueue.makeCommandBuffer(),
+        if let cb  = commandQueue.makeFaultNamedCommandBuffer(),
            let enc = cb.makeComputeCommandEncoder() {
             cb.label  = "Illuminatorama.dfgBake"
             enc.label = "Illuminatorama.dfgBake"

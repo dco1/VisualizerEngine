@@ -163,7 +163,7 @@ extension IlluminatoramaOctahedralImpostor {
         dd.usage = .renderTarget; dd.storageMode = .private
         guard let ta = target(.rgba16Float, "albedo"), let tn = target(.rgba16Float, "normal"),
               let td = target(.r32Float, "depth"), let tz = device.makeTexture(descriptor: dd),
-              let cb = p.queue.makeCommandBuffer() else { return nil }
+              let cb = p.queue.makeFaultNamedCommandBuffer() else { return nil }
         let rp = MTLRenderPassDescriptor()
         for (i, t) in [ta, tn, td].enumerated() {
             rp.colorAttachments[i].texture = t

@@ -164,7 +164,7 @@ extension IlluminatoramaRenderer {
         let writeIdx = acquireWriteTarget()
         pfx.tonemapWriteTarget = pfx.ldrPool[writeIdx]
 
-        guard let cb = commandQueue.makeCommandBuffer() else {
+        guard let cb = commandQueue.makeFaultNamedCommandBuffer() else {
             Self.log.error("makeCommandBuffer() returned nil")
             gbs.inFlightSemaphore.signal()  // release the slot acquired above
             return false
@@ -471,7 +471,7 @@ extension IlluminatoramaRenderer {
     }
 
     func blankSky() {
-        guard let cb = commandQueue.makeCommandBuffer() else { return }
+        guard let cb = commandQueue.makeFaultNamedCommandBuffer() else { return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = outputTexture
         pass.colorAttachments[0].loadAction = .clear

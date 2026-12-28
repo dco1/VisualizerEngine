@@ -20,7 +20,7 @@ extension IlluminatoramaRenderer {
     public func present(to drawable: (any CAMetalDrawable)?) {
         guard let drawable,
               let pipeline = pfx.coverBlitPipeline,
-              let cb = commandQueue.makeCommandBuffer() else { return }
+              let cb = commandQueue.makeFaultNamedCommandBuffer() else { return }
         cb.label = "Illuminatorama.coverBlit"
         let w = drawable.texture.width
         let h = drawable.texture.height
@@ -128,7 +128,7 @@ extension IlluminatoramaRenderer {
     /// screen before a frame writes it (the first present after init; a slot promoted early) must
     /// therefore be initialised, or it shows as a fuchsia flash.
     static func clearLDRTextures(_ textures: [MTLTexture], on queue: MTLCommandQueue) {
-        guard !textures.isEmpty, let cb = queue.makeCommandBuffer() else { return }
+        guard !textures.isEmpty, let cb = queue.makeFaultNamedCommandBuffer() else { return }
         cb.label = "Illuminatorama.ldr.clear"
         for tex in textures {
             let pass = MTLRenderPassDescriptor()

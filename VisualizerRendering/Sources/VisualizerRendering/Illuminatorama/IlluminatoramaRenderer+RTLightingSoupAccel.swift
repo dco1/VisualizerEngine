@@ -33,7 +33,7 @@ extension IlluminatoramaRenderer {
             let storage = device.makeAccelerationStructure(size: sizes.accelerationStructureSize),
             let scratch = device.makeBuffer(length: max(sizes.buildScratchBufferSize, 16),
                                             options: .storageModePrivate),
-            let cmd = commandQueue.makeCommandBuffer(),
+            let cmd = commandQueue.makeFaultNamedCommandBuffer(),
             let enc = cmd.makeAccelerationStructureCommandEncoder()
         else {
             Self.log.error("buildSoupAccel: AS build setup failed")
@@ -68,7 +68,7 @@ extension IlluminatoramaRenderer {
             let storage = device.makeAccelerationStructure(size: sizes.accelerationStructureSize),
             let scratch = device.makeBuffer(length: max(sizes.buildScratchBufferSize, 16),
                                             options: .storageModePrivate),
-            let cmd = commandQueue.makeCommandBuffer(),
+            let cmd = commandQueue.makeFaultNamedCommandBuffer(),
             let enc = cmd.makeAccelerationStructureCommandEncoder()
         else {
             Self.log.error("buildSoupCurveAccel: AS build setup failed; dropping curves.")
