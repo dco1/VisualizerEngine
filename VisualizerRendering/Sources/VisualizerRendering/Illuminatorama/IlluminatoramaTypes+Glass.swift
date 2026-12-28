@@ -230,6 +230,8 @@ struct IlluminatoramaGlassRTUniforms {
     /// DH-1837 — this frame's view-projection and its inverse (the G-buffer's own), for `hitFromScreen`.
     var viewProjection: simd_float4x4 = matrix_identity_float4x4
     var invViewProjection: simd_float4x4 = matrix_identity_float4x4
+    /// x > 0.5: a pane met beyond the first one reflects too (Daydream DH-2089).
+    var paneExtras: SIMD4<Float> = .zero
 
     mutating func setInteriorRoomGains(_ gains: [Float], enabled: Bool) {
         let p = InteriorRoomGains.pack(gains, enabled: enabled)

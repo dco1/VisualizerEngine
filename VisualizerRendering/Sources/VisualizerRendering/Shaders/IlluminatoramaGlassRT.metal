@@ -164,6 +164,8 @@ struct GlassRTUniforms {
     // DH-1837 — this frame's (jittered) view-projection and its inverse, as the G-buffer was drawn with.
     float4x4 viewProjection;
     float4x4 invViewProjection;
+    // x > 0.5: a pane met beyond the first one reflects too (Daydream DH-2089); yzw reserved.
+    float4 paneExtras;
 };
 
 // ── Defocus trace: shade the pane at the resolution the lens resolves ─────────
@@ -667,6 +669,24 @@ static inline float3 beerLambert(float3 tint, float density, float L) {
     return exp(-sigma * max(0.0, L));
 }
 
+/// The first pane a see-through path meets AFTER it left the one the eye looks at (Daydream DH-2089): a neighbour's
+/// window through one's own. The path itself only refracts, so that pane's reflection of what faces it was missing.
+struct GlassNextPane {
+    float3 P = float3(0.0);
+    float3 N = float3(0.0);    // against the ray
+    float3 dir = float3(0.0);
+    float3 T = float3(1.0);    // what the glass in front of it let through
+    float  F = 0.0;            // slab Fresnel; 0 = no such pane
+};
+
+/// Two-surface (slab) reflectance from one interface's Schlick — see `glassShadePixel`.
+static inline float glassSlabFresnel(float ior, float cosI) {
+    float f0s = (ior - 1.0) / (ior + 1.0);
+    float F0 = f0s * f0s;
+    float Fs = F0 + (1.0 - F0) * pow(1.0 - cosI, 5.0);
+    return saturate(2.0 * Fs / (1.0 + Fs));
+}
+
 // Trace one refraction path from the entry surface and return the radiance that
 // reaches the eye through the glass. `iorEntry` is the wavelength-specific IOR
 // (for dispersion the caller calls this 3× with split IORs).
@@ -691,6 +711,7 @@ static float3 traceRefractionPath(
     thread uint& seed,
     thread float3& outAbsorb,
     thread float3& outExitDir,
+    thread GlassNextPane& nextPane,
     float2 entryStratum = float2(-1.0))
 {
     outAbsorb = float3(1.0);
@@ -756,6 +777,10 @@ static float3 traceRefractionPath(
             // bookkeeping and the nudges stay on the face normal, which is the real boundary.
             float3 hs = glassHitShadingNormal(iid, res.primitive_id,
                                               res.triangle_barycentric_coord, st, hn);
+            if (u.paneExtras.x > 0.5 && !exiting && !inside && nextPane.F <= 0.0) {
+                nextPane.P = hitP; nextPane.N = ng; nextPane.dir = r.direction; nextPane.T = throughput;
+                nextPane.F = glassSlabFresnel(hitIOR, saturate(-dot(r.direction, ng)));
+            }
             float3 n = exiting ? -hs : hs;
             if (dot(r.direction, n) >= 0.0) n = ng;     // shading normal faces away: no lobe
             float n1 = curIOR;
@@ -991,10 +1016,7 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
     // transmitted path itself inside `traceRefractionPath`, so only the second-order
     // internal bounce is idealised.
     float cosI = saturate(dot(N, V));
-    float f0s = (ior - 1.0) / (ior + 1.0);
-    float F0 = f0s * f0s;
-    float Fs = F0 + (1.0 - F0) * pow(1.0 - cosI, 5.0);
-    float F = saturate(2.0 * Fs / (1.0 + Fs));
+    float F = glassSlabFresnel(ior, cosI);
 
     float3 P = in.worldPos;
 
@@ -1007,6 +1029,7 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
     // cannot represent the result anyway (a frosted cone blurs what it samples).
     float3 refrAbsorb = float3(1.0);
     float3 refrExit = -V;
+    GlassNextPane nextPane;
     bool ssAbsorbValid = false;
     // ONE call site for every refraction path (DH-1625). `traceRefractionPath` carries a whole shaded
     // opaque hit, and this shader is occupancy-bound: written as three call sites (dispersion R/G/B, one
@@ -1043,7 +1066,7 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
         float3 pathAbsorb, pathExit;
         float3 c = traceRefractionPath(isect, accel, P, V, N, iorS, tint, density,
                                        roughness, u, st, sky, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed,
-                                       pathAbsorb, pathExit, stratum);
+                                       pathAbsorb, pathExit, nextPane, stratum);
         if (dispersive) acc[s] = c[s];
         else acc += c;
         if (nRefr == 1u) { refrAbsorb = pathAbsorb; refrExit = pathExit; }
@@ -1124,8 +1147,14 @@ static float4 glassShadePixel(GlassPixelIn in, bool frontTest,
     {
         uint nRefl = secondaryConeSamples(roughness, kGlassConeK, 2.0, 3u);
         float3 acc = float3(0.0);
-        for (uint s = 0u; s < nRefl; ++s) {
-            acc += traceReflection(isect, accel, P, N, R, roughness, u, reflSt, sky, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed);
+        // One path only: a frosted or dispersive pane sees no single pane behind it. ONE call site, as above.
+        const bool nextOn = nRefr == 1u && nextPane.F > 0.0;
+        for (uint s = 0u; s < nRefl + (nextOn ? 1u : 0u); ++s) {
+            const bool nx = s >= nRefl;
+            float3 one = traceReflection(isect, accel, nx ? nextPane.P : P, nx ? nextPane.N : N,
+                                         nx ? reflect(nextPane.dir, nextPane.N) : R, nx ? 0.0 : roughness, u, reflSt, sky, surfAtlas, irrCube, albedoAtlas, backdrop, sceneDepth, seed);
+            if (nx) refr = refr * (1.0 - nextPane.F) + nextPane.T * nextPane.F * one;
+            else acc += one;
         }
         refl = acc / float(nRefl);
     }

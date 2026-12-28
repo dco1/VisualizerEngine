@@ -72,6 +72,7 @@ final class GlassState {
     var radianceCacheRead = false
     /// DH-1837 — false re-shades every hit, visible on screen or not. OFF as landed, with the above.
     var hitsFromScreen = false
+    var nextPaneReflects = false   // DH-2089
     var surfacePipeline: MTLRenderPipelineState?
     var surfaceDepthState: MTLDepthStencilState?
     var surfacePos: MTLTexture?
@@ -124,6 +125,13 @@ extension IlluminatoramaRenderer {
     public var rtGlassHitsFromScreen: Bool {
         get { gls.hitsFromScreen }
         set { gls.hitsFromScreen = newValue }
+    }
+
+    /// A pane seen THROUGH another pane (a neighbour's window through one's own) reflects what faces it
+    /// (Daydream DH-2089): one more reflection ray, only where such a pane stands. Default off.
+    public var rtGlassNextPaneReflects: Bool {
+        get { gls.nextPaneReflects }
+        set { gls.nextPaneReflects = newValue }
     }
 
     /// The census of the LAST glass pass that ran with `glassStatsEnabled` — read it after a blocking
@@ -467,6 +475,7 @@ extension IlluminatoramaRenderer {
         u.radCacheCell = (rtShade && gls.radianceCacheRead && rts.rcKeysBuffer != nil && rts.rcDataBuffer != nil)
             ? rts.rcReadCell : 0
         u.radCacheDespeckle = rtRadianceCacheDespeckle ? 1 : 0   // DH-2056
+        u.paneExtras.x = rtGlassNextPaneReflects ? 1 : 0   // DH-2089
         u.interiorIBLUp = max(0, interiorIBLUp)
         u.interiorIBLSide = max(0, interiorIBLSide)
         u.interiorAmbient = max(0, interiorAmbient)
