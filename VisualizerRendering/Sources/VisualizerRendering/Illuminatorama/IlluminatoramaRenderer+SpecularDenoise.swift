@@ -26,6 +26,7 @@ final class SpecDenoiseState {
     var sigmaZ: Float = 1
     var sigmaN: Float = 64
     var stillLumFloor: Float = 100
+    var mirrorPicture = false
     /// A still averages many frames, so it can afford to filter only across surfaces that face the same way: 5° of tilt
     /// turns the reflected ray by 10°, about a satin lobe's width (Daydream DH-2019: ceiling board joints were softened).
     var stillSigmaN: Float = 512
@@ -70,6 +71,11 @@ extension IlluminatoramaRenderer {
     /// At or below this roughness a lobe is a mirror: no temporal history, no spatial filter.
     public var rtSpecularMirrorRoughness: Float {
         get { rts.spec.mirrorRoughness } set { rts.spec.mirrorRoughness = max(0, newValue) }
+    }
+    /// Daydream DH-2083 — a still traces a silvered plate as an exact mirror and smooths the bounced light on what it shows,
+    /// as the diffuse lane does for the same surface seen directly. Needs `rtSpecularDenoise`. Default false.
+    public var rtReflMirrorPicture: Bool {
+        get { rts.spec.mirrorPicture } set { rts.spec.mirrorPicture = newValue }
     }
     /// Exponent of the normal stop in a still (the live lane's is 64).
     public var rtSpecularStillNormalExponent: Float {
@@ -183,7 +189,7 @@ extension IlluminatoramaRenderer {
 
         // Colour ping-pongs {atrousA, atrousB}; variance {varT → varA → varB → varA …} — disjoint per level.
         var last: MTLTexture = curC
-        let levels = max(1, min(5, s.levels))
+        let levels = still && s.mirrorPicture ? 5 : max(1, min(5, s.levels))   // a pixel past its own count copies through
         for level in 0..<levels {
             u.stepSize = UInt32(1 << level)
             let cIn = level == 0 ? curC : (level % 2 == 1 ? s.atrousA! : s.atrousB!)
@@ -195,7 +201,7 @@ extension IlluminatoramaRenderer {
             enc.setComputePipelineState(ap)
             enc.setTexture(cIn, index: 0); enc.setTexture(vIn, index: 1)
             enc.setTexture(gbs.depthTexture, index: 2); enc.setTexture(gbs.gbufferNormalRgh, index: 3)
-            enc.setTexture(cOut, index: 4); enc.setTexture(vOut, index: 5)
+            enc.setTexture(cOut, index: 4); enc.setTexture(vOut, index: 5); enc.setTexture(s.fres, index: 6)
             enc.setBytes(&u, length: MemoryLayout<SpecDenoiseState.Uniforms>.stride, index: 0)
             enc.setBuffer(frameUniformBuffer, offset: 0, index: 1)
             dispatch(enc, pipeline: ap, width: width, height: height)

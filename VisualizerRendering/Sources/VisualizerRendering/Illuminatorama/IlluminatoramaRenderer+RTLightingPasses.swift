@@ -96,7 +96,7 @@ extension IlluminatoramaRenderer {
         u.pathGlossyLampSize = pathOn ? max(0, rtPathGlossyLampSize) : 1   // DH-1395
         u.layerInstanceCount = UInt32(instances.count)                       // DH-1300
         let specDenoiseOn = prepareSpecularDenoise()                         // DH-0539
-        u.specDenoise = specDenoiseOn ? 1 : 0
+        u.specDenoise = specDenoiseOn ? (rts.spec.mirrorPicture && taaStillAccumulation && rtPathTracedGI ? 3 : 1) : 0
         u.reflNoiseTarget = specDenoiseOn && rts.spec.noiseFrames > 0 && taaStillAccumulation ? rtReflNoiseTarget : 0   // DH-2072
         u.pathGlossyLampMinRoughness = pathOn ? max(0, rtPathGlossyLampMinRoughness) : 0
         // DH-1293 — the lamps' near-field levers (0 ⇒ the shipped point-source law).

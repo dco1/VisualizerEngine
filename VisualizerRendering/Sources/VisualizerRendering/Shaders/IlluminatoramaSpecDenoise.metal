@@ -70,6 +70,12 @@ kernel void illumi_spec_temporal(
     half4 r = raw.read(gid);
     float depth = gDepth.read(gid).r;
     float hitDist = float(r.a);
+    if (hitDist < 0.0) {   // DH-2083 — a mirror's bounced light: only the à-trous cleans it
+        outColor.write(r, gid);
+        if ((u.flags & 2u) == 0u) outAux.write(float4(0.0), gid);
+        outVar.write(half4(0.0h), gid);
+        return;
+    }
     if (depth >= 0.99999 || hitDist <= 0.0) {
         outColor.write(half4(0.0h), gid);
         if ((u.flags & 2u) == 0u) outAux.write(float4(0.0), gid);
@@ -159,6 +165,18 @@ kernel void illumi_spec_temporal(
 // ── 2 · à-trous (variance-guided, roughness-scaled) ───────────────────────────
 constant float kSpecAtrousH[5] = { 1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0 };
 
+// Daydream DH-2083 — a mirror's picture. The bounced light at what the mirror shows (its colour already divided out), smoothed
+// along the surface it lies on: same mirror plane, same plane and normal in the picture. The diffuse lane does this for every
+// wall seen directly; the same wall in a mirror was left as grain (0.28 stops against Cycles' 0.004).
+constant float kMirrorGuideSigma = 3.0;
+constant float kMirrorGuideFloor = 0.15;
+static inline float3 specPicturePoint(uint2 p, float depth, float hitDist, constant FrameUniforms& frame, float2 invWH) {
+    float2 ndc = ((float2(p) + 0.5) * invWH * 2.0 - 1.0) * float2(1.0, -1.0);
+    float3 v = specWorldPos(ndc, depth, frame.invViewProjection) - frame.cameraWorldPos;
+    float  d = length(v);
+    return v * ((d + hitDist) / max(d, 1e-4));       // from the eye
+}
+
 kernel void illumi_spec_atrous(
     texture2d<half,  access::read>  cIn      [[texture(0)]],   // rgb delta, a = traced flag
     texture2d<half,  access::read>  vIn      [[texture(1)]],   // variance (r)
@@ -166,6 +184,7 @@ kernel void illumi_spec_atrous(
     texture2d<half,  access::read>  gNormal  [[texture(3)]],
     texture2d<half,  access::write> cOut     [[texture(4)]],
     texture2d<half,  access::write> vOut     [[texture(5)]],
+    texture2d<half,  access::read>  fres     [[texture(6)]],   // DH-2083 — a mirror picture's normal (alpha)
     constant SpecDenoiseUniforms&   u        [[buffer(0)]],
     constant FrameUniforms&         frame    [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]])
@@ -173,6 +192,42 @@ kernel void illumi_spec_atrous(
     if (gid.x >= u.width || gid.y >= u.height) return;
     half4 c0 = cIn.read(gid);
     float depth = gDepth.read(gid).r;
+    if (depth < 0.99999 && c0.a < 0.0h) {
+        const float2 inv = 1.0 / float2(u.width, u.height);
+        const float3 n0 = octDecode(float2(gNormal.read(gid).rg)), s0 = specUnpackNormal(fres.read(gid).a);
+        const float3 x0 = specPicturePoint(gid, depth, -float(c0.a), frame, inv);
+        const float  tol = 0.005 + 0.002 * length(x0);          // the stored distance is a half: ~0.1 % of it
+        // From the third level on, a neighbour whose light differs by more than the noise the first two left (plus a share of
+        // its level) is another part of the picture: without it the shade in a room's corner was averaged away (Cycles 31,
+        // unfiltered 36, five plain levels 48). The diffuse lane's rule (Daydream DH-1415).
+        const bool guided = u.stepSize >= 4u;
+        const float l0 = specLum(float3(c0.rgb));
+        const float v0 = max(float(vIn.read(gid).r), 0.0);
+        float3 acc = float3(0.0); float wAcc = 0.0, w2 = 0.0, l1 = 0.0, l2 = 0.0, vAcc = 0.0;
+        for (int j = -2; j <= 2; ++j) for (int i = -2; i <= 2; ++i) {
+            int2 p = int2(gid) + int2(i, j) * int(u.stepSize);
+            if (p.x < 0 || p.y < 0 || p.x >= int(u.width) || p.y >= int(u.height)) continue;
+            uint2 q = uint2(p);
+            half4 cq = cIn.read(q);
+            if (cq.a >= 0.0h) continue;
+            const float3 xq = specPicturePoint(q, gDepth.read(q).r, -float(cq.a), frame, inv);
+            float w = kSpecAtrousH[i + 2] * kSpecAtrousH[j + 2] * exp(-abs(dot(s0, xq - x0)) / tol)
+                    * pow(saturate(dot(s0, specUnpackNormal(fres.read(q).a))), 64.0)
+                    * pow(saturate(dot(n0, octDecode(float2(gNormal.read(q).rg)))), 512.0);
+            const float lq = specLum(float3(cq.rgb));
+            if (guided) {   // the same weight both ways, so a pair trades light and none is lost
+                const float s = kMirrorGuideSigma * sqrt(v0 + max(float(vIn.read(q).r), 0.0)) + kMirrorGuideFloor * 0.5 * (l0 + lq);
+                w *= exp(-(lq - l0) * (lq - l0) / max(s * s, 1e-12));
+            }
+            acc += w * float3(cq.rgb); wAcc += w; w2 += w * w;
+            l1 += w * lq; l2 += w * lq * lq; vAcc += w * w * float(vIn.read(q).r);
+        }
+        cOut.write(wAcc > 1e-6 ? half4(half3(acc / wAcc), c0.a) : c0, gid);
+        // The variance of what this level wrote: measured from the scatter at the first, carried on after.
+        const float inW = 1.0 / max(wAcc, 1e-6), m = l1 * inW;
+        vOut.write(half4(half(u.stepSize == 1u ? max(l2 * inW - m * m, 0.0) * w2 * inW * inW : vAcc * inW * inW)), gid);
+        return;
+    }
     if (depth >= 0.99999 || c0.a <= 0.0h) { cOut.write(c0, gid); vOut.write(vIn.read(gid), gid); return; }
 
     // How many levels THIS pixel runs — the roughness-scaled radius. A mirror runs none.
@@ -283,7 +338,7 @@ kernel void illumi_spec_composite(
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
     half4 s = spec.read(gid);
-    if (s.a <= 0.0h) return;
+    if (s.a == 0.0h) return;   // < 0: a mirror picture's bounced light (DH-2083)
     half4 prev = outHDR.read(gid);
     outHDR.write(half4(max(prev.rgb + s.rgb * fres.read(gid).rgb, half3(0.0h)), prev.a), gid);
 }

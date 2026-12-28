@@ -229,4 +229,24 @@ static inline float3 illumiSnapApply(float3 P, float3 cameraPos, float t)
     return P + (toCam / d) * t;
 }
 
+/// Daydream DH-2083 — at or below this (raw) roughness a surface is a silvered plate, traced as an exact mirror.
+#define kSpecMirrorPictureRough 0.03
+
+/// A unit normal in one half (about 0.7 degrees), kept to the normal finite bit patterns so a half texture returns it exactly.
+static inline half specPackNormal(float3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * select(float2(-1.0), float2(1.0), n.xy >= 0.0);
+    uint2 q = uint2(round(saturate(e * 0.5 + 0.5) * 246.0));
+    uint k = q.y * 247u + q.x;                       // < 61 009 = 2 x 30 720 patterns
+    return as_type<half>(ushort(k < 30720u ? 1024u + k : 0x8000u + 1024u + (k - 30720u)));
+}
+static inline float3 specUnpackNormal(half h) {
+    uint b = as_type<ushort>(h);
+    uint k = (b & 0x7FFFu) - 1024u + ((b & 0x8000u) != 0u ? 30720u : 0u);
+    float2 e = float2(float(k % 247u), float(k / 247u)) / 246.0 * 2.0 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * select(float2(-1.0), float2(1.0), n.xy >= 0.0);
+    return normalize(n);
+}
+
 #endif

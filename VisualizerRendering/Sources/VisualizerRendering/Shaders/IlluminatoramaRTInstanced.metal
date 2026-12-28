@@ -2942,6 +2942,9 @@ kernel void illumi_rt_lighting_tlas(
     float reflHitFraction = 0.0;
     bool  reflTraced = false;       // DH-0539 — this pixel cast reflection rays
     float reflDistAcc = 0.0; float reflDistN = 0.0;
+    // DH-2083 — a mirror's picture: the bounced light at what it shows, on its own (mean irradiance, that surface's albedo and
+    // normal), so the specular chain can clean it as the diffuse lane cleans a directly seen wall.
+    float3 mirrorE = float3(0.0), mirrorA = float3(0.0), mirrorN = float3(0.0); float mirrorHits = 0.0;
     // Bare wood reflects under 0.02 of what it sees: at that floor its own grain and joints stayed in the filtered
     // signal and were blurred (DH-2019).
     constexpr float kReflDemodFloor = 0.002;
@@ -3108,6 +3111,9 @@ kernel void illumi_rt_lighting_tlas(
         }
         const uint lobes = pCoat > 0.0 ? 2u : 1u;
         uint baseHits = 0u;
+        // DH-2083 — a silvered plate (raw roughness, before the 0.045 floor) is an exact mirror: no cone.
+        const bool mirrorPicture = (u.specDenoise & 2u) != 0u && pCoat <= 0.0 && float(nrH.b) <= kSpecMirrorPictureRough
+                                && reflStride == 1u;
         const bool reflGGX = (u.reflSampling & 8u) != 0u;   // DH-2021 — the lobe's own shape
         const PathGlossyLobe lobeBase = reflLobe(V, N, F0, reflRough, dfgLUT);
         const PathGlossyLobe lobeCoat = reflLobe(V, Nc, float3(0.04), coatTraceRough, dfgLUT);
@@ -3135,7 +3141,7 @@ kernel void illumi_rt_lighting_tlas(
                 if (pickCoat) { Rr = Rc; Nr = Nc; }
             }
             float3 dir = Rr;
-            if (secondaryConeVisible(rRough, kReflConeK)) {
+            if (!mirrorPicture && secondaryConeVisible(rRough, kReflConeK)) {
                 // DH-0952 — the pixel's progressive Sobol stream
                 // An extra ray walks a stream of its own: the base one must stay contiguous from frame to frame.
                 const uint rayN = i / lobes, extra = rayN < baseRays ? 0u : rayN - baseRays + 1u;
@@ -3307,7 +3313,7 @@ kernel void illumi_rt_lighting_tlas(
             // A narrower lobe shades the hit like a directly seen surface: textured albedo, the sun and
             // lamps exact, one traced bounce that reads the cache at ITS vertex (the branch below).
             const bool lobeCoversCell = (u.pathFlags & kPathFlagReflCacheAllLobes) != 0u
-                || res.distance * 2.0 * secondaryConeRad(rRough, kReflConeK) >= -u.radCacheCell;
+                || !mirrorPicture && res.distance * 2.0 * secondaryConeRad(rRough, kReflConeK) >= -u.radCacheCell;
             // DH-1961 — never on a pixel whose coat the trace owns: once the coat's sky glare leaves the deferred pass,
             // the cells this lobe reads show through as blotches across a glazed tub front (the same at every lobe
             // split — they were always there, under +1.9 stops of reflected sky). Its hits are shaded as directly
@@ -3370,6 +3376,12 @@ kernel void illumi_rt_lighting_tlas(
                               + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
                 }
                 cacheIrr /= float(gathers);
+                if (mirrorPicture && !ablReflShade) {
+                    float3 A = secondaryAlbedo(h, secFull, sec, albedoAtlas);
+                    if (pHit.diffuseRoughnessOn > 0.5) A *= secondaryEONRatio(A, h.instanceID, h.muO, insts);
+                    mirrorE += cacheIrr; mirrorA = A * rw; mirrorHits += 1.0;
+                    mirrorN = h.N - 2.0 * dot(h.N, N) * N;   // as the picture shows it
+                }
                 isect.accept_any_intersection(false);
                 pHit.areaLightCount = 0u;
             }
@@ -3494,7 +3506,16 @@ kernel void illumi_rt_lighting_tlas(
         diffSkyRestored = diffSky.read(gid).rgb;
     }
     prev.rgb += diffSkyRestored;
-    if (u.specDenoise != 0u && reflTraced) {
+    if (mirrorHits > 0.0) {
+        // Every ray of a mirror pixel is the same ray, so all of them hit (or none did) and the sky leaves whole. The picture
+        // goes straight in; only its bounced light takes the chain. A negative distance marks it.
+        const float3 mod = mirrorA * reflFresS;
+        const float3 E = mirrorE / mirrorHits;
+        outHDR.write(half4(max(prev.rgb - half3(skySeenThrough) - half3(diffSkyReplaced), half3(0.0h))
+                           + half3(max(reflection - E * mod, float3(0.0))), prev.a), gid);
+        rtSpecular.write(half4(half3(E), half(-max(reflDistAcc / reflDistN, 1e-3))), gid);
+        rtSpecularFres.write(half4(half3(mod), specPackNormal(mirrorN)), gid);
+    } else if (u.specDenoise != 0u && reflTraced) {
         // DH-0539 — the reflection and the sky it replaces BOTH leave the HDR here and travel together, as one
         // signed delta, through the specular chain; the composite adds the cleaned delta back. Taking only the
         // sky out here would leave its hit-fraction noise in the picture.
