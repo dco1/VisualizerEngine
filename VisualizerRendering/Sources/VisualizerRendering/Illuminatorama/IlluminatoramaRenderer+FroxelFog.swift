@@ -76,6 +76,9 @@ extension IlluminatoramaRenderer {
         var width: UInt32; var height: UInt32; var tile: UInt32; var debug: UInt32 = 0
     }
 
+    /// DH-2106 — the march samples only where the mask can hold any medium. `VIZ_FROXEL_CLIP=0` = the whole ray, as before.
+    public static var froxelClipsToMedium = getenv("VIZ_FROXEL_CLIP").map { String(cString: $0) != "0" } ?? true
+
     // ── Knobs ────────────────────────────────────────────────────────────────────────────────
     /// Froxel fog: sun shafts (from the shadow cascades) and lamp beams (from the spot shadow atlas)
     /// in the air, marched once per frame on a low-resolution view grid. No ray trace, no history.
@@ -185,7 +188,7 @@ extension IlluminatoramaRenderer {
         if fog.grid?.width != gridW || fog.grid?.height != gridH || fog.grid?.depth != slices {
             let d = MTLTextureDescriptor()
             d.textureType = .type3D
-            d.pixelFormat = .rgba16Float
+            d.pixelFormat = .r16Float   // one number a cell: the sunlit length so far
             d.width = gridW; d.height = gridH; d.depth = slices
             d.usage = [.shaderRead, .shaderWrite]
             d.storageMode = .private
@@ -251,7 +254,7 @@ extension IlluminatoramaRenderer {
         var maskTexture = fog.dummyMask
         if let m = fog.medium, let t = fog.mediumTexture, m.sizeXZ.x > 0, m.sizeXZ.y > 0 {
             maskTexture = t
-            u.range.w = 1
+            u.range.w = Self.froxelClipsToMedium ? 2 : 1
             u.maskRect = SIMD4(m.originXZ.x, m.originXZ.y, 1 / m.sizeXZ.x, 1 / m.sizeXZ.y)
             u.bandCount = UInt32(t.arrayLength)
             withUnsafeMutableBytes(of: &u.bands) { raw in

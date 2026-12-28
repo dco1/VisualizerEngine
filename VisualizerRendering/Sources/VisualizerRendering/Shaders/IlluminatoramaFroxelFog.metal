@@ -95,6 +95,21 @@ static inline float froxelSunlit(constant FrameUniforms& frame, constant FroxelF
     return vis > 0.0 ? m * vis * illumiCloudSunTransmittance(cloudShadow, P, toSun) : 0.0;
 }
 
+/// Where along the ray the medium can be at all: the mask's rectangle × its height bands, 1 cm wide of it. Everywhere else
+/// `froxelMedium` is 0, so the march asks nothing there (Daydream DH-2106: from the street most columns never meet the
+/// house). y < x ⇒ the ray misses it. No mask ⇒ the medium is everywhere.
+static inline float2 froxelMediumSpan(constant FroxelFogUniforms& u, float3 ro, float3 rd) {
+    if (u.range.w < 1.5) return float2(0.0, INFINITY);
+    float yMin = INFINITY, yMax = -INFINITY;
+    for (uint b = 0u; b < u.bandCount; ++b) { yMin = min(yMin, u.bands[b].x); yMax = max(yMax, u.bands[b].y); }
+    float3 lo = float3(u.maskRect.x, yMin, u.maskRect.y) - 0.01;
+    float3 hi = float3(u.maskRect.x + 1.0 / u.maskRect.z, yMax, u.maskRect.y + 1.0 / u.maskRect.w) + 0.01;
+    float3 inv = 1.0 / select(rd, float3(1e-6), abs(rd) < 1e-6);
+    float3 a = (lo - ro) * inv, b = (hi - ro) * inv;
+    float3 n = min(a, b), f = max(a, b);
+    return float2(max(max(n.x, n.y), max(n.z, 0.0)), min(f.x, min(f.y, f.z)));
+}
+
 kernel void illumi_froxel_fog_march(
     texture2d<float, access::read>         gDepth       [[texture(0)]],
     texture3d<half, access::write>         outFog       [[texture(1)]],
@@ -110,7 +125,6 @@ kernel void illumi_froxel_fog_march(
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.gridW || gid.y >= u.gridH) return;
-    constexpr sampler spotSampler(filter::linear, compare_func::less_equal, address::clamp_to_edge);
 
     uint2 px = min(gid * u.tile + u.tile / 2u, uint2(u.width - 1u, u.height - 1u));
     float2 ndc = (float2(px) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
@@ -125,6 +139,11 @@ kernel void illumi_froxel_fog_march(
         tDepth = min(tDepth, length(w.xyz / w.w - ro));
     }
 
+    float2 span = froxelMediumSpan(u, ro, rd);
+    if (span.y < span.x) {
+        for (uint k = 0u; k < u.slices; ++k) outFog.write(half4(0.0h), uint3(gid, k));
+        return;
+    }
     bool sunOn = u.dust.w > 0.5;
     float3 toSun = normalize(frame.directionalLightDir);
 
@@ -144,7 +163,7 @@ kernel void illumi_froxel_fog_march(
         float dts = (t1 - t0) / float(sub);
         for (uint s = 0u; s < sub; ++s) {
             float tb = t0 + float(s + 1u) * dts, mb = 0.0;
-            float fb = froxelSunlit(frame, u, shadowMap, mask, cloudShadow, toSun, sunOn, ro + rd * tb, mb);
+            float fb = tb < span.x || tb > span.y ? 0.0 : froxelSunlit(frame, u, shadowMap, mask, cloudShadow, toSun, sunOn, ro + rd * tb, mb);
             float lit = 0.5 * (fa + fb) * dts;
             if (abs(fa - fb) > 0.1) {
                 float lo = ta, hi = tb, mid = 0.5 * (fa + fb);
@@ -160,7 +179,7 @@ kernel void illumi_froxel_fog_march(
             if (0.5 * (ta + tb) < tDepth) { mediumSeen += 0.5 * (ma + mb) * dts; sunSeen += lit; }
             ta = tb; ma = mb; fa = fb;
         }
-        outFog.write(half4(0.0h, 0.0h, 0.0h, half(min(sunLen, 60000.0))), uint3(gid, k));
+        outFog.write(half4(half(min(sunLen, 60000.0))), uint3(gid, k));
         t0 = t1;
     }
     // Centimetres of medium / of sunlit medium in view (a 40 m column is 4 000; 32 k columns fit a uint).
@@ -328,6 +347,8 @@ kernel void illumi_froxel_fog_apply(
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
+    // No lamp beam and no sunlit medium in view: nothing to add anywhere.
+    if (u.debug == 0u && !(u.lamp.x > 0.0 && u.lamp.z > 0.5) && (u.dust.w < 0.5 || counts[1] == 0u)) return;
     constexpr sampler fs(filter::linear, address::clamp_to_edge);
     float2 ndc = (float2(gid) + 0.5) / float2(u.width, u.height) * 2.0 - 1.0;
     ndc.y = -ndc.y;
@@ -359,7 +380,7 @@ kernel void illumi_froxel_fog_apply(
     float s = t <= tEnd0 ? 1.0 : 1.0 + (log(t / tEnd0) / u.range.z) * D;
     float nearScale = t < tEnd0 ? t / tEnd0 : 1.0;
     float2 uv = (float2(gid) + 0.5) / (float2(u.gridW, u.gridH) * float(u.tile));
-    float4 f = float4(fog.sample(fs, float3(uv, (s - 0.5) / D))) * nearScale;
+    float sunLen = float(fog.sample(fs, float3(uv, (s - 0.5) / D)).r) * nearScale;
 
     // Lamp beams, integrated at half resolution (`illumi_froxel_fog_lamps`; rgb = the beam, a = the
     // distance it was integrated to) and brought up with a bilinear weight that drops any texel
@@ -383,12 +404,12 @@ kernel void illumi_froxel_fog_apply(
         }
         add = wsum > 1e-4 ? acc / wsum : nearest;
     }
-    if (u.dust.w > 0.5 && counts[0] > 0u && f.a > 0.0) {
+    if (u.dust.w > 0.5 && counts[0] > 0u && sunLen > 0.0) {
         float A = float(counts[1]) / float(counts[0]);
         float sigmaDust = u.dust.x * saturate(A / max(u.dust.z, 1e-4));
         float3 toSun = normalize(frame.directionalLightDir);
         add += frame.directionalLightColor
-             * (sigmaDust * froxelPhaseHG(dot(rd, toSun), clamp(u.dust.y, -0.95, 0.95)) * f.a);
+             * (sigmaDust * froxelPhaseHG(dot(rd, toSun), clamp(u.dust.y, -0.95, 0.95)) * sunLen);
     }
     if (add.x + add.y + add.z <= 0.0) return;
     half4 prev = outHDR.read(gid);
