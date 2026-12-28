@@ -33,6 +33,9 @@ import simd
 /// **Error.** How much farther apart the survivors stand than the cards they replace —
 /// √(sourceArea / kept) − √(sourceArea / sourceCards), in metres. Under a pixel of that, thinning is
 /// invisible because the gaps it opens are sub-pixel.
+///
+/// **Flat forms (Daydream DH-2093).** A host may give a card a simpler shape of fewer triangles (`flat`). The first step
+/// down then only swaps those in, dropping no card; every step after thins the simpler cards.
 public struct SignackCardSimplifier: SignackSimplifier {
     /// Per card: its position in the importance ranking (0 = kept longest).
     public let rank: [Int]
@@ -48,9 +51,18 @@ public struct SignackCardSimplifier: SignackSimplifier {
     public var maxReachGrowth: Float = 0.12
     /// Half the diagonal of the box round every card's centre — the crown's size.
     public let crownRadius: Float
+    /// A card's simpler form, by card number: triangles of the host's own vertices.
+    public let flat: [UInt32: [SIMD3<UInt32>]]
+    /// What swapping one in counts as, in metres.
+    public let flatError: Float
+
+    /// Swapping in simpler forms is a level of its own when it leaves at most this share of the triangles.
+    static let flatStep: Float = 0.75
 
     /// Rank `cards` (atom id = index into `cards`) by `importance`, seeded.
-    public init(cards: [SignackCard], importance: SignackImportance = .foliage, seed: UInt64) {
+    public init(cards: [SignackCard], importance: SignackImportance = .foliage, seed: UInt64,
+                flat: [UInt32: [SIMD3<UInt32>]] = [:], flatError: Float = 0) {
+        self.flat = flat; self.flatError = flatError
         let ranking = SignackRanking(cards: cards, weights: importance.weights(for: cards), seed: seed)
         var rank = [Int](repeating: 0, count: cards.count)
         for (k, i) in ranking.order.enumerated() { rank[i] = k }
@@ -66,6 +78,22 @@ public struct SignackCardSimplifier: SignackSimplifier {
         // This group's cards, most important first, with their triangles.
         var trisOf: [UInt32: [Int]] = [:]
         for (t, a) in atoms.enumerated() { trisOf[a, default: []].append(t) }
+        var g = g, floorError: Float = 0
+        if !flat.isEmpty {
+            // Swap in the simpler forms. If that alone is a step's worth, it is the step.
+            var simpler: [SIMD3<UInt32>] = [], owner: [UInt32] = [], swapped: [UInt32: [Int]] = [:]
+            for a in trisOf.keys.sorted() {
+                let own = trisOf[a]!, form = flat[a].flatMap { $0.count < own.count ? $0 : nil } ?? own.map { g.triangles[$0] }
+                swapped[a] = Array(simpler.count ..< simpler.count + form.count)
+                simpler += form
+                owner += [UInt32](repeating: a, count: form.count)
+            }
+            if Float(simpler.count) <= Self.flatStep * Float(g.triangles.count) {
+                return SignackGroupOutput(triangles: simpler, atoms: owner, error: flatError)
+            }
+            if simpler.count < g.triangles.count { floorError = flatError }
+            g.triangles = simpler; trisOf = swapped
+        }
         let present = trisOf.keys.sorted { rank[Int($0)] < rank[Int($1)] }
         var kept: [UInt32] = []
         var keptTris = 0
@@ -76,7 +104,8 @@ public struct SignackCardSimplifier: SignackSimplifier {
             kept.append(a); keptTris += n; keptArea += cards[Int(a)].area
         }
         guard kept.count < present.count,
-              Float(keptTris) >= minimumFraction * Float(g.sourceTriangles) else { return nil }
+              flat.isEmpty ? Float(keptTris) >= minimumFraction * Float(g.sourceTriangles)
+                           : Float(kept.count) >= minimumFraction * Float(g.sourceAtoms) else { return nil }
 
         // How far the kept cards reach from their own centres (area-weighted mean of each card's
         // farthest source vertex): what enlarging them pushes outward.
@@ -117,7 +146,7 @@ public struct SignackCardSimplifier: SignackSimplifier {
             }
         }
         let spacing = { (n: Int) in (g.sourceArea / Float(max(n, 1))).squareRoot() }
-        let error = max(0, spacing(kept.count) - spacing(g.sourceAtoms))
+        let error = max(floorError, spacing(kept.count) - spacing(g.sourceAtoms))
         return SignackGroupOutput(triangles: out, atoms: outAtoms, newVertices: newVerts, error: error)
     }
 }
