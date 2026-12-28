@@ -2562,7 +2562,7 @@ kernel void illumi_rt_lighting_tlas(
     // pass had no such floor and shipped visible edge jitter because of it. Lower this
     // and read `secondaryConeVisible` in IlluminatoramaSecondary.h first.
     float roughness = max(0.045, float(nrH.b));
-    if (u.leafFacesViewer != 0u) roughness = leafGlossRoughness(roughness, float(nrH.a));   // DH-2050
+    if (u.leafFacesViewer == 1u) roughness = leafGlossRoughness(roughness, float(nrH.a));   // DH-2050
     float3 albedo = float3(amH.rgb);
     // DH-1301 — `albedoMetallic.a`: metalness, or (negative) a pure dielectric's diffuse roughness.
     float  metallicRT = illumiUnpackMetallic(amH.a);
@@ -3083,7 +3083,8 @@ kernel void illumi_rt_lighting_tlas(
         // Not on a leaf (`normalRoughness.a` < 0.5): the deferred pass keeps 12 % of a leaf's sky reflection, because a
         // crown of flat cards at full strength mirrors the sky and turns blue-grey. Its stand-in already carries that cut.
         // (DH-2050: tried traced, sky only where the crown is open. Still frosted the crowns; Cycles shows no such veil.)
-        const bool skyOnMiss = (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u && nrH.a >= 0.5h;
+        const bool skyOnMiss = (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u
+            && (nrH.a >= 0.5h || ((u.leafFacesViewer & 2u) != 0u && nrH.a > half(kLeafPhysicalTagMin)));   // DH-2091
         isect.accept_any_intersection(false);
         // DH-1961 — with the coat traced (`kPathFlagCoatTraced`) each sample traces BOTH lobes, the base and the coat,
         // each at its own roughness and carrying its own weight (as a ratio to `fres`, which multiplies the average
