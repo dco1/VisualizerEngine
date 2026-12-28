@@ -21,6 +21,12 @@ public final class SignackGPUCut: @unchecked Sendable {
     let counters: MTLBuffer
     /// DH-1465 — per cluster, bit v set when it can land in shadow view v.
     let viewMask: MTLBuffer
+    /// DH-2102 — the clusters classify put in the cut, and the write pass's threadgroup count over them.
+    let chosen: MTLBuffer
+    let writeArgs: MTLBuffer
+    /// Send the write pass the listed clusters only. Off = a threadgroup for every cluster of the hierarchy, almost all of
+    /// which read one flag and leave (the A/B lever; the picture is the same).
+    public nonisolated(unsafe) static var writesListedClustersOnly = getenv("VIZ_SIGNACK_WRITE_ALL") == nil
     /// DH-1465 — indices the per-view pool (after the main output, `[C, C + pool)`) holds.
     public let shadowViewPool: Int
     /// DH-1465 — this frame's shadow views (object-space frustums; at most
@@ -43,8 +49,13 @@ public final class SignackGPUCut: @unchecked Sendable {
               let args = device.makeBuffer(length: SignackGPUDrawArgs.bufferLength, options: .storageModeShared),
               let flags = device.makeBuffer(length: max(4, hierarchy.clusterCount), options: .storageModeShared),
               let counters = device.makeBuffer(length: 128, options: .storageModeShared),
-              let mask = device.makeBuffer(length: max(4, hierarchy.clusterCount), options: .storageModeShared)
+              let mask = device.makeBuffer(length: max(4, hierarchy.clusterCount), options: .storageModeShared),
+              let chosen = device.makeBuffer(length: max(4, hierarchy.clusterCount * 4), options: .storageModePrivate),
+              let writeArgs = device.makeBuffer(length: 16, options: .storageModePrivate)
         else { return nil }
+        chosen.label = "\(label).chosen"; writeArgs.label = "\(label).writeArgs"
+        self.chosen = chosen
+        self.writeArgs = writeArgs
         memset(mask.contents(), 0, mask.length)
         mask.label = "\(label).viewMask"
         viewMask = mask
@@ -67,6 +78,7 @@ public final class SignackGPUCut: @unchecked Sendable {
     /// Bytes this instance holds on the GPU (its output + bookkeeping; the DAG is the type's).
     public var instanceBytes: Int {
         outputIndices.length + outputClusterIDs.length + drawArgs.length + flags.length + counters.length + viewMask.length
+            + chosen.length + writeArgs.length
     }
 
     /// Encode this instance's select → compact → finalize for `view` into `encoder` (serial).
@@ -82,6 +94,7 @@ public final class SignackGPUCut: @unchecked Sendable {
     func bind(view: SignackView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
         var u = SignackGPUCutUniforms(view: view, clusterCount: hierarchy.clusterCount,
                                       capacity: hierarchy.maxCutIndices)
+        u.listed = Self.writesListedClustersOnly ? 1 : 0
         // Routing needs a threadgroup per cluster with a thread per triangle (≤ 128).
         var route = SignackGPURouteUniforms(objectToClip: matrix_identity_float4x4, viewport: .zero, maxSpan: 0, vertexStride: 0)
         if let r = routing, r.maxArea > 0, pipelines.write.maxTotalThreadsPerThreadgroup >= 128 {
@@ -103,6 +116,8 @@ public final class SignackGPUCut: @unchecked Sendable {
         enc.setBuffer(outputClusterIDs, offset: 0, index: 7)
         SignackGPUShadowViewUniforms(shadowViews, poolCapacity: shadowViewPool).bind(enc, index: 10)
         enc.setBuffer(viewMask, offset: 0, index: 11)
+        enc.setBuffer(chosen, offset: 0, index: 13)
+        enc.setBuffer(writeArgs, offset: 0, index: 14)
         SignackGPUOcclusion.bind(occlusion, enc, buffer: 12, texture: 0, fallback: pipelines.blankHiZ)
     }
 
@@ -115,16 +130,19 @@ public final class SignackGPUCut: @unchecked Sendable {
             let w = min(64, pipelines.classify.maxTotalThreadsPerThreadgroup)
             enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
-        case .viewsPrefix:   // DH-1465: each view's pool range, before any cluster is copied
-            guard !shadowViews.isEmpty else { return }
+        case .viewsPrefix:   // DH-1465: each view's pool range, before any cluster is copied; DH-2102: the write pass's size
             enc.setComputePipelineState(pipelines.viewsPrefix)
             enc.dispatchThreads(one, threadsPerThreadgroup: one)
         case .write:
             enc.setComputePipelineState(pipelines.write)
             // ≤128 triangles per cluster: one thread per triangle (each copies its 3 indices' worth by stride).
             let tg = min(128, pipelines.write.maxTotalThreadsPerThreadgroup)
-            enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+            let perGroup = MTLSize(width: tg, height: 1, depth: 1)
+            if Self.writesListedClustersOnly {
+                enc.dispatchThreadgroups(indirectBuffer: writeArgs, indirectBufferOffset: 0, threadsPerThreadgroup: perGroup)
+            } else {
+                enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: perGroup)
+            }
         case .finalize:
             enc.setComputePipelineState(pipelines.finalize)
             enc.dispatchThreads(one, threadsPerThreadgroup: one)

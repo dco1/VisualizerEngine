@@ -43,7 +43,8 @@ public struct SignackGPUCutUniforms: Sendable, Equatable {
     /// S4 — projected triangle area (px²) below which an on-screen triangle goes to the software
     /// rasterizer (`SignackGPURouting.maxArea`); 0 = none.
     public var softArea: Float
-    var pad1: UInt32 = 0
+    /// DH-2102 — nonzero: the write pass visits only the clusters classify listed.
+    var listed: UInt32 = 0
 
     /// A plane every sphere is inside (used when the view carries no frustum).
     static let passPlane = SIMD4<Float>(0, 0, 0, 1e30)

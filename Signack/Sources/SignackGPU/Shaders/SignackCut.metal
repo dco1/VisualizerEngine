@@ -7,8 +7,9 @@
 //                             cluster's padded bounds. flag 0 = not in the cut, 1 = in the cut but
 //                             off screen (shadow casters only), 2 = in the cut and on screen,
 //                             3 = on screen but OCCLUDED (DH-1466 Hi-Z; shadow casters only, like 1).
-//                             Off-screen indices are counted.
-//   2. signack_cut_write      one THREADGROUP per cluster: thread 0 claims an output range with one
+//                             Off-screen indices are counted. Every cluster of the cut is LISTED
+//                             (DH-2102): the write pass visits those only.
+//   2. signack_cut_write      one THREADGROUP per listed cluster (indirect): thread 0 claims an output range with one
 //                             atomic, every thread copies one triangle — and (S3) stamps the
 //                             cluster id of each output triangle, so a visibility-buffer triangle id
 //                             names its cluster with one load. Off-screen clusters fill
@@ -68,7 +69,7 @@ struct SignackGPUCutUniforms {
     uint   cull;            // 0 = no frustum test (every cut cluster is "on screen")
     uint   capacity;        // indices the output buffer holds
     float  softArea;        // S4: on-screen triangles projecting < this many px² go soft (0 = none)
-    uint   _pad1;
+    uint   listed;          // DH-2102: the write pass is sent the clusters classify listed, not every cluster
 };
 static_assert(sizeof(SignackGPUCutUniforms) == 144, "mirror of Swift SignackGPUCutUniforms");
 
@@ -152,6 +153,7 @@ static bool signack_occluded(float3 c, float r, constant SignackOcclusionUniform
 // counters[0] off-screen indices (classify), [1] off-screen cursor, [2] on-screen hardware cursor,
 // [3] soft cursor (counted down from the top of the buffer), [4] whole-cut indices (classify),
 // [5] occluded clusters (DH-1466; finalize copies it to args + 384 for the census);
+// [6] clusters listed for the write pass (DH-2102);
 // DH-1465: [8 + v] view v's indices (classify), [16 + v] its write cursor, [24 + v] its pool base.
 
 /// `SignackView.projectedError` — conservative pixels of `err` measured at sphere `s`.
@@ -172,6 +174,7 @@ kernel void signack_cut_classify(
     constant SignackGPUShadowViews& V          [[buffer(10)]],  // DH-1465
     device uchar*                   viewMask   [[buffer(11)]],
     constant SignackOcclusionUniforms& O       [[buffer(12)]],  // DH-1466
+    device uint*                    chosen     [[buffer(13)]],  // DH-2102
     texture2d<float, access::read>  hzb        [[texture(0)]],
     uint i                                     [[thread_position_in_grid]])
 {
@@ -183,6 +186,7 @@ kernel void signack_cut_classify(
     uchar f = 0;
     if (inCut) {
         f = 2;
+        chosen[atomic_fetch_add_explicit(&counters[6], 1u, memory_order_relaxed)] = i;
         if (U.cull != 0) {
             float r = c.bounds.w + U.boundsPad;
             for (uint p = 0; p < 6; ++p) {
@@ -217,12 +221,16 @@ kernel void signack_cut_classify(
 }
 
 /// DH-1465 — one thread: give every shadow view its pool range, in view order (cascades first).
+/// DH-2102 — and size the write pass: one threadgroup per listed cluster.
 kernel void signack_cut_views_prefix(
     constant SignackGPUShadowViews& V          [[buffer(10)]],
     device atomic_uint*             counters   [[buffer(3)]],
+    device SignackDispatchArgs*     writeArgs  [[buffer(14)]],
     uint i                                     [[thread_position_in_grid]])
 {
     if (i != 0) return;
+    writeArgs->x = atomic_load_explicit(&counters[6], memory_order_relaxed);
+    writeArgs->y = 1u; writeArgs->z = 1u;
     uint total = atomic_load_explicit(&counters[4], memory_order_relaxed);
     uint cursor = 0;
     for (uint v = 0; v < V.count; ++v) {
@@ -264,11 +272,13 @@ kernel void signack_cut_write(
     device const uchar*             vertices   [[buffer(9)]],   // S4: the host's vertex buffer
     constant SignackGPUShadowViews& V          [[buffer(10)]],  // DH-1465
     device const uchar*             viewMask   [[buffer(11)]],
-    uint cid                                   [[threadgroup_position_in_grid]],
+    device const uint*              chosen     [[buffer(13)]],  // DH-2102
+    uint group                                 [[threadgroup_position_in_grid]],
     uint t                                     [[thread_position_in_threadgroup]],
     uint tgSize                                [[threads_per_threadgroup]])
 {
-    if (cid >= U.clusterCount) return;
+    if (group >= U.clusterCount) return;
+    uint cid = U.listed != 0 ? chosen[group] : group;
     uchar f = flags[cid];
     if (f == 0) return;                          // uniform across the threadgroup
     uint start = clusters[cid].indexStart;
