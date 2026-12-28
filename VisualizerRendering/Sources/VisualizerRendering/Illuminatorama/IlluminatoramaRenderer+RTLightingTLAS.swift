@@ -241,8 +241,11 @@ extension IlluminatoramaRenderer {
             rts.rtLastRebuildMs = (CACurrentMediaTime() - t0) * 1000
             if swapShaped { rts.rtLastSwapRebuildMs = rts.rtLastRebuildMs }
             rts.rtTLASTopologyHash = topo
+            // A rebuild for raster-only draws alone holds the geometry it held: the grid's light stands (Daydream DH-2098).
+            let same = lgi.instant && Self.liveGIIgnoresUntracedMotion && !lgi.tracedMovedSinceSync && !rtGlassEnabled
+                && rts.rtTLASBuiltCurveVersion == rts.rtCurveSyncVersion
             rts.rtTLASBuiltCurveVersion = rts.rtCurveSyncVersion
-            if liveGIRT { lgi.framesSinceSync = 0; lgi.status.tlasSyncs += 1; liveGINoteChange(.rebuilt) }
+            if liveGIRT { lgi.framesSinceSync = 0; lgi.status.tlasSyncs += 1; lgi.tracedMovedSinceSync = false; if !same { liveGINoteChange(.rebuilt) } }
         } else {
             rts.rtConsecutiveRebuilds = 0   // stable topology this frame → reset
             // DH-0622 — cards otherwise bake only in `rebuildRTAccel`, i.e. on a topology change,

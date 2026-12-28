@@ -75,6 +75,8 @@ public struct IlluminatoramaLiveGIStatus: Equatable, Sendable {
     public var updates = 0
     /// TLAS syncs (rebuild or refit) made on this feature's behalf since the last reset.
     public var tlasSyncs = 0
+    /// What the last change was: the number in the lighting fingerprint that moved (Daydream DH-2098).
+    public var lastChange = ""
     /// Frames an update was held back because the scene had not settled.
     public var deferredFrames = 0
     /// Probes on the update list (in a room, never traced, or this sweep's share of the rest).
@@ -168,6 +170,8 @@ final class LiveGIState {
     var instantStableFrames = 2
     /// Geometry has moved since the last solve was asked for (the one-frame mode).
     var sceneMoved = false
+    /// Something a ray can meet has moved since the TLAS was last made to follow the scene.
+    var tracedMovedSinceSync = true
     var maxLitPoints = 1024
     var solveOwed = true
     var censusOwed = true
@@ -268,6 +272,7 @@ extension IlluminatoramaRenderer {
     public func liveGINoteChange(_ kind: LiveGIChange = .scene) {
         lgi.solveOwed = true
         if kind == .rebuilt { lgi.censusOwed = true }
+        if kind == .scene || kind == .rebuilt { lgi.status.lastChange = "\(kind): \(gbs.instanceMotion)" }
         switch kind {
         case .scene, .rebuilt:
             lgi.sweepsSinceScene = 0
@@ -453,6 +458,9 @@ extension IlluminatoramaRenderer {
             [l.position.x, l.position.y, l.position.z, l.direction.x, l.direction.y, l.direction.z, l.outerCone, l.radius,
              l.color.x, l.color.y, l.color.z]
         })
+        // (The one-frame solve reads its windows from `liveGIOpenings`, above, never the frame's area lights: those are the
+        // view's own, and their count and colour follow the camera. Daydream DH-2098.)
+        if lgi.instant, Self.liveGIIgnoresUntracedMotion { f[8] = 0; return f }
         f += ordered(areaLights.map { l in
             [l.center.x, l.center.y, l.center.z, l.ex.x, l.ex.y, l.ex.z, l.ey.x, l.ey.y, l.ey.z,
              l.color.x, l.color.y, l.color.z, l.belowColor.x, l.belowColor.y, l.belowColor.z]
@@ -467,12 +475,14 @@ extension IlluminatoramaRenderer {
         let now = liveGILightingFingerprint()
         let was = lgi.lightingSeen
         var sun = false, lights = now.count != was.count
+        if lights { lgi.status.lastChange = "lights: point \(pointLights.count) spot \(spotLights.count) area \(areaLights.count)" }
         // The sky's generation is a COUNTER, compared exactly and on its own (DH-1977). Among the floats
         // under the 2 % rule it was a change whenever it had grown by 2 % of itself: a solve every few
         // bakes early in a session, and none at all for a real change of sky late in one.
-        if lgi.instant, lgi.skyGeneration != lgi.skyGenerationSeen { lgi.skyGenerationSeen = lgi.skyGeneration; lights = true }
+        if lgi.instant, lgi.skyGeneration != lgi.skyGenerationSeen { lgi.skyGenerationSeen = lgi.skyGeneration; lights = true; lgi.status.lastChange = "sky" }
         if !lights {
             for i in now.indices where abs(now[i] - was[i]) > 0.02 * max(1, abs(was[i])) {
+                lgi.status.lastChange = "number \(i) of \(now.count): \(was[i]) to \(now[i])"
                 if i < 6 { sun = true } else { lights = true; break }
             }
         }

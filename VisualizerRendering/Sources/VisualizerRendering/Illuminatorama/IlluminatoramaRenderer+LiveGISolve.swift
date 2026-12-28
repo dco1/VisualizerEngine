@@ -163,9 +163,32 @@ extension IlluminatoramaRenderer {
 
     // MARK: when the scene is a change
 
+    /// Only what a ray can meet changes the grid's light (Daydream DH-2098). A tree out in the view steps to another level of
+    /// detail as the camera turns, in raster-only draws; taken for a new house, each step cost a census and two whole-grid
+    /// solves, 60 to 90 ms. `VIZ_LIVEGI_ANY_MOTION=1` starts it as it was.
+    nonisolated(unsafe) public static var liveGIIgnoresUntracedMotion = ProcessInfo.processInfo.environment["VIZ_LIVEGI_ANY_MOTION"] != "1"
+
+    /// Do the two lists hold the same draws in the same places, raster-only ones left out? Both are the same up to `from`.
+    nonisolated static func sameTracedShapes(_ a: [InstanceRef], _ b: [InstanceRef], from: Int) -> Bool {
+        a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in
+                let full = IlluminatoramaInstance.rtExcludeFully
+                var i = from, j = from
+                while true {
+                    while i < pa.count, pa[i].data.rtExclude == full { i += 1 }
+                    while j < pb.count, pb[j].data.rtExclude == full { j += 1 }
+                    guard i < pa.count, j < pb.count else { return i >= pa.count && j >= pb.count }
+                    guard pa[i].data.rtExclude == pb[j].data.rtExclude,
+                          sameShadowShape(pa.baseAddress! + i, pb.baseAddress! + j) else { return false }
+                    i += 1; j += 1
+                }
+            }
+        }
+    }
+
     /// Geometry moved this frame. Called once a frame from `updateRTAccel`, whoever the TLAS's clients are.
     func liveGITrackSceneMotion() {
-        if lgi.instant, gbs.instanceShapeStableFrames == 0 { lgi.sceneMoved = true }
+        if lgi.instant, gbs.tracedShapeStableFrames == 0 { lgi.sceneMoved = true; lgi.tracedMovedSinceSync = true }
     }
 
     /// A scene that moved and has now stopped is ONE change, noted the frame it stops — not one per
@@ -173,7 +196,7 @@ extension IlluminatoramaRenderer {
     /// behind the piece), and not at all for what only changes its surface every frame (a television's
     /// flicker, a selection's glow). Called where the TLAS is known to hold this frame's geometry.
     func liveGINoteSettledMove() {
-        guard lgi.instant, lgi.sceneMoved, gbs.instanceShapeStableFrames >= lgi.instantStableFrames else { return }
+        guard lgi.instant, lgi.sceneMoved, gbs.tracedShapeStableFrames >= lgi.instantStableFrames else { return }
         lgi.sceneMoved = false
         liveGINoteChange()
     }
@@ -188,7 +211,7 @@ extension IlluminatoramaRenderer {
         liveGINoteLightingChanges()
         // (A solve is owed only where there is a probe to solve: a house whose rooms hold none owes nothing, for ever.)
         let owes = lgi.censusOwed || lgi.censusFlag.inFlight || lgi.censusFlag.hasLanded || (lgi.solveOwed && lgi.liveCount > 0)
-        let stopped = lgi.sceneMoved && gbs.instanceShapeStableFrames >= lgi.instantStableFrames
+        let stopped = lgi.sceneMoved && gbs.tracedShapeStableFrames >= lgi.instantStableFrames
         if rts.rtTLAS == nil || owes || stopped { return false }
         if lgi.sceneMoved { lgi.status.deferredFrames += 1; lgi.syncOwed = true }
         return true

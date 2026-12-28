@@ -63,6 +63,7 @@ extension IlluminatoramaRenderer {
         if Self.sameInstances(instances, gbs.lastUploadedInstances) {
             gbs.instanceStableFrames += 1
             gbs.instanceShapeStableFrames += 1
+            gbs.tracedShapeStableFrames += 1
         } else {
             // Full content changed. Distinguish "geometry moved" from "only a
             // material/emission animated" (the canonical case: a powered-on TV's
@@ -79,7 +80,12 @@ extension IlluminatoramaRenderer {
             let firstShapeDiff = sameLength ? Self.firstShadowShapeDifference(instances, gbs.lastUploadedInstances) : 0
             let shapeHeld = firstShapeDiff == nil
             gbs.instanceShapeStableFrames = shapeHeld ? gbs.instanceShapeStableFrames + 1 : 0
+            let tracedHeld = shapeHeld || (liveGIWanted && lgi.instant && Self.liveGIIgnoresUntracedMotion
+                                           && Self.sameTracedShapes(instances, gbs.lastUploadedInstances, from: firstShapeDiff ?? 0))
+            gbs.tracedShapeStableFrames = tracedHeld ? gbs.tracedShapeStableFrames + 1 : 0
             if let firstShapeDiff {   // DH-1590 (+ DH-1668: timed — the swap diff reads mesh contents)
+                let was = gbs.lastUploadedInstances, at = firstShapeDiff
+                gbs.instanceMotion = (was.count, instances.count, at, at < was.count ? was[at].meshKind : nil, at < instances.count ? instances[at].meshKind : nil)
                 let t0 = CACurrentMediaTime()
                 recordShadowCasterChange(old: gbs.lastUploadedInstances, new: instances, from: firstShapeDiff)
                 shd.lastCasterRecordMs = (CACurrentMediaTime() - t0) * 1000
@@ -102,6 +108,7 @@ extension IlluminatoramaRenderer {
         if Self.staticSkipDisabled {
             gbs.instanceStableFrames = 0
             gbs.instanceShapeStableFrames = 0
+            gbs.tracedShapeStableFrames = 0
             gls.glassStableFrames = 0
         }
     }

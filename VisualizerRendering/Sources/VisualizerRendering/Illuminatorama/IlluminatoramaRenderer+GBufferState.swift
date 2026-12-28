@@ -18,6 +18,11 @@ final class GBufferState {
     /// can gate on, because they never read materials or emission. Always ≥
     /// `instanceStableFrames`.
     var instanceShapeStableFrames: Int = 0
+    /// Frames since something a ray can meet last moved, came or went (`rtExcludeFully` draws do not count). Kept only for the
+    /// one-frame bounced-light grid; otherwise it follows `instanceShapeStableFrames`.
+    var tracedShapeStableFrames: Int = 0
+    /// The last change of shape: how many draws there were and are, and the first one that differs.
+    var instanceMotion: (was: Int, now: Int, at: Int, old: IlluminatoramaRenderer.MeshKind?, new: IlluminatoramaRenderer.MeshKind?) = (0, 0, 0, nil, nil)
 
     /// True when any current instance self-oscillates in the vertex shader
     /// (swayMode 2, the top-pivot pendulum, or 3, the wind hinge flap): its silhouette animates with
