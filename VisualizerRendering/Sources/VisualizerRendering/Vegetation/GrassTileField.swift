@@ -105,12 +105,13 @@ public final class GrassTileField {
     /// hold exactly those blades. false regenerates every step. An A/B lever.
     public var skipsUnchangedSteps = true
     /// A step whose wind and time are the last one's moved no blade: only WHICH blades are generated changed. true lets the
-    /// sun's kept maps hold through such steps (Daydream DH-2093); the maps are drawn once more when the camera stops.
+    /// sun's kept maps hold through such steps (Daydream DH-2093). Blades made since a map was drawn join it when it is next
+    /// fitted: when the view leaves it, or after `sunCascadeTurnFrames`. Not when the camera stops: a tick refused by a busy
+    /// GPU steps the lawn under a held camera too, and looks the same from here.
     nonisolated(unsafe) public static var sunMapsHoldThroughCameraSteps = getenv("VIZ_GRASS_HOLD_SUN").map { atoi($0) != 0 } ?? true
     /// Sun cascades from this one outward draw NO blades (3 = every cascade draws them, as shipped).
     /// A look lever: 1 keeps blade shadows in the nearest cascade only, 0 drops them (DH-1772).
     public var shadowCascadeLimit = 3 { didSet { if shadowCascadeLimit != oldValue { applyShadowCascadeLimit() } } }
-    private var sunMapsOwed = false      // a kept sun map may lack blades generated since it was drawn
     /// Generates actually encoded (a skipped step does not count).
     public private(set) var generateCount = 0
     private let resetPipeline: MTLComputePipelineState
@@ -259,14 +260,12 @@ public final class GrassTileField {
         for p in viewPlanes(camera: camera) { asked += [p.x, p.y, p.z, p.w] }
         if skipsUnchangedSteps, asked == lastStep {
             // Nothing rewrote the blades, so the sun's shadow maps of them still hold.
-            if let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, !sunMapsOwed) }
-            sunMapsOwed = false
+            if let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, true) }
             return
         }
         let onlyCamera = lastStep.map { $0.count > 6 && Array($0[3 ... 5]) == Array(asked[3 ... 5]) } ?? false
         encodeGenerate(camera: camera, time: time, windScale: windScale)
-        sunMapsOwed = onlyCamera && Self.sunMapsHoldThroughCameraSteps
-        if sunMapsOwed, let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, true) }
+        if onlyCamera, Self.sunMapsHoldThroughCameraSteps, let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, true) }
         lastStep = asked
     }
 
