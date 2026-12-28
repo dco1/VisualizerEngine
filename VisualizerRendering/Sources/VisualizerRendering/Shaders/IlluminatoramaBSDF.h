@@ -100,6 +100,7 @@ using namespace metal;
 /// RTInstUniforms.pathFlags bit 14 (16384) — the same switch for the ray-traced lighting kernel.
 #define kPathFlagDiffuseRoughness     16384u
 
+#include "IlluminatoramaReal.h"
 #include "IlluminatoramaDiffuseRoughness.h"
 #include "IlluminatoramaMaterialLayers.h"   // DH-1300 — the per-material specular F0
 
@@ -213,56 +214,56 @@ static inline float microfibreOverMean(float r, float3 N, float3 V, float3 wi) {
 struct LayeredEnergy {
     /// Turquin 2019 multiple-scattering factor for the DIRECT GGX lobe: `1 + F0·(1 − Ed)/Ed`.
     /// Exact (furnace = 1) at F0 = 1 by construction; 1 when multiscatter is off.
-    float3 specDirectMS;
+    real3 specDirectMS;
     /// Diffuse weight under a punctual / area light, `(1 − m)·(1 − E_spec,direct(μo))`. Replaces
     /// `(1 − F(H·V))(1 − m)` — the base receives exactly what the specular layer passes down.
-    float3 diffuseDirect;
+    real3 diffuseDirect;
     /// The environment BRDF: specular albedo incl. Fdez-Agüera multiple scattering,
     /// `FssEss + FmsEms` — what the prefiltered radiance is multiplied by.
-    float3 envSpec;
+    real3 envSpec;
     /// Diffuse weight under the environment, `(1 − m)·(1 − envSpec)` (Fdez-Agüera 2019 §5).
-    float3 diffuseEnv;
+    real3 diffuseEnv;
     /// The sheen layer's albedo scaling of everything under it: `1 − s·max(c_sheen)·Es(μo)`.
-    float  baseUnderSheen;
+    real  baseUnderSheen;
     /// Directional albedo of the sheen lobe at μo — the environment arm's magnitude.
-    float  sheenAlbedo;
+    real  sheenAlbedo;
     /// Daydream DH-1316 — the sheen lobe takes the dye's colour (`clothSheenColorDyed`).
     bool   dyedSheen;
     /// Daydream DH-2080 — the direct sheen is the microfibre lobe, not Charlie.
     bool   microfibre;
     /// Daydream DH-1301 — the pixel's diffuse roughness (OpenPBR `base_diffuse_roughness`, EON);
     /// 0 ⇒ Lambert. Read by `brdf` / `brdfDiffuse` (the full lobe, per light direction).
-    float  diffuseRoughness;
+    real  diffuseRoughness;
     /// E_EON(μo)/ρ — what every INTEGRATED source (area lights, IBL, ambient) multiplies ρ by; 1 ⇒ Lambert.
-    float3 eonAlbedoRatio;
+    real3 eonAlbedoRatio;
     /// Whether the multiscatter / diffuse-weight half is live (else callers keep the legacy terms).
     bool   multiscatter;
     /// Daydream DH-1300 — the dielectric base's F0 (OpenPBR `specular_weight · F0(specular_ior)`,
     /// tinted by `specular_color`; IlluminatoramaMaterialLayers.h). What every lobe's
     /// `mix(F0, albedo, metallic)` mixes from; the literal 0.04 unless the material set one.
-    float3 dielectricF0;
+    real3 dielectricF0;
     /// Daydream DH-1309 — the COAT as a layer (`layeredWithCoat`). `coatOn` false ⇒ every caller keeps
     /// its pre-DH-1309 expression and the fields below are unread.
     bool   coatOn;
-    float  coatWeight;        // OpenPBR coat_weight (the instance's clearcoat strength)
-    float  coatRoughness;     // perceptual; the LUT's axis
-    float  coatF0;            // F0 of the coat interface (0.04 = IOR 1.5)
-    float  coatSpecMS;        // Turquin multiple-scattering factor of the coat's direct lobe
+    real  coatWeight;        // OpenPBR coat_weight (the instance's clearcoat strength)
+    real  coatRoughness;     // perceptual; the LUT's axis
+    real  coatF0;            // F0 of the coat interface (0.04 = IOR 1.5)
+    real  coatSpecMS;        // Turquin multiple-scattering factor of the coat's direct lobe
     /// Daydream DH-2060 — the coat's own SMOOTH normal (`illumiMaterialHasCoatNormal`): its direct highlight is laid out
     /// about this, as its traced reflection is (DH-1961). (0,0,0) ⇒ the shading normal, bit for bit.
-    float3 coatN;
-    float  coatEnvAlbedo;     // E_env(F0c, μo): the coat's environment lobe albedo (× prefiltered radiance)
+    real3 coatN;
+    real  coatEnvAlbedo;     // E_env(F0c, μo): the coat's environment lobe albedo (× prefiltered radiance)
     /// What reaches the base and comes back out under a punctual / area light: `1 − w·E_coat,direct(μo)`
     /// (the coat lobe's OWN directional albedo, from the DFG LUT) — × the coat tint (DH-1298).
-    float3 underCoatDirect;
+    real3 underCoatDirect;
     /// …and under the environment: `1 − w·E_coat,env(μo)`, × the tint.
-    float3 underCoatEnv;
+    real3 underCoatEnv;
     /// DH-1298 — the base's DIFFUSE darkening under the coat (internal reflection; 1 = none).
-    float3 coatDarken;
+    real3 coatDarken;
     /// DH-1014 thin film — the view-angle tint on the base's F0 (`illumiThinFilmTint`). `filmOn` false
     /// ⇒ `layeredBaseF0` is the historical `mix(dielectricF0, albedo, metallic)`, bit for bit.
     bool   filmOn;
-    float3 filmTint;
+    real3 filmTint;
     /// Daydream DH-1306 — `kFrameFlagGGXRelativeGuard`: the direct GGX lobe's D uses the relative guard
     /// and widens by the light's angular size. false ⇒ the historical `distributionGGX`, bit for bit.
     bool   ggxRelative;
@@ -275,8 +276,8 @@ struct LayeredEnergy {
 /// The base's F0 every lobe mixes from: `mix(dielectricF0, albedo, metallic)`, times the thin film's
 /// tint (saturated, so a film can recolour a reflection but never push a lobe past 1) when one is on.
 static inline float3 layeredBaseF0(LayeredEnergy e, float3 albedo, float metallic) {
-    float3 f0 = mix(e.dielectricF0, albedo, metallic);
-    return e.filmOn ? saturate(f0 * e.filmTint) : f0;
+    float3 f0 = mix(float3(e.dielectricF0), albedo, metallic);
+    return e.filmOn ? saturate(f0 * float3(e.filmTint)) : f0;
 }
 
 /// Daydream DH-2052 — the exact unpolarised Fresnel of a non-metal whose head-on reflectance is `f0`, over Schlick's fit
@@ -322,22 +323,22 @@ static inline float3 layeredEnvSpecular(float3 F0, float2 dfg) {
 /// in IlluminatoramaLighting.metal shares the hazard — DH-1307.)
 static inline LayeredEnergy layeredOff() {
     LayeredEnergy e;
-    e.specDirectMS = float3(1.0);
-    e.diffuseDirect = float3(1.0);
-    e.envSpec = float3(0.0);
-    e.diffuseEnv = float3(1.0);
+    e.specDirectMS = real3(1.0);
+    e.diffuseDirect = real3(1.0);
+    e.envSpec = real3(0.0);
+    e.diffuseEnv = real3(1.0);
     e.baseUnderSheen = 1.0;
     e.sheenAlbedo = 0.0;
     e.dyedSheen = false;
     e.microfibre = false;
     e.multiscatter = false;
     e.diffuseRoughness = 0.0;
-    e.eonAlbedoRatio = float3(1.0);
-    e.dielectricF0 = float3(0.04);
+    e.eonAlbedoRatio = real3(1.0);
+    e.dielectricF0 = real3(0.04);
     e.coatOn = false; e.coatWeight = 0.0; e.coatRoughness = 0.08; e.coatF0 = 0.04;
-    e.coatSpecMS = 1.0; e.coatEnvAlbedo = 0.0; e.coatN = float3(0.0);
-    e.underCoatDirect = float3(1.0); e.underCoatEnv = float3(1.0); e.coatDarken = float3(1.0);
-    e.filmOn = false; e.filmTint = float3(1.0);
+    e.coatSpecMS = 1.0; e.coatEnvAlbedo = 0.0; e.coatN = real3(0.0);
+    e.underCoatDirect = real3(1.0); e.underCoatEnv = real3(1.0); e.coatDarken = real3(1.0);
+    e.filmOn = false; e.filmTint = real3(1.0);
     e.ggxRelative = false; e.exactSmith = false; e.exactFresnel = false;
     return e;
 }
@@ -356,17 +357,17 @@ static inline LayeredEnergy layeredEnergy(float3 albedo, float metallic,
                                           bool dyedSheen = false,
                                           bool filmOn = false, float3 filmTint = float3(1.0)) {
     LayeredEnergy e = layeredOff();
-    e.dielectricF0 = dielectricF0;     // DH-1300
+    e.dielectricF0 = real3(dielectricF0);     // DH-1300
     e.dyedSheen = dyedSheen;           // DH-1316
-    e.filmOn = filmOn; e.filmTint = filmTint;   // DH-1014 thin film
+    e.filmOn = filmOn; e.filmTint = real3(filmTint);   // DH-1014 thin film
     float3 F0 = layeredBaseF0(e, albedo, metallic);
     e.multiscatter = multiscatter;
     e.diffuseRoughness = 0.0;          // set by `layeredWithDiffuseRoughness`
-    e.eonAlbedoRatio = float3(1.0);
-    e.envSpec = layeredEnvSpecular(F0, lut.xy);
+    e.eonAlbedoRatio = real3(1.0);
+    e.envSpec = real3(layeredEnvSpecular(F0, lut.xy));
     if (multiscatter) {
         float Ed = clamp(lut.z, 1e-3, 1.0);
-        e.specDirectMS = 1.0 + F0 * ((1.0 - Ed) / Ed);
+        e.specDirectMS = real3(1.0 + F0 * ((1.0 - Ed) / Ed));
         // The direct lobe's Fresnel-weighted albedo. The LUT carries the direct lobe's total
         // (Ed, F = 1) but not its Fresnel split, so the split is taken from the env lobe's
         // (A, B) at the same texel — G is the only difference between the two lobes and it
@@ -375,13 +376,13 @@ static inline LayeredEnergy layeredEnergy(float3 albedo, float metallic,
         // 0.990…1.000 from roughness 0.2 up (IlluminatoramaLayeredBSDFFurnaceTests).
         float  AB = max(lut.x + lut.y, 1e-4);
         float3 EssDirect = Ed * (F0 * lut.x + lut.y) / AB;
-        float3 EspecDirect = saturate(EssDirect * e.specDirectMS);
-        e.diffuseDirect = (1.0 - metallic) * (1.0 - EspecDirect);
-        e.diffuseEnv    = (1.0 - metallic) * (1.0 - saturate(e.envSpec));
+        float3 EspecDirect = saturate(EssDirect * float3(e.specDirectMS));
+        e.diffuseDirect = real3((1.0 - metallic) * (1.0 - EspecDirect));
+        e.diffuseEnv    = real3((1.0 - metallic) * (1.0 - saturate(float3(e.envSpec))));
     } else {
-        e.specDirectMS  = float3(1.0);
-        e.diffuseDirect = float3(1.0 - metallic);   // not read on the legacy path
-        e.diffuseEnv    = float3(1.0 - metallic);   // not read on the legacy path
+        e.specDirectMS  = real3(1.0);
+        e.diffuseDirect = real3(1.0 - metallic);   // not read on the legacy path
+        e.diffuseEnv    = real3(1.0 - metallic);   // not read on the legacy path
     }
     e.sheenAlbedo = saturate(sheenLutA);
     e.baseUnderSheen = 1.0;
@@ -399,7 +400,7 @@ static inline LayeredEnergy layeredWithDiffuseRoughness(LayeredEnergy e, float3 
                                                         float diffuseRoughness, float NdotV) {
     if (!(diffuseRoughness > 0.0)) return e;
     e.diffuseRoughness = diffuseRoughness;
-    e.eonAlbedoRatio = illumiEONAlbedoRatio(albedo, diffuseRoughness, NdotV);
+    e.eonAlbedoRatio = real3(illumiEONAlbedoRatio(albedo, diffuseRoughness, NdotV));
     return e;
 }
 
@@ -439,9 +440,9 @@ static inline LayeredEnergy layeredWithCoat(LayeredEnergy e, float w, float r, f
     float EcD = saturate(Ed * (f0 * lutC.x + lutC.y) / AB * e.coatSpecMS * directScale);   // DH-2052
     e.coatEnvAlbedo = saturate(layeredEnvSpecular(float3(f0), lutC.xy).x);
     float3 t = mix(float3(1.0), tint, e.coatWeight);
-    e.underCoatDirect = (1.0 - e.coatWeight * EcD) * t;
-    e.underCoatEnv    = (1.0 - e.coatWeight * e.coatEnvAlbedo) * t;
-    e.coatDarken = darken;
+    e.underCoatDirect = real3((1.0 - e.coatWeight * EcD) * t);
+    e.underCoatEnv    = real3((1.0 - e.coatWeight * e.coatEnvAlbedo) * t);
+    e.coatDarken = real3(darken);
     return e;
 }
 
@@ -508,8 +509,8 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
     if (coatW > 0.0) {
         coat = layeredWithCoat(coat, coatW, coatR, coatF0, float4(dfgLUT.sample(cs, float2(NdotV, coatR))),
                                coatTint, coatDarken);
-        w.diffuse *= coat.underCoatEnv * coat.coatDarken;
-        w.reflection *= coat.underCoatEnv;
+        w.diffuse *= float3(coat.underCoatEnv) * float3(coat.coatDarken);
+        w.reflection *= float3(coat.underCoatEnv);
         w.coatReflection = float3(coat.coatWeight * coat.coatEnvAlbedo);   // DH-1961 — the deferred coat env's weight
     }
     // DH-1953 — a metal has no diffuse lobe. The layered branch below weighs the traced diffuse by
@@ -532,7 +533,7 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
     float sheenA = (sh && sheenStrength > 0.0) ? float(dfgLUT.sample(s, float2(NdotV, sheenRoughness)).a) : 0.0;
     LayeredEnergy e = layeredEnergy(albedo, metallic, lut, sheenA, sheenStrength, ms, sh, dielectricF0,
                                     (pathFlags & kPathFlagDyedSheen) != 0u);   // DH-1316
-    if (ms) { w.diffuse *= e.diffuseEnv; w.reflection = e.envSpec * coat.underCoatEnv; }
+    if (ms) { w.diffuse *= float3(e.diffuseEnv); w.reflection = float3(e.envSpec) * float3(coat.underCoatEnv); }
     w.diffuse *= e.baseUnderSheen;
     w.reflection *= e.baseUnderSheen;
     w.coatReflection *= e.baseUnderSheen;   // the deferred coat sits under the sheen too
@@ -743,14 +744,14 @@ static inline float smithVisibilityExact(float NdotV, float NdotL, float roughne
 /// `sourceTan` — the light's angular radius (its size over its distance); 0 = a point.
 static inline float layeredCoatDirect(float3 N, float3 V, float3 L, LayeredEnergy e, float sourceTan) {
     float turned = 1.0;      // the caller multiplies by the SHADING normal's cosine; hand it the coat's
-    if (dot(e.coatN, e.coatN) > 0.25) { turned = saturate(dot(e.coatN, L)) / max(dot(N, L), 1e-3); N = e.coatN; }
+    if (dot(float3(e.coatN), float3(e.coatN)) > 0.25) { turned = saturate(dot(float3(e.coatN), L)) / max(dot(N, L), 1e-3); N = float3(e.coatN); }
     float NdotL = dot(N, L);
     float NdotV = max(dot(N, V), 1e-4);
     if (!e.coatOn || NdotL <= 0.0) return 0.0;
     float3 H = normalize(V + L);
     float NdotH = saturate(dot(N, H));
     float VdotH = saturate(dot(V, H));
-    float a = max(e.coatRoughness * e.coatRoughness, 1e-4);
+    float a = max(float(e.coatRoughness) * float(e.coatRoughness), 1e-4);
     float aEff = min(1.0, sqrt(a * a + 0.25 * sourceTan * sourceTan));
     float D = pathGGXD(aEff, NdotH);
     float rk = e.coatRoughness + 1.0, k = rk * rk / 8.0;

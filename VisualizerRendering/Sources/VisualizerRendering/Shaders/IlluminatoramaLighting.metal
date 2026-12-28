@@ -832,8 +832,8 @@ static inline float3 brdf(
     // dropped, and the diffuse gets what the specular layer (now including that energy) did
     // not reflect. A white surface under a uniform light then returns exactly 1.
     if (le.multiscatter) {
-        spec *= le.specDirectMS;
-        kd = le.diffuseDirect;
+        spec *= float3(le.specDirectMS);
+        kd = float3(le.diffuseDirect);
     }
     spec *= specScale;   // × 1.0 is exact; × 0 leaves the diffuse-only result
     // DH-1301 — diffuse roughness: the EON lobe as a factor on Lambert (IlluminatoramaDiffuseRoughness.h);
@@ -844,7 +844,7 @@ static inline float3 brdf(
     // what the coat's own lobe did not reflect (× the coat tint, its diffuse × the darkening), and
     // the coat lobe answers this light too — a lamp shows in a lacquered floor.
     if (le.coatOn) {
-        float3 coated = (diff * le.coatDarken + spec) * le.underCoatDirect
+        float3 coated = (diff * float3(le.coatDarken) + spec) * float3(le.underCoatDirect)
                       + float3(layeredCoatDirect(N, V, L, le, sourceTan)) * specScale;   // the coat lobe is specular too
         if (!(sheenStrength > 0.0)) return coated * lightColor * NdotL;
         float3 sheenC = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * clothSheenLobe(le, N, V, L, NdotH, NdotV, NdotL, sheenRoughness));
@@ -881,8 +881,8 @@ static inline float3 brdfDiffuse(
     float3 F  = layeredFresnel(le, HdotV, F0, metallic);
     float3 kd = (1.0 - F) * (1.0 - metallic);
     // DH-1014 — must stay `brdf`'s diffuse exactly (the SSS composite subtracts it).
-    if (le.multiscatter) kd = le.diffuseDirect;
-    if (le.coatOn) kd *= le.underCoatDirect * le.coatDarken;   // DH-1309 — under the coat
+    if (le.multiscatter) kd = float3(le.diffuseDirect);
+    if (le.coatOn) kd *= float3(le.underCoatDirect) * float3(le.coatDarken);   // DH-1309 — under the coat
     kd *= le.baseUnderSheen;
     return kd * albedo / M_PI_F * illumiEONLambertRatio(albedo, le.diffuseRoughness, NdotL, saturate(dot(N, V)), dot(L, V))
          * lightColor * NdotL;
@@ -1133,7 +1133,7 @@ static inline float3 evalAreaLight(AreaLight al, float3 worldPos, float3 N, floa
     // light local like the point/spot path rather than lighting the whole scene.
     float dist = length(al.center - worldPos);
     if (dist > al.radius) return float3(0.0);
-    float window = saturate(1.0 - pow(dist / al.radius, 4.0));
+    real window = saturate(1.0 - pow(dist / al.radius, 4.0));
     window *= window;
     if (window <= 0.0) return float3(0.0);
 
@@ -1157,11 +1157,11 @@ static inline float3 evalAreaLight(AreaLight al, float3 worldPos, float3 N, floa
     // the same blend: its lobe is not split (the floor, whose reflection of a window is all sky,
     // and a ceiling, all ground, are exact; a wall's sheen is a mix either way).
     float  ff;
-    float3 lightColor = al.color;
+    real3 lightColor = real3(al.color);
     if (al.horizonSplit > 0.5) {
         float2 hf = areaLightHorizonForm(N, worldPos, al.center, al.ex, al.ey, twoSided);
         ff = hf.x;
-        lightColor = mix(al.belowColor, al.color, hf.y);
+        lightColor = real3(mix(al.belowColor, al.color, hf.y));
     } else {
         ff = ltcPolygonForm(N, p0, p1, p2, p3, twoSided);
     }
@@ -1170,27 +1170,27 @@ static inline float3 evalAreaLight(AreaLight al, float3 worldPos, float3 N, floa
     // alike — so a receiver whose form factor is 0 (the wall the portal sits in, anything facing away)
     // gets exactly 0 from this light and need not run either specular integral.
     if (ff <= 0.0) return float3(0.0);
-    float3 diffuse = (1.0 - metallic) * albedo * ff;
+    real3 diffuse = real3((1.0 - metallic) * albedo * ff);
 
-    float3 F0 = layeredBaseF0(le, albedo, metallic);
-    float3 spec = areaLightSpecular(al, worldPos, N, V, F0, roughness, ltcMat, ltcMag, ltcEnabled,
-                                    nL, p0, p1, p2, p3, ff, le.ggxRelative);
+    real3 F0 = real3(layeredBaseF0(le, albedo, metallic));
+    real3 spec = real3(areaLightSpecular(al, worldPos, N, V, float3(F0), roughness, ltcMat, ltcMag, ltcEnabled,
+                                    nL, p0, p1, p2, p3, ff, le.ggxRelative));
     if (le.multiscatter) {
-        spec *= le.specDirectMS;
-        diffuse = le.diffuseDirect * albedo * ff;
+        spec *= real3(le.specDirectMS);
+        diffuse = real3(float3(le.diffuseDirect) * albedo * ff);
     }
     // DH-1301 — an area light is an INTEGRATED source: the rough diffuse lobe's directional albedo
     // (exactly 1 at diffuse roughness 0). See IlluminatoramaDiffuseRoughness.h for why not the lobe.
-    diffuse *= le.eonAlbedoRatio;
+    diffuse *= real3(le.eonAlbedoRatio);
     if (le.coatOn) {   // DH-1309 — the base under the coat, and the coat's own lobe of this light
-        diffuse *= le.underCoatDirect * le.coatDarken;
-        spec = spec * le.underCoatDirect
-             + (le.coatWeight * le.coatSpecMS)
-               * areaLightSpecular(al, worldPos, dot(le.coatN, le.coatN) > 0.25 ? le.coatN : N, V, float3(le.coatF0), le.coatRoughness,
-                                   ltcMat, ltcMag, ltcEnabled, nL, p0, p1, p2, p3, ff, le.ggxRelative);
+        diffuse *= real3(le.underCoatDirect) * real3(le.coatDarken);
+        spec = spec * real3(le.underCoatDirect)
+             + real3((le.coatWeight * le.coatSpecMS)
+               * areaLightSpecular(al, worldPos, dot(float3(le.coatN), float3(le.coatN)) > 0.25 ? float3(le.coatN) : N, V, float3(le.coatF0), le.coatRoughness,
+                                   ltcMat, ltcMag, ltcEnabled, nL, p0, p1, p2, p3, ff, le.ggxRelative));
     }
 
-    return (diffuse + spec) * lightColor * window;
+    return float3((diffuse + spec) * lightColor * window);
 }
 
 // Pull a fill colour toward its own luminance, ramped IN by how saturated it
@@ -1604,6 +1604,9 @@ constant bool kLightingTiledFC [[function_constant(18)]];
 constant bool kLightingNoSkyFC [[function_constant(19)]];
 constant bool kLightingTiled = is_function_constant_defined(kLightingTiledFC) && kLightingTiledFC;
 constant bool kLightingNoSky = is_function_constant_defined(kLightingNoSkyFC) && kLightingNoSkyFC;
+/// On tile lists nothing reads a term by itself: the host lists tiles only for a frame with no debug view, no hand-off to a
+/// traced pass, no capture and no skin. A term kept to the end for one of those is registers every pixel pays for (DH-2065).
+constant bool kLightingWhole = kLightingTiled;
 constant bool kLightingApertureGrid = kLightingSplit == 3u;   // DH-1992: the base pass, window proximity read from its volume
 
 /// The mean of 3 × 3 bilinear depth compares a texel apart, in four. Those nine cover 4 × 4 texels with weights
@@ -1798,12 +1801,12 @@ kernel void illumi_lighting(
     half4 amH = gAlbedoMet.read(gid);
     half4 nrH = gNormalRgh.read(gid);
 
-    float3 albedo    = float3(amH.rgb);
+    real3 albedo    = real3(amH.rgb);
     // DH-1301 — `albedoMetallic.a` carries metalness, or (negative) a pure dielectric's diffuse roughness.
-    float  metallic  = illumiUnpackMetallic(amH.a);
+    real  metallic  = illumiUnpackMetallic(amH.a);
     float3 N         = octDecode(float2(nrH.rg));
-    float  roughness = max(0.045, float(nrH.b));
-    float3 emission  = float3(emH.rgb);
+    real  roughness = max(0.045, float(nrH.b));
+    real3 emission  = real3(emH.rgb);
     // Phase 7b — the material's cloth-sheen strength, unpacked from the NEGATIVE emission
     // alpha the G-buffer writes (a surface is polished OR cloth, never both, so one channel
     // carries either). Declared HERE, above every light path, because that is the whole point
@@ -1813,8 +1816,8 @@ kernel void illumi_lighting(
     // DH-0081 — the negative alpha carries BOTH the strength (fraction) and the roughness BAND
     // (integer part): `-(band + strength)`. Band 0 is the historical 0.30 nap, so a default-nap
     // material decodes strength = -a and roughness = 0.30, exactly as before the band existed.
-    float  sheenStrength  = 0.0;
-    float  sheenRoughness = kClothSheenRoughness;
+    real  sheenStrength  = 0.0;
+    real  sheenRoughness = kClothSheenRoughness;
     if (lf(kLFSheen) && emH.a < -0.001h) {
         float m    = float(-emH.a);
         int   band = int(floor(m + 1e-3f));
@@ -1866,7 +1869,7 @@ kernel void illumi_lighting(
     }
 
     // Daydream DH-1984 — not foliage (a leaf's neighbours are other leaves) and not a fibre (its normal is the view's).
-    float envNdotV = saturate(dot(N, V));
+    real envNdotV = saturate(dot(N, V));
     if ((frameFlags & kFrameFlagNormalFootprint) != 0u && nrH.a > 0.5h && !isHair)
         envNdotV = footprintReflectionNdotV(gNormalRgh, gDepth, gid, w, h, depth, N, V);
 
@@ -1889,16 +1892,16 @@ kernel void illumi_lighting(
     if ((frameFlags & kFrameFlagLayeredSpecular) == 0u) ml.spec = false;
     // DH-1309 / DH-1298 — the coat's weight and roughness first: the base's F0 depends on what it is
     // under (OpenPBR's relative IOR), and the coat terms are built from them below.
-    float ccW = 0.0, ccR = 0.08;
+    real ccW = 0.0, ccR = 0.08;
     if (layeredCoat) {
         ccW = (emH.a > 0.001h) ? float(emH.a) : ml.coat;
         ccR = ml.any ? ml.coatRoughness : 0.08;
         if (!ml.any && frame.extendedGBuffer != 0.0) { float r = float(gMaterial.read(gid).a); if (r > 0.0) ccR = r; }
-        ccR = max(ccR, 0.02);
+        ccR = max(ccR, real(0.02));
     }
-    float3 dielF0 = (ccW > 0.001) ? illumiDielectricF0UnderCoat(ml, ccW) : illumiDielectricF0(ml);
+    real3 dielF0 = real3((ccW > 0.001) ? illumiDielectricF0UnderCoat(ml, ccW) : illumiDielectricF0(ml));
     // DH-1014 — the thin film's tint at this pixel's view angle (float3(1) with no film on the instance).
-    float3 filmTint = filmOn ? illumiThinFilmTint(ml, saturate(dot(N, V)), metallic) : float3(1.0);
+    real3 filmTint = real3(filmOn ? illumiThinFilmTint(ml, saturate(dot(N, V)), metallic) : float3(1.0));
     filmOn = filmOn && ml.film;
     const bool exactSmith = (frameFlags & kFrameFlagExactSmith) != 0u;   // DH-2061 — its albedo is the LUT's A + B
     LayeredEnergy le = layeredOff();
@@ -1911,16 +1914,16 @@ kernel void illumi_lighting(
         if (exactSmith) leLUT.z = leLUT.x + leLUT.y;
         float  leSheenA = (layeredSheen && sheenStrength > 0.0)
                         ? float(dfgLUT.sample(leSampler, float2(leNdotV, sheenRoughness)).a) : 0.0;
-        le = layeredEnergy(albedo, metallic, leLUT, leSheenA, sheenStrength, layeredMS, layeredSheen, dielF0,
+        le = layeredEnergy(float3(albedo), metallic, leLUT, leSheenA, sheenStrength, layeredMS, layeredSheen, float3(dielF0),
                            (frameFlags & kFrameFlagDyedSheen) != 0u,   // DH-1316
-                           filmOn, filmTint);                                // DH-1014 thin film
+                           filmOn, float3(filmTint));                                // DH-1014 thin film
     }
     // DH-1316 — the dyed sheen colour applies to the bolted-on sheen too (the layered BSDF is a host
     // opt-in of its own); `layeredOff()` leaves it false, so a host that sets neither is bit-identical.
     le.dyedSheen = (frameFlags & kFrameFlagDyedSheen) != 0u;
     le.microfibre = (frameFlags & kFrameFlagMicrofibreSheen) != 0u && sheenStrength > 0.0;   // DH-2080
     if (le.microfibre) {   // the cloth under the fuzz gets what the fuzz did not reflect
-        float3 c = clothSheenTint(albedo, le.dyedSheen);
+        float3 c = clothSheenTint(float3(albedo), le.dyedSheen);
         le.baseUnderSheen = saturate(1.0 - sheenStrength * max(c.r, max(c.g, c.b)) * microfibreAlbedo(envNdotV, sheenRoughness));
     }
     // DH-1306 — the unclipped GGX peak (IlluminatoramaBSDF.h `kFrameFlagGGXRelativeGuard`).
@@ -1929,15 +1932,15 @@ kernel void illumi_lighting(
     // DH-2052 — the exact Fresnel, and under the layered rule the matte gives up what the taller lobe now takes.
     le.exactFresnel = (frameFlags & kFrameFlagExactFresnel) != 0u;
     if (le.exactFresnel && le.multiscatter && metallic < 0.999) {
-        float3 taken = 1.0 - le.diffuseDirect / (1.0 - metallic);
-        taken *= mix(illumiExactFresnelRatio(envNdotV, roughness), 1.0, saturate(metallic));
-        le.diffuseDirect = (1.0 - metallic) * (1.0 - saturate(taken));
+        float3 taken = 1.0 - float3(le.diffuseDirect) / (1.0 - metallic);
+        taken *= mix(illumiExactFresnelRatio(envNdotV, roughness), 1.0, float(saturate(metallic)));
+        le.diffuseDirect = real3((1.0 - metallic) * (1.0 - saturate(taken)));
     }
     // DH-1301 — diffuse roughness (EON): the lights with a direction below (sun, points, spots, fill
     // directionals, the SSS diffuse peel) evaluate the full lobe; the integrated sources (LTC area /
     // portal lights, the diffuse IBL + bands, the ambient supplement) its directional albedo.
     if ((frameFlags & kFrameFlagDiffuseRoughness) != 0u)
-        le = layeredWithDiffuseRoughness(le, albedo, illumiUnpackDiffuseRoughness(amH.a), saturate(dot(N, V)));
+        le = layeredWithDiffuseRoughness(le, float3(albedo), illumiUnpackDiffuseRoughness(amH.a), saturate(dot(N, V)));
     // DH-1309 — the COAT as a layer (IlluminatoramaBSDF.h). Its strength is the G-buffer's emission.a
     // when that carries a coat (> 0), else the instance's own (a coat sharing the pixel with a sheen,
     // DH-1299); its roughness the instance's own on every lane (the Phase-7 kernel used 0.08 live).
@@ -1947,12 +1950,12 @@ kernel void illumi_lighting(
         if (exactSmith) lutC.z = lutC.x + lutC.y;
         // DH-1298 — the coat's own IOR, its colour, and the base's darkening under it.
         le = layeredWithCoat(le, ccW, ccR, illumiCoatF0(ml), lutC, illumiCoatColor(ml),
-                             illumiCoatDarkening(ml, albedo, ccW),
+                             illumiCoatDarkening(ml, float3(albedo), ccW),
                              le.exactFresnel ? illumiExactFresnelRatio(envNdotV, ccR) : 1.0);
         // DH-2060 — a varnish's highlight sits on the varnish, not on the wood's bump (exports: the flag is theirs).
         if ((frameFlags & kFrameFlagCoatTraced) != 0u && frame.extendedGBuffer != 0.0) {
             half4 mc = gMaterial.read(gid);
-            if (illumiMaterialHasCoatNormal(mc)) le.coatN = octDecode(float2(mc.gb));
+            if (illumiMaterialHasCoatNormal(mc)) le.coatN = real3(octDecode(float2(mc.gb)));
         }
     }
 
@@ -1976,13 +1979,13 @@ kernel void illumi_lighting(
                                     compare_func::less_equal,
                                     address::clamp_to_edge);
     float3 Ld = normalize(frame.directionalLightDir);
-    float NdotL_sun = saturate(dot(N, Ld));
+    real NdotL_sun = saturate(dot(N, Ld));
     // S4.1 — the RT variant REPLACES the cascade-map visibility with traced cone
     // rays (still gated on kLightingShadowEnabled, whose "shadows off ⇒ 1.0"
     // contract `sunVisibility` owns). Both flags are function constants, so the
     // untaken branch is dead-stripped and the non-RT variant is byte-identical
     // to what it compiled to before this constant existed.
-    float visibility;
+    real visibility;
     // DH-2010 — an opaque surface turned from the sun takes none of it, so nothing is looked up for it: not the shadow,
     // not the contact march, not the cloud. (Leaves, plush, shades and skin pass light through and hair wraps it; a
     // translucent sheet looks up its own far face below.)
@@ -2029,7 +2032,7 @@ kernel void illumi_lighting(
     // before, the tangent was reconstructed as `cross(N, up)` (horizontal on every vertical face)
     // and nothing could say otherwise. The reconstruction is still per-instance from a world
     // reference (not per-plank), but it's the STRETCH plus the AXIS that kill the plastic look.
-    float aniso; bool grainVertical;
+    real aniso; bool grainVertical;
     if (!lf(kLFAniso))       { aniso = 0.0;                 grainVertical = false; }
     else if (nrH.a > 2.001h) { aniso = float(nrH.a - 2.0h); grainVertical = true;  }
     else if (nrH.a > 1.001h) { aniso = float(nrH.a - 1.0h); grainVertical = false; }
@@ -2057,7 +2060,7 @@ kernel void illumi_lighting(
     // sheen `brdf` pushed into `clothSheen` has to be shadowed by hand to match. Every other
     // call site folds its attenuation into `lightColor`, so this is the only one that does.
     float3 directSunSheen = float3(0.0);
-    float3 directSun = brdf(N, V, Ld, albedo, metallic, roughness,
+    float3 directSun = brdf(N, V, Ld, float3(albedo), metallic, roughness,
                             frame.directionalLightColor, aniso, grainT,
                             sheenStrength, &directSunSheen, sheenRoughness, le,
                             // DH-1306 — the unclipped lobe sees the sun's disc (its angular radius,
@@ -2069,12 +2072,12 @@ kernel void illumi_lighting(
         // facing-normal diffuse like any surface.
         uint hh = gid.x * 1973u + gid.y * 9277u + 0x68E31DA4u; hh = (hh ^ (hh >> 15)) * 2246822519u; hh ^= hh >> 13;
         float hOff = 2.0 * (float(hh & 0xFFFFu) / 65535.0) - 1.0;
-        float3 fib = hairFiberBSDF(hairT, V, Ld, albedo, hOff) + hairMultiScatter(hairT, Ld, albedo);
+        float3 fib = hairFiberBSDF(hairT, V, Ld, float3(albedo), hOff) + hairMultiScatter(hairT, Ld, float3(albedo));
         directSun = frame.directionalLightColor * fib * visibility * 4.5;
         directSunSheen = float3(0.0);
     }
     clothSheen += directSunSheen * visibility;
-    if (isSSS) sssDiffuse += brdfDiffuse(N, V, Ld, albedo, metallic,
+    if (isSSS) sssDiffuse += brdfDiffuse(N, V, Ld, float3(albedo), metallic,
                                          frame.directionalLightColor, le) * visibility;
 
     // ── Leaf thin-sheet transmission (issue #58 / #20 item 2) ───────────────
@@ -2087,21 +2090,21 @@ kernel void illumi_lighting(
     // so a leaf buried in canopy shade doesn't light up. Zero for every other
     // surface (back == 0 when the sun is on the viewer's side of the leaf, and
     // the whole branch is skipped for non-foliage).
-    float3 transmission = float3(0.0);
+    real3 transmission = real3(0.0);
     // The share of `transmission` that is ENVIRONMENT light (sky through the far face), so the AOV
     // split can file it under `environment` instead of `direct` (the sum is unchanged).
-    float3 transmissionEnv = float3(0.0);
+    real3 transmissionEnv = real3(0.0);
     // Signack S5 (DH-1461 / DH-1361) — the PHYSICAL thin-leaf model (IlluminatoramaLeafOptics.h):
     // τ from the leaf's own albedo + thickness (its class tag) + the scene's τ/ρ ratio
     // (`leafTransmission`), Lambert + a mild normalised forward lobe. The sky behind the leaf is
     // added in the IBL block below. Only foliage whose tag carries a thickness (a bake that opted in)
     // and only when the host sets the ratio; grass and every legacy writer (tag 0) keep the #58
     // backlight just below, unchanged.
-    float3 leafTau = float3(0.0);
-    float3 leafSkyHanded = float3(0.0);   // DH-2049 — the far face's sky, where the trace replaces it
+    real3 leafTau = real3(0.0);
+    real3 leafSkyHanded = real3(0.0);   // DH-2049 — the far face's sky, where the trace replaces it
     if (lf(kLFLeafScene) && nrH.a > half(kLeafPhysicalTagMin) && nrH.a < 0.5h && frame.leafTransmittanceRatio > 0.0) {
-        leafTau = leafTransmittance(albedo, leafThickness(float(nrH.a)), frame.leafTransmittanceRatio);
-        transmission = leafSunTransmission(N, V, Ld, frame.directionalLightColor, visibility, leafTau);
+        leafTau = real3(leafTransmittance(float3(albedo), leafThickness(float(nrH.a)), frame.leafTransmittanceRatio));
+        transmission = real3(leafSunTransmission(N, V, Ld, frame.directionalLightColor, visibility, float3(leafTau)));
     } else if (lf(kLFLeafScene) && nrH.a < 0.5h && frame.leafTransmission > 0.0) {   // foliage + scene opt-in (legacy)
         float back    = saturate(dot(-N, Ld));           // sun on the FAR face
         float forward = pow(saturate(dot(V, -Ld)), 3.0); // viewing toward the sun
@@ -2121,9 +2124,9 @@ kernel void illumi_lighting(
         // (no transmission) stayed dark — the connected canopy READ as bare sticks.
         // Clamp the transmitted radiance to the incident so backlit leaves glow but
         // never out-shine the sun. (Mirrored in IlluminatoramaRT.metal's sun pass.)
-        float3 t = albedo * frame.directionalLightColor
+        float3 t = float3(albedo) * frame.directionalLightColor
                  * through * visibility * frame.leafTransmission;
-        transmission = min(t, albedo * frame.directionalLightColor * visibility);
+        transmission = real3(min(t, float3(albedo) * frame.directionalLightColor * visibility));
     }
 
     // ── Plush backlit thin-fabric SSS (Teddy Bear Press) ────────────────────
@@ -2138,8 +2141,8 @@ kernel void illumi_lighting(
         float backlit = smoothstep(0.02, 0.55, dot(V, -Ld));
         float through = back * backlit * (0.55 + 0.45 * pow(saturate(dot(V, -Ld)), 2.0));
         float3 warm   = frame.directionalLightColor * float3(1.06, 0.96, 0.82);  // warmer through fabric
-        float3 t      = albedo * warm * through * visibility * frame.plushTransmission;
-        transmission  = min(t, albedo * frame.directionalLightColor * visibility);
+        float3 t      = float3(albedo) * warm * through * visibility * frame.plushTransmission;
+        transmission  = real3(min(t, float3(albedo) * frame.directionalLightColor * visibility));
     }
 
     // ── Lamp-shade fabric translucency (DH-0458) ────────────────────────────
@@ -2161,12 +2164,12 @@ kernel void illumi_lighting(
         float backlit = smoothstep(0.02, 0.45, dot(V, -Ld));       // viewing toward the light
         float through = back * backlit * (0.60 + 0.40 * saturate(dot(V, -Ld)));
         float3 warm   = frame.directionalLightColor * float3(1.03, 1.00, 0.95);  // faintly warm through paper
-        float3 t      = albedo * warm * through * visibility * frame.shadeTransmission;
-        transmission  = min(t, albedo * frame.directionalLightColor * visibility);
+        float3 t      = float3(albedo) * warm * through * visibility * frame.shadeTransmission;
+        transmission  = real3(min(t, float3(albedo) * frame.directionalLightColor * visibility));
     }
 
-    float3 pointSum = float3(0.0);
-    float3 spotSum  = float3(0.0);
+    real3 pointSum = real3(0.0);
+    real3 spotSum  = real3(0.0);
 
     // Point-light cube-shadow PCF sampler — hardware depth compare, same config as
     // the spot path. Declared once outside the loop.
@@ -2218,7 +2221,7 @@ kernel void illumi_lighting(
         // light→fragment direction (−L, pointing away from the bulb), project the
         // fragment through that face's VP, and PCF-compare — identical machinery to
         // the spot path, just with a face select in front.
-        float visibility = 1.0;
+        real visibility = 1.0;
         // A surface facing away from the light gets exactly 0 from `brdf` / `brdfDiffuse` (their `NdotL <= 0`
         // return), so its nine shadow taps decide nothing and are not taken.
         if (pl.castsShadow != 0u && pl.shadowCubeIndex >= 0 && dot(N, L) > 0.0) {
@@ -2257,12 +2260,12 @@ kernel void illumi_lighting(
             }
         }
         if (visibility <= 0.0) continue;
-        pointSum += brdf(N, V, L, albedo, metallic, roughness, pl.color * atten * visibility,
+        pointSum += real3(brdf(N, V, L, float3(albedo), metallic, roughness, pl.color * atten * visibility,
                          0.0, float3(0.0), sheenStrength, &clothSheen, sheenRoughness, le,
                          max(pl.openingRadius, max(pl.bulbRadius, pl.softRadius)) / max(dist, 1e-3),   // DH-1309 — the coat sees the source's luminous size
                          sphereOn ? pl.bulbRadius : 0.0, max(dist, pl.bulbRadius * 1.001),            // sphere light: flag off ⇒ 0 ⇒ the point path
-                         pl.specularScale);
-        if (isSSS) sssDiffuse += brdfDiffuse(N, V, L, albedo, metallic,
+                         pl.specularScale));
+        if (isSSS) sssDiffuse += brdfDiffuse(N, V, L, float3(albedo), metallic,
                                              pl.color * atten * visibility, le);
     }
 
@@ -2312,7 +2315,7 @@ kernel void illumi_lighting(
         // shadow slice for this spot — covers `spotShadowsEnabled = false`
         // (slice forced to -1 by `updateSpotShadows`) and any spot beyond
         // the atlas capacity.
-        float visibility = 1.0;
+        real visibility = 1.0;
         if (sl.shadowSliceIndex >= 0 && dot(N, L) > 0.0) {   // facing away ⇒ `brdf` returns exactly 0: no taps (see the point loop)
             float4 lsPos = sl.shadowMatrix * float4(worldPos, 1.0);
             float2 lsNDC = lsPos.xy / lsPos.w;
@@ -2343,24 +2346,24 @@ kernel void illumi_lighting(
         if (visibility <= 0.0) continue;
         // Daydream DH-1699 — a re-emitted first bounce lights the diffuse lobe only (`kGIVisibleDiffuseOnly`).
         if (sl.giVisible == kGIVisibleDiffuseOnly) {
-            spotSum += brdfDiffuse(N, V, L, albedo, metallic, sl.color * atten * visibility, le);
-            if (isSSS) sssDiffuse += brdfDiffuse(N, V, L, albedo, metallic, sl.color * atten * visibility, le);
+            spotSum += real3(brdfDiffuse(N, V, L, float3(albedo), metallic, sl.color * atten * visibility, le));
+            if (isSSS) sssDiffuse += brdfDiffuse(N, V, L, float3(albedo), metallic, sl.color * atten * visibility, le);
             continue;
         }
-        spotSum += brdf(N, V, L, albedo, metallic, roughness,
+        spotSum += real3(brdf(N, V, L, float3(albedo), metallic, roughness,
                         sl.color * atten * visibility,
                         0.0, float3(0.0), sheenStrength, &clothSheen, sheenRoughness, le,
-                        max(sl.openingRadius, max(sl.bulbRadius, sl.softRadius)) / max(dist, 1e-3));   // DH-1309
-        if (isSSS) sssDiffuse += brdfDiffuse(N, V, L, albedo, metallic,
+                        max(sl.openingRadius, max(sl.bulbRadius, sl.softRadius)) / max(dist, 1e-3)));   // DH-1309
+        if (isSSS) sssDiffuse += brdfDiffuse(N, V, L, float3(albedo), metallic,
                                              sl.color * atten * visibility, le);
     }
 
     // Rectangular area lights (#60 task 5) — closed-form polygon diffuse + MRP
     // specular, replacing the old five-spot stand-in.
-    float3 areaSum = float3(0.0);
+    real3 areaSum = real3(0.0);
     // DH-0989 — the window-APERTURE share of `areaSum` (`AreaLight.isAperture`), which the
     // path-traced lane takes over; emitters (strips, skylight lenses) stay in the composite.
-    float3 apertureSum = float3(0.0);
+    real3 apertureSum = real3(0.0);
     bool areaLTC = frame.areaLTCEnabled != 0u;
     // Daydream DH-0952 — a window APERTURE whose share the traced pass takes over this frame
     // (`kFrameFlagPathOwnsIndirect` / `kFrameFlagGIOwnsApertures`) is added to `color` AND to
@@ -2395,7 +2398,7 @@ kernel void illumi_lighting(
         // portal's light space and PCF-compare — identical machinery to the spot path — and
         // modulate the whole LTC/MRP contribution by the result. shadowSliceIndex < 0 (every
         // cove strip, every Visibility softbox) skips this entirely and is byte-identical.
-        float visibility = 1.0;
+        real visibility = 1.0;
         // S4.3 — in the RT-sun variant with portal rays requested, the traced answer
         // REPLACES the PCF map for every light that asked for a shadow (function-constant
         // gated, so the non-RT variant is untouched; ray count 0 keeps the map path).
@@ -2409,17 +2412,17 @@ kernel void illumi_lighting(
         // the still's accumulator supplies the other 30–90.
         if (kLightingRTSunShadow && kLightingShadowEnabled
             && frame.rtAreaShadowRayCount > 0u && al.shadowSliceIndex >= 0) {
-            float3 unshadowed = evalAreaLight(al, worldPos, N, V, albedo, metallic, roughness,
+            float3 unshadowed = evalAreaLight(al, worldPos, N, V, float3(albedo), metallic, roughness,
                                               ltcMat, ltcMag, areaLTC, le);
             float lum = dot(unshadowed, float3(0.2126, 0.7152, 0.0722));
             if (lum <= kRTAreaShadowSkipLuma) {
-                areaSum += unshadowed;
-                if (al.isAperture > 0.5) apertureSum += unshadowed;
+                areaSum += real3(unshadowed);
+                if (al.isAperture > 0.5) apertureSum += real3(unshadowed);
                 continue;
             }
             visibility = rtAreaVisibility(rtSunAccel, frame, al, rtPos, N, gid, i);
-            areaSum += visibility * unshadowed;
-            if (al.isAperture > 0.5) apertureSum += visibility * unshadowed;
+            areaSum += real3(visibility * unshadowed);
+            if (al.isAperture > 0.5) apertureSum += real3(visibility * unshadowed);
             continue;
         } else if (al.shadowSliceIndex >= 0) {
             float4 lsPos = al.shadowMatrix * float4(worldPos, 1.0);
@@ -2441,10 +2444,10 @@ kernel void illumi_lighting(
             }
         }
         if (visibility <= 0.0) continue;
-        float3 areaTerm = visibility * evalAreaLight(al, worldPos, N, V, albedo, metallic, roughness,
+        float3 areaTerm = visibility * evalAreaLight(al, worldPos, N, V, float3(albedo), metallic, roughness,
                                               ltcMat, ltcMag, areaLTC, le);
-        areaSum += areaTerm;
-        if (al.isAperture > 0.5) apertureSum += areaTerm;
+        areaSum += real3(areaTerm);
+        if (al.isAperture > 0.5) apertureSum += real3(areaTerm);
     }
 
     // Secondary directional lights (#60 task 5) — fill / back lights that a
@@ -2458,16 +2461,16 @@ kernel void illumi_lighting(
     // pass, whose loops above are compiled out, takes that sum in their place. The host splits only frames in
     // which nothing else reads the loops (no SSS, AOV, debug term or aperture hand-off).
     if (kLightingSplitLocals) {
-        outHDR.write(half4(half3(pointSum + spotSum + areaSum), 1.0h), gid);
+        outHDR.write(half4(half3(float3(pointSum) + float3(spotSum) + float3(areaSum)), 1.0h), gid);
         return;
     }
-    if (kLightingSplitBase) spotSum = float3(localLightsIn.read(gid).rgb);
-    float3 dirFillSum = float3(0.0);
+    if (kLightingSplitBase) spotSum = real3(localLightsIn.read(gid).rgb);
+    real3 dirFillSum = real3(0.0);
     for (uint i = 0; lf(kLFDirs) && i < frame.directionalLightCount; ++i) {
         DirectionalLight dl = extraDirectionals[i];
-        dirFillSum += brdf(N, V, dl.dir, albedo, metallic, roughness, dl.color,
-                           0.0, float3(0.0), sheenStrength, &clothSheen, sheenRoughness, le);
-        if (isSSS) sssDiffuse += brdfDiffuse(N, V, dl.dir, albedo, metallic, dl.color, le);
+        dirFillSum += real3(brdf(N, V, dl.dir, float3(albedo), metallic, roughness, dl.color,
+                           0.0, float3(0.0), sheenStrength, &clothSheen, sheenRoughness, le));
+        if (isSSS) sssDiffuse += brdfDiffuse(N, V, dl.dir, float3(albedo), metallic, dl.color, le);
     }
 
     // SSAO (half-res, gid/2). Only the indirect term is modulated — direct
@@ -2475,36 +2478,36 @@ kernel void illumi_lighting(
     uint aoW = aoTex.get_width();
     uint aoH = aoTex.get_height();
     uint2 aoCoord = min(gid / 2, uint2(aoW - 1, aoH - 1));
-    float ao = float(aoTex.read(aoCoord).r);
+    real ao = float(aoTex.read(aoCoord).r);
     // Multi-bounce AO (Jimenez 2016 / Filament GTAO fit) — OPT-IN via frame.filmMedium.z (0 => this
     // block is skipped and ao is untouched, byte-identical). Evaluated on the albedo's luminance
     // (ao is a scalar through the rest of this kernel): bright surfaces get back the light the
     // occluder bounces onto them, dark ones keep their full AO.
     if (lf(kLFMultiBounce) && frame.filmMedium.z > 0.5) {
-        float mbA = dot(albedo, float3(0.2126, 0.7152, 0.0722));
+        float mbA = dot(float3(albedo), float3(0.2126, 0.7152, 0.0722));
         float a = 2.0404 * mbA - 0.3324;
         float b = -4.7951 * mbA + 0.6417;
         float c = 2.7552 * mbA + 0.6903;
-        ao = max(ao, ((ao * a + b) * ao + c) * ao);
+        ao = max(ao, real(((ao * a + b) * ao + c) * ao));
     }
 
     // ── Interior day-light separation (FrameUniforms.interiorMask) ──────────
     // Both factors stay exactly 1.0 unless the host opted in AND this fragment
     // carries a stamped interior room bit, so the multiplies below are exact
     // no-ops (×1.0) for every scene that never sets `interiorMask`.
-    float interiorIBLK = 1.0;
-    float interiorAmbK = 1.0;
+    real interiorIBLK = 1.0;
+    real interiorAmbK = 1.0;
     bool interiorFrag = false;
-    float4 giTowardN = float4(0.0);   // DH-1977: the grid toward N, when the specular lobe already walked it
+    real4 giTowardN = real4(0.0);   // DH-1977: the grid toward N, when the specular lobe already walked it
     bool   haveGiTowardN = false;
-    float  giOpenW = 0.0;             // DH-2000: how much of this outdoor pixel's sky the grid's open-air points answer for
-    float3 giMetR = float3(0.0);      // DH-2009: …and the light off the house where the house stands in the reflection
-    float3 giOpenR = float3(1.0);     // …and the share of the open sky they leave a reflection
-    float4 giCoat = float4(0.0);      // DH-1994: the room a coat reflects (the grid toward R), a = its share of the lookup
+    real  giOpenW = 0.0;             // DH-2000: how much of this outdoor pixel's sky the grid's open-air points answer for
+    real3 giMetR = real3(0.0);      // DH-2009: …and the light off the house where the house stands in the reflection
+    real3 giOpenR = real3(1.0);     // …and the share of the open sky they leave a reflection
+    real4 giCoat = real4(0.0);      // DH-1994: the room a coat reflects (the grid toward R), a = its share of the lookup
     // Interior irradiance-band blend weight (FrameUniforms.interiorIrrUp.w). 0 for
     // every exterior fragment and every scene that never sets the bands — the diffuse
     // path below is then the exact cube sample it always was.
-    float interiorBandW = 0.0;
+    real interiorBandW = 0.0;
     // ── S3.5 Stage E — the interior fill's level is per-ROOM ────────────────
     // Resolved once, here, because BOTH interior fill terms answer to it: the
     // irradiance bands below AND the warm ambient supplement. Scaling only the
@@ -2513,7 +2516,7 @@ kernel void illumi_lighting(
     // (132.4 of 132.4 luma), so a zero-gain room stayed as bright as its
     // neighbours. Exactly 1.0 for an unstamped fragment and for every scene that
     // never fills the table, so this is a no-op multiply by default.
-    float roomBandGain = 1.0;
+    real roomBandGain = 1.0;
     if (lf(kLFInterior) && frame.interiorMask != 0u && fragLayer != 0xFFFFFFFFu &&
         (fragLayer & frame.interiorMask) != 0u) {
         roomBandGain = interiorRoomBandGain(fragLayer, &frame.interiorRoomGain[0],
@@ -2524,7 +2527,7 @@ kernel void illumi_lighting(
         // night — where the bands are off and the supplement lerps back to 1.0 — stays
         // byte-identical, the same contract every other Stage C/D/E term keeps.
         interiorAmbK = frame.interiorAmbient
-                     * mix(1.0, roomBandGain, saturate(frame.interiorIrrUp.w));
+                     * mix(1.0, float(roomBandGain), saturate(frame.interiorIrrUp.w));
         interiorBandW = saturate(frame.interiorIrrUp.w);
         interiorFrag = true;
     }
@@ -2545,7 +2548,7 @@ kernel void illumi_lighting(
     // `thinTransmission`, so a host that sets both loses nothing.
     if (((lf(kLFExtGBuffer) && frame.extendedGBuffer != 0.0) || (transOn && ml.trans)) && nrH.a >= 1.0h) {
         float tt = frame.extendedGBuffer != 0.0 ? saturate(float(gMaterial.read(gid).r)) : 0.0;
-        float3 ttTint = albedo;
+        float3 ttTint = float3(albedo);
         if (transOn && ml.trans) {
             tt = max(tt, ml.transWeight);
             if (ml.transColorSet) ttTint = ml.transColor;
@@ -2574,8 +2577,8 @@ kernel void illumi_lighting(
                 constexpr sampler ttSampler(filter::linear, mip_filter::linear);
                 skyBack = float3(irradianceCube.sample(ttSampler, -N).rgb) * frame.iblIntensity * interiorIBLK;
             }
-            transmission += ttTint * (incident + skyBack) * tt;
-            transmissionEnv += ttTint * skyBack * tt;
+            transmission += real3(ttTint * (incident + skyBack) * tt);
+            transmissionEnv += real3(ttTint * skyBack * tt);
         }
     }
     // The DIFFUSE lobe's interior factor. As the host's irradiance bands take over
@@ -2583,21 +2586,23 @@ kernel void illumi_lighting(
     // weighting the `interiorIBLUp/Side` scalars faked, and scaling them again would
     // double-apply it. The SPECULAR lobe keeps `interiorIBLK` — it still samples the
     // outdoor prefiltered cube (RT reflections own the structured part of that story).
-    float interiorIBLKd = mix(interiorIBLK, 1.0, interiorBandW);
+    real interiorIBLKd = mix(interiorIBLK, real(1.0), interiorBandW);
+    // Whole-frame lighting leaves the dropped fill out; the other lanes take it back off below, as they always did.
+    const real fillK = kLightingWhole && (frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag ? 0.0 : 1.0;
 
     // ── Indirect (IBL for diffuse) ──────────────────
-    float3 indirect;
+    real3 indirect;
     // Debug accumulators (frame.debugTerm split-render) — populated below.
-    float3 dbgDiffuseIBL = float3(0.0);
-    float3 dbgSpecularIBL = float3(0.0);
+    real3 dbgDiffuseIBL = real3(0.0);
+    real3 dbgSpecularIBL = real3(0.0);
     // DH-0896 — the specular-IBL share of the FINAL composite (see `specIBLOut`). Starts as
     // the debug term and follows `color` through clearcoat attenuation + aerial perspective,
     // which the isolated debug view deliberately does not.
-    float3 specIBLInComposite = float3(0.0);
+    real3 specIBLInComposite = real3(0.0);
     // …and the DIFFUSE sky share (see `diffSkyOut`): the outdoor-cube part of the diffuse
     // IBL only — an interior band is the room's own light, which no traced ray re-supplies.
-    float3 diffSkyInComposite = float3(0.0);
-    float3 dbgAmbient = float3(0.0);
+    real3 diffSkyInComposite = real3(0.0);
+    real3 dbgAmbient = real3(0.0);
     // DH-1304 — AOV bookkeeping (capture variants only; dead otherwise): the outdoor-cube diffuse
     // share as written before the hand-off flags rewrite `diffSkyInComposite`, and the ENVIRONMENT
     // halves of the two coat lobes, whose sun halves are `direct`.
@@ -2605,28 +2610,28 @@ kernel void illumi_lighting(
     float  baseAttenForAOV = 1.0;                                   // the clearcoat's base attenuation, if any
     float  aovAirT = 1.0; float3 aovAirlight = float3(0.0);         // aerial perspective's transmittance + airlight
     // DH-1567 — the diffuse base's weight, for the live GI below (the IBL branch refines it).
-    float3 giKD = float3(1.0 - metallic);
+    real3 giKD = real3(1.0 - metallic);
     if (kLightingIBLEnabled) {  // function_constant(0)
         constexpr sampler cubeSampler(filter::linear, mip_filter::linear);
 
-        float3 F0 = layeredBaseF0(le, albedo, metallic);   // DH-1300
+        float3 F0 = layeredBaseF0(le, float3(albedo), metallic);   // DH-1300
         float NdotV = envNdotV;
         float3 F  = fresnelSchlickRoughness(NdotV, F0, roughness);
-        float3 kD = (1.0 - F) * (1.0 - metallic);
+        real3 kD = real3((1.0 - F) * (1.0 - metallic));
         // DH-1014 — the diffuse base gets what the specular layer (multiple scattering
         // included) did not reflect: `(1 − m)(1 − envSpec)`, Fdez-Agüera 2019 §5. The legacy
         // roughness-Schlick `kD` has no relation to the lobe's actual albedo, so a white
         // dielectric could return more than it received.
-        if (layeredMS) kD = le.diffuseEnv;
+        if (layeredMS) kD = real3(le.diffuseEnv);
         // …and the sheen layer over the base reflects its own albedo first (albedo scaling,
         // Estevez & Kulla 2017 §4) — 1.0 exactly for every non-cloth pixel.
-        if (layeredSheen) kD *= le.baseUnderSheen;
+        if (layeredSheen) kD *= real3(le.baseUnderSheen);
         // DH-1301 — the rough diffuse lobe's directional albedo (1.0 exactly at diffuse roughness 0).
         // On `kD`, so the traced lanes' hand-off (`diffSkyInComposite`) carries it too.
-        kD *= le.eonAlbedoRatio;
+        kD *= real3(le.eonAlbedoRatio);
         // DH-1309 — under the coat: what the coat's environment lobe did not reflect (× tint, and the
         // diffuse darkening). On `kD`, so the traced lanes' hand-off carries it too. 1 off the coat.
-        if (le.coatOn) kD *= le.underCoatEnv * le.coatDarken;
+        if (le.coatOn) kD *= real3(float3(le.underCoatEnv) * float3(le.coatDarken));
 
         // Diffuse: the sky-probe irradiance cube.
         float3 irradianceSrc = lf(kLFSkyDiffuse) ? float3(irradianceCube.sample(cubeSampler, N).rgb) : float3(0.0);
@@ -2677,14 +2682,15 @@ kernel void illumi_lighting(
         // Stage D gives the gradient WITHIN a room; Stage E's `roomBandGain` (resolved
         // above, beside the ambient supplement that shares it) gives the step BETWEEN
         // rooms — the one no dial could produce while the bands were a frame uniform.
-        float apBandFactor = 1.0;
+        real apBandFactor = 1.0;
         float3 irradianceCubeSat = irradianceSat;   // before the band takes its share
         // Daydream DH-1699 — the fragment's ROOM's own bands (`interiorRoomBands`), averaged over its
         // bits like the gain: diffuse irradiance up/side/down (w = the grade's share) and the specular
         // radiance. A room with none (all zero), or the table off, keeps the frame's bands × its gain.
         bool roomOwn = false;
-        float4 roomDiff[3] = { float4(0.0), float4(0.0), float4(0.0) };
-        float3 roomSpec[3] = { float3(0.0), float3(0.0), float3(0.0) };
+        real4 roomDiff = real4(0.0);   // already weighed for N…
+        real3 roomSpec = real3(0.0);   // …and for the reflection: both are linear in the bands
+        const float3 Rb = reflect(-V, N);
         if (interiorBandW > 0.0 && interiorRoomBands[kInteriorRoomBandsEnable].x > 0.5 &&
             fragLayer != 0u && fragLayer != 0xFFFFFFFFu && (fragLayer & frame.interiorMask) != 0u) {
             float n = 0.0;
@@ -2695,23 +2701,24 @@ kernel void illumi_lighting(
                 if (b >= 32u) break;
                 const device float4 *e = interiorRoomBands + b * kInteriorRoomBandsPerRoom;
                 if (e[0].x + e[0].y + e[0].z + e[1].x + e[1].y + e[1].z + e[2].x + e[2].y + e[2].z <= 0.0) continue;
-                for (uint k = 0u; k < 3u; ++k) { roomDiff[k] += e[k]; roomSpec[k] += e[3u + k].xyz; }
+                roomDiff += real4(mix(e[1], N.y >= 0.0 ? e[0] : e[2], abs(N.y)));
+                roomSpec += real3(mix(e[4].xyz, Rb.y >= 0.0 ? e[3].xyz : e[5].xyz, abs(Rb.y)));
                 n += 1.0;
             }
             if (n > 0.0) {
                 roomOwn = true;
-                for (uint k = 0u; k < 3u; ++k) { roomDiff[k] /= n; roomSpec[k] /= n; }
+                roomDiff /= real(n); roomSpec /= real(n);
             }
         }
         if (interiorBandW > 0.0) {
             float3 band = roomOwn
-                ? mix(roomDiff[1].xyz, N.y >= 0.0 ? roomDiff[0].xyz : roomDiff[2].xyz, abs(N.y))
+                ? float3(roomDiff.xyz)
                 : mix(frame.interiorIrrSide.xyz,
                       N.y >= 0.0 ? frame.interiorIrrUp.xyz
                                  : frame.interiorIrrDown.xyz,
                       abs(N.y));
             // DH-1699 — how much of this room's band the window grade may move (1 off the table).
-            float gradeShare = roomOwn ? saturate(mix(roomDiff[1].w, N.y >= 0.0 ? roomDiff[0].w : roomDiff[2].w, abs(N.y))) : 1.0;
+            float gradeShare = roomOwn ? saturate(roomDiff.w) : 1.0;
             // ── S3.5 Stage D — the bands GRADE with daylight-aperture proximity ──
             // The bands (like the scalars before them) are functions of the surface
             // NORMAL alone, so a wall point 0.5 m from its window and one 8 m away
@@ -2774,26 +2781,26 @@ kernel void illumi_lighting(
                 float inv = 1.0 / max(frame.iblIntensity, 1e-4);
                 irradianceSat = mix(irradianceSat, outN.rgb * inv, giOpenW);
                 float3 openR = max(float3(irradianceCube.sample(cubeSampler, Ro).rgb), 1e-5);
-                giOpenR = mix(float3(1.0), min(outR.rgb * inv / openR, 2.0), giOpenW);
+                giOpenR = real3(mix(float3(1.0), min(outR.rgb * inv / openR, 2.0), giOpenW));
                 if (liveGI.params.z > 2.5) {
                     float4 met = liveGIOpenAirReflection(liveGIProbes, liveGI, worldPos, N, Ro, outR.rgb);
-                    giOpenR *= mix(1.0, met.a, giOpenW);
-                    giMetR = met.rgb * giOpenW;
+                    giOpenR *= real3(mix(1.0, met.a, float(giOpenW)));
+                    giMetR = real3(met.rgb * giOpenW);
                 }
             }
         }
         giKD = kD;
-        float3 diffuseIBL = kD * irradianceSat * albedo;
+        real3 diffuseIBL = real3(float3(kD) * irradianceSat * float3(albedo));
         // Signack S5 — the SKY behind a leaf, through it: τ × the outdoor irradiance along −N, with
         // the same AO / interior / intensity factors as the diffuse lobe (see the LIMITS note in
         // IlluminatoramaLeafOptics.h). Not part of the traced lanes' hand-off: they trace the near
         // hemisphere only, so this is the one estimate of the far one in every lane.
-        if (any(leafTau > 0.0)) {
+        if (any(float3(leafTau) > 0.0)) {
             float3 skyBehind = float3(irradianceCube.sample(cubeSampler, -N).rgb);
-            float3 leafSky = leafTau * skyBehind * (ao * interiorIBLKd * frame.iblIntensity);
-            transmission += leafSky;
-            transmissionEnv += leafSky;
-            if ((frameFlags & kFrameFlagLeafFarFaceTraced) != 0u) leafSkyHanded = leafSky;
+            float3 leafSky = float3(leafTau) * skyBehind * (ao * interiorIBLKd * frame.iblIntensity);
+            transmission += real3(leafSky);
+            transmissionEnv += real3(leafSky);
+            if ((frameFlags & kFrameFlagLeafFarFaceTraced) != 0u) leafSkyHanded = real3(leafSky);
         }
 
         // Specular IBL: sample prefilteredCube along the world reflection
@@ -2821,13 +2828,13 @@ kernel void illumi_lighting(
         // glass 0.04 stay on cube/RT); by brushed steel's 0.28 mean the band has
         // essentially taken over. interiorBandW = 0 ⇒ exact no-op, byte-identical
         // for every scene that never sets the bands.
-        specEnv = specEnv * giOpenR + giMetR / max(frame.iblIntensity, 1e-4);   // DH-2000 (1 and 0 but in the open air by the house)
-        float specBandW = 0.0;
+        specEnv = specEnv * float3(giOpenR) + float3(giMetR) / max(frame.iblIntensity, 1e-4);   // DH-2000 (1 and 0 but in the open air by the house)
+        real specBandW = 0.0;
         if (interiorBandW > 0.0) {
             // Daydream DH-1699 — in a room with its own bands, the RADIANCE a reflection sees there (the
             // floor's pools looking down), not the irradiance a surface facing R receives.
             float3 specBand = roomOwn
-                ? mix(roomSpec[1], R.y >= 0.0 ? roomSpec[0] : roomSpec[2], abs(R.y)) * apBandFactor
+                ? float3(roomSpec) * apBandFactor
                 : mix(frame.interiorIrrSide.xyz,
                       R.y >= 0.0 ? frame.interiorIrrUp.xyz : frame.interiorIrrDown.xyz,
                       abs(R.y)) * apBandFactor * roomBandGain;
@@ -2847,12 +2854,13 @@ kernel void illumi_lighting(
         if (gridOwnsApertures) {
             // DH-1977 — one walk of the eight probes for both lobes: the diffuse answer (toward N) is kept for
             // the live-GI block below, which used to walk the same cell again.
-            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giTowardN);
+            float4 giN;
+            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giN); giTowardN = real4(giN);
             haveGiTowardN = true;
             float gridSpecW = giR.a * liveGI.params.x;
-            if (liveGI.params.w > 0.5) giCoat = float4(giR.rgb, gridSpecW);
+            if (liveGI.params.w > 0.5) giCoat = real4(float4(giR.rgb, gridSpecW));
             specEnv = mix(specEnv, giR.rgb / max(frame.iblIntensity, 1e-4), gridSpecW);
-            specBandW = max(specBandW, gridSpecW);
+            specBandW = max(specBandW, real(gridSpecW));
         }
         float3 specularIBL;
         if (kLightingDFGLUTEnabled) {  // function_constant(2)
@@ -2873,7 +2881,7 @@ kernel void illumi_lighting(
             specularIBL = specEnv * F;
         }
         if (layeredSheen) specularIBL *= le.baseUnderSheen;   // DH-1014 — under the sheen layer
-        if (le.coatOn) specularIBL *= le.underCoatEnv;         // DH-1309 — under the coat
+        if (le.coatOn) specularIBL *= float3(le.underCoatEnv);         // DH-1309 — under the coat
 
         // ── Foliage: no broad sky reflection ─────────────────────────────────
         // Foliage is flagged in normalRoughness.w < 0.5 (the same flag the thin-sheet
@@ -2913,14 +2921,14 @@ kernel void illumi_lighting(
         // far as the band replaced the cube (`specBandW`) — the bands carry their own
         // level, and scaling them by the cube-era `interiorIBLK` would double-apply
         // it. At specBandW = 0 this is bit-identically the old product.
-        float interiorIBLKs = mix(interiorIBLK, 1.0, specBandW);
-        indirect = (diffuseIBL * ao * interiorIBLKd + specularIBL * specOcc * interiorIBLKs)
-                 * frame.iblIntensity;
-        dbgDiffuseIBL = diffuseIBL * frame.iblIntensity * ao * interiorIBLKd;
-        diffSkyInComposite = kD * irradianceCubeSat * albedo * (1.0 - interiorBandW)
-                           * ao * interiorIBLKd * frame.iblIntensity;
-        if (kLightingAOVEnabled) aovEnvDiffuse = diffSkyInComposite;   // DH-1304 — the outdoor cube's share, before the hand-off flags
-        dbgSpecularIBL = specularIBL * frame.iblIntensity * specOcc * interiorIBLKs;
+        real interiorIBLKs = mix(interiorIBLK, real(1.0), specBandW);
+        indirect = real3((float3(diffuseIBL) * ao * interiorIBLKd * fillK + specularIBL * specOcc * interiorIBLKs)
+                 * frame.iblIntensity);
+        dbgDiffuseIBL = real3(float3(diffuseIBL) * frame.iblIntensity * ao * interiorIBLKd);
+        diffSkyInComposite = real3(float3(kD) * irradianceCubeSat * float3(albedo) * (1.0 - interiorBandW)
+                           * ao * interiorIBLKd * frame.iblIntensity);
+        if (kLightingAOVEnabled) aovEnvDiffuse = float3(diffSkyInComposite);   // DH-1304 — the outdoor cube's share, before the hand-off flags
+        dbgSpecularIBL = real3(specularIBL * frame.iblIntensity * specOcc * interiorIBLKs);
         specIBLInComposite = dbgSpecularIBL;
         // ── Cloth sheen, environment arm ─────────────────────────────────────
         // The direct arm lives in `brdf`; this is the other half. A cushion in a room the sun
@@ -2934,10 +2942,10 @@ kernel void illumi_lighting(
             // DH-0597 / DH-1014 — the fitted Charlie albedo from the LUT (`.a`, keyed on the
             // material's own sheen roughness) replaces the hand-fitted curve when the host opts in.
             float sheenE = layeredSheen ? le.sheenAlbedo : clothSheenEnvAlbedo(NdotV);
-            float3 sheenEnv = clothSheenTint(albedo, le.dyedSheen)
+            float3 sheenEnv = clothSheenTint(float3(albedo), le.dyedSheen)
                             * (sheenStrength * sheenE)
                             * irradianceSat * ao * frame.iblIntensity * interiorIBLKd;
-            indirect += sheenEnv;
+            indirect += real3(sheenEnv * (sheenTraced ? fillK : 1.0));
             clothSheen += sheenEnv;
             sheenStandIn += sheenEnv;
         }
@@ -2949,19 +2957,19 @@ kernel void illumi_lighting(
         // zenith), × albedo, AO-gated. `ambientColor == 0` is the default no-op.
         float upness = saturate(N.y * 0.5 + 0.5);
         float3 ambCol = desaturateFill(frame.ambientColor, frame.iblDiffuseDesaturation);
-        float3 ambSupp = mix(ambCol * 0.4, ambCol, upness) * albedo * le.eonAlbedoRatio;   // DH-1301
-        if (le.coatOn) ambSupp *= le.underCoatEnv * le.coatDarken;                            // DH-1309
-        ambSupp *= 1.0 - giOpenW;   // DH-2000 — the grid's open-air points bring that light, traced
-        if (layeredSheen) ambSupp *= le.baseUnderSheen;   // DH-1014 — 1.0 off cloth
+        real3 ambSupp = real3(mix(ambCol * 0.4, ambCol, upness) * float3(albedo) * float3(le.eonAlbedoRatio));   // DH-1301
+        if (le.coatOn) ambSupp *= real3(float3(le.underCoatEnv) * float3(le.coatDarken));                            // DH-1309
+        ambSupp *= real3(1.0 - giOpenW);   // DH-2000 — the grid's open-air points bring that light, traced
+        if (layeredSheen) ambSupp *= real3(le.baseUnderSheen);   // DH-1014 — 1.0 off cloth
         // DH-1534 — a metal has no diffuse lobe for the flat room-bounce stand-in to light.
-        if ((frameFlags & kFrameFlagMetalNoAmbient) != 0u) ambSupp *= (1.0 - metallic);
-        indirect += ambSupp * ao * interiorAmbK;
-        dbgAmbient = ambSupp * ao * interiorAmbK;
+        if ((frameFlags & kFrameFlagMetalNoAmbient) != 0u) ambSupp *= real3((1.0 - metallic));
+        indirect += real3(float3(ambSupp) * ao * interiorAmbK * fillK);
+        dbgAmbient = real3(float3(ambSupp) * ao * interiorAmbK);
         // DH-0989 — the path-traced lane walks the light every one of these terms stands in
         // for, so it takes the WHOLE diffuse IBL (bands, room gains, interior scalars) and the
         // ambient supplement — not only the outdoor-cube share.
         if ((frameFlags & kFrameFlagPathOwnsIndirect) != 0u) {
-            diffSkyInComposite = dbgDiffuseIBL + dbgAmbient;
+            diffSkyInComposite = real3(float3(dbgDiffuseIBL) + float3(dbgAmbient));
         } else {
             // DH-1320 — the one-bounce GI's share of the same hand-off, per stand-in (see
             // `kFrameFlagGIOwns*`). Its misses are the sky through the window and its hits the lit
@@ -2974,20 +2982,20 @@ kernel void illumi_lighting(
         // `interiorAmbK` for the same reason the supplement above does. Exact no-op when
         // `ambientColor` is 0 (every Daydream Home scene today) or the surface is not cloth.
         if (sheenStrength > 0.0) {
-            float3 ambSheen = clothSheenTint(albedo, le.dyedSheen)
+            float3 ambSheen = clothSheenTint(float3(albedo), le.dyedSheen)
                             * (sheenStrength * (layeredSheen ? le.sheenAlbedo : clothSheenEnvAlbedo(NdotV)))
                             * mix(ambCol * 0.4, ambCol, upness) * ao * interiorAmbK;
             if (sheenTraced) ambSheen *= 1.0 - giOpenW;   // as the supplement above
-            indirect += ambSheen;
+            indirect += real3(ambSheen * (sheenTraced ? fillK : 1.0));
             clothSheen += ambSheen;
             sheenStandIn += ambSheen;
         }
         // DH-2007 — whoever brings the real indirect light takes the fuzz's stand-in too. The traced lane and the live
         // grid replaced the fill under the cloth and left the sheen on it: a rug in the shade read 2x Cycles'.
         if (sheenTraced) {
-            if ((frameFlags & kFrameFlagPathOwnsIndirect) != 0u) diffSkyInComposite += sheenStandIn;
-            else if ((frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag) {
-                indirect -= sheenStandIn;
+            if ((frameFlags & kFrameFlagPathOwnsIndirect) != 0u) diffSkyInComposite += real3(sheenStandIn);
+            else if (!kLightingWhole && (frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag) {
+                indirect -= real3(sheenStandIn);
                 clothSheen -= sheenStandIn;
             }
         }
@@ -2995,34 +3003,34 @@ kernel void illumi_lighting(
         // Legacy hemispheric ambient — only the diffuse term, no spec.
         float upness = saturate(N.y * 0.5 + 0.5);
         float3 ambCol = desaturateFill(frame.ambientColor, frame.iblDiffuseDesaturation);
-        float3 amb = mix(ambCol * 0.4, ambCol, upness) * albedo * le.eonAlbedoRatio;   // DH-1301
-        if (le.coatOn) amb *= le.underCoatEnv * le.coatDarken;                            // DH-1309
-        indirect = amb * ao * interiorAmbK;
-        dbgAmbient = amb * ao * interiorAmbK;
+        float3 amb = mix(ambCol * 0.4, ambCol, upness) * float3(albedo) * float3(le.eonAlbedoRatio);   // DH-1301
+        if (le.coatOn) amb *= float3(le.underCoatEnv) * float3(le.coatDarken);                            // DH-1309
+        indirect = real3(amb * ao * interiorAmbK * fillK);
+        dbgAmbient = real3(amb * ao * interiorAmbK);
         if ((frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsAmbient)) != 0u) diffSkyInComposite = dbgAmbient;
     }
 
     // A host that wants a room lit by its direct light alone drops the diffuse environment
     // here, after both branches; the specular lobe stays.
-    if ((frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag) {
-        indirect -= dbgDiffuseIBL + dbgAmbient;
-        dbgDiffuseIBL = float3(0.0);
-        dbgAmbient = float3(0.0);
+    if (!kLightingWhole && (frameFlags & kFrameFlagNoInteriorFill) != 0u && interiorFrag) {
+        indirect -= real3(float3(dbgDiffuseIBL) + float3(dbgAmbient));
+        dbgDiffuseIBL = real3(0.0);
+        dbgAmbient = real3(0.0);
     }
 
     // Daydream DH-1567 — LIVE GI: the room's own interreflected light, from the probe grid, where the
     // host's stand-in fill used to be. Real radiance (not × `iblIntensity`), under the same AO.
     if (lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && interiorFrag) {
-        float4 gi = haveGiTowardN ? giTowardN : liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
-        float3 giDiffuse = giKD * albedo * gi.rgb * (ao * gi.a * liveGI.params.x);
-        indirect += giDiffuse;
-        dbgDiffuseIBL += giDiffuse;
+        float4 gi = haveGiTowardN ? float4(giTowardN) : liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
+        float3 giDiffuse = float3(giKD) * float3(albedo) * gi.rgb * (ao * gi.a * liveGI.params.x);
+        indirect += real3(giDiffuse);
+        dbgDiffuseIBL += real3(giDiffuse);
         if (sheenTraced && sheenStrength > 0.0) {   // DH-2007 — the fuzz, under the same light
             float NdotVs = saturate(dot(N, V));
             float sheenE = (frameFlags & kFrameFlagLayeredSheen) != 0u ? le.sheenAlbedo : clothSheenEnvAlbedo(NdotVs);
-            float3 giSheen = clothSheenTint(albedo, le.dyedSheen) * (sheenStrength * sheenE)
+            float3 giSheen = clothSheenTint(float3(albedo), le.dyedSheen) * (sheenStrength * sheenE)
                            * gi.rgb * (ao * gi.a * liveGI.params.x);
-            indirect += giSheen;
+            indirect += real3(giSheen);
             clothSheen += giSheen;
         }
     }
@@ -3031,13 +3039,13 @@ kernel void illumi_lighting(
     // supplement) into the SSS side buffer. `dbgSpecularIBL` is deliberately
     // excluded — specular must stay sharp under SSS. (In the no-IBL branch
     // dbgDiffuseIBL is 0 and dbgAmbient carries the hemispheric diffuse.)
-    if (isSSS) sssDiffuse += dbgDiffuseIBL + dbgAmbient;
+    if (isSSS) sssDiffuse += float3(dbgDiffuseIBL) + float3(dbgAmbient);
 
     // ── Phase 7 — per-material clearcoat (terrazzo/marble/lacquered wood) ──────
     // Clearcoat strength is packed into emission.alpha in the G-buffer (default 0).
     // A second dielectric GGX lobe (F0=0.04, roughness=0.08) is added for
     // polished surfaces. Strength 0 → no cost (branch exits immediately).
-    float3 clearcoat = float3(0.0);
+    real3 clearcoat = real3(0.0);
     float houseCC = lf(kLFCoat) ? float(emH.a) : 0.0;
     if (le.coatOn) {
         // DH-1309 — the coat's ENVIRONMENT lobe: the prefiltered radiance at its own roughness × its
@@ -3057,16 +3065,16 @@ kernel void illumi_lighting(
                                                         level(le.coatRoughness * (mips - 1.0))).rgb);
             // DH-1994 — indoors a coat reflects the ROOM, as the base under it does (DH-1842). The open sky in it
             // turned the leaves of a fig in a corner blue, and laid a blue-grey veil over every lacquered table top.
-            env = mix(env * giOpenR * (frame.iblIntensity * interiorIBLK) + giMetR, giCoat.rgb, giCoat.a);
-            clearcoat = env * (le.coatWeight * le.coatEnvAlbedo) * ao;
-            if (layeredSheen) clearcoat *= le.baseUnderSheen;
+            env = mix(env * float3(giOpenR) * (frame.iblIntensity * interiorIBLK) + float3(giMetR), float3(giCoat.rgb), float(giCoat.a));
+            clearcoat = real3(env * (le.coatWeight * le.coatEnvAlbedo) * ao);
+            if (layeredSheen) clearcoat *= real3(le.baseUnderSheen);
             // DH-1961 — with `kFrameFlagCoatTraced` the trace supplies the WHOLE coat (room where its rays hit, the sky
             // where they leave), so the environment stays out of this pass. It must not ride the composite to be
             // subtracted back out: the outdoor cube a lamp-lit room's coat samples is ~300× the light that ends up in
             // the pixel, and a half-float HDR keeps it to 1/1024 of itself — the residual came back as sawtooth
             // contour rings across a glazed bathtub.
-            if ((frameFlags & kFrameFlagCoatTraced) != 0u) clearcoat = float3(0.0);
-            if (kLightingAOVEnabled) aovCoatEnv += clearcoat;   // DH-1304
+            if ((frameFlags & kFrameFlagCoatTraced) != 0u) clearcoat = real3(0.0);
+            if (kLightingAOVEnabled) aovCoatEnv += float3(clearcoat);   // DH-1304
             // DH-0896 — the traced reflection still replaces the BASE's specular share (traced at the
             // base's roughness, weighted by the same `1 − w·E_coat` — `layeredRTWeights`): a lacquered
             // door keeps the lamp it reflects through its finish. The coat's own sharp share stays the
@@ -3091,7 +3099,7 @@ kernel void illumi_lighting(
             float  Gcc = geometrySmith(ccNdotV, NdotL_sun, ccRough);
             float  Fcc = ccF0 + (1.0 - ccF0) * pow(1.0 - saturate(dot(Hcc, V)), 5.0);
             float  spec = (Dcc * Gcc * Fcc) / max(4.0 * ccNdotV * NdotL_sun, 1e-4);
-            clearcoat += frame.directionalLightColor * spec * NdotL_sun * visibility;
+            clearcoat += real3(frame.directionalLightColor * spec * NdotL_sun * visibility);
         }
         if (kLightingIBLEnabled) {
             constexpr sampler ccSampler(filter::linear, mip_filter::linear);
@@ -3111,18 +3119,18 @@ kernel void illumi_lighting(
             // marble, polished concrete, lacquered wood) would shift at once, and
             // S1.3 is scoped to the specular IBL term. Left as a follow-up rather than
             // an unmeasured side effect.
-            env = mix(env * giOpenR * (frame.iblIntensity * interiorIBLK) + giMetR, giCoat.rgb, giCoat.a);   // DH-1994, as above
-            clearcoat += env * Fcc * ao;
+            env = mix(env * float3(giOpenR) * (frame.iblIntensity * interiorIBLK) + float3(giMetR), float3(giCoat.rgb), float(giCoat.a));   // DH-1994, as above
+            clearcoat += real3(env * Fcc * ao);
             if (kLightingAOVEnabled) aovCoatEnv += env * Fcc * ao * houseCC;   // DH-1304
         }
-        clearcoat *= houseCC;
+        clearcoat *= real3(houseCC);
         // Energy conservation: clearcoat layer attenuates the base for grazing V.
         float baseAtten = 1.0 - houseCC * (ccF0 + (1.0 - ccF0) * pow(1.0 - saturate(dot(N, V)), 5.0));
         if (kLightingAOVEnabled) baseAttenForAOV = baseAtten;   // DH-1304
         directSun    *= baseAtten;
-        indirect     *= baseAtten;
-        specIBLInComposite *= baseAtten;   // DH-0896
-        diffSkyInComposite *= baseAtten;
+        indirect     *= real3(baseAtten);
+        specIBLInComposite *= real3(baseAtten);   // DH-0896
+        diffSkyInComposite *= real3(baseAtten);
     }
 
     // ── Sausage-casing clearcoat (HotdogDropUltra) ──────────────────────────
@@ -3134,7 +3142,7 @@ kernel void illumi_lighting(
     // between silicone and foam-rubber trying), so this is a real second lobe:
     // fixed-F0 dielectric GGX on the sun + a tight prefiltered-IBL sample,
     // weighted by Drop+'s 0.55 coat strength. No-op for every other scene.
-    float3 hotdogCC = float3(0.0);
+    real3 hotdogCC = real3(0.0);
     // Lower bound 0.6h → 0.66h: the (0.60, 0.66) sub-band belongs to the lamp-shade
     // fabric (DH-0458), which must not pick up the wet-glaze clearcoat. Casing still
     // carries exactly 0.75h, so this is a no-op for the frank.
@@ -3150,7 +3158,7 @@ kernel void illumi_lighting(
             float  Gcc = geometrySmith(ccNdotV, NdotL_sun, ccRough);
             float  Fcc = ccF0 + (1.0 - ccF0) * pow(1.0 - saturate(dot(Hcc, V)), 5.0);
             float  spec = (Dcc * Gcc * Fcc) / max(4.0 * ccNdotV * NdotL_sun, 1e-4);
-            hotdogCC += frame.directionalLightColor * spec * NdotL_sun * visibility;
+            hotdogCC += real3(frame.directionalLightColor * spec * NdotL_sun * visibility);
         }
         if (kLightingIBLEnabled) {
             constexpr sampler ccSampler(filter::linear, mip_filter::linear);
@@ -3159,10 +3167,10 @@ kernel void illumi_lighting(
             float3 env  = float3(prefilteredCube.sample(ccSampler, Rcc,
                                                         level(ccRough * (mips - 1.0))).rgb);
             float  Fcc  = ccF0 + (1.0 - ccF0) * pow(1.0 - ccNdotV, 5.0);
-            hotdogCC += env * Fcc * frame.iblIntensity * ao;
+            hotdogCC += real3(env * Fcc * frame.iblIntensity * ao);
             if (kLightingAOVEnabled) aovCoatEnv += env * Fcc * frame.iblIntensity * ao * ccStrength;   // DH-1304
         }
-        hotdogCC *= ccStrength;
+        hotdogCC *= real3(ccStrength);
     }
 
     // ── Plush fur sheen rim (Teddy Bear Press) ───────────────────────────────
@@ -3170,14 +3178,14 @@ kernel void illumi_lighting(
     // reflective at grazing angles — the velvety bright edge a real teddy catches.
     // A cheap Fresnel-weighted, NdotL-modulated sheen on the sun + ambient, gated
     // by `frame.plushSheen` (0 ⇒ skipped). No-op for every non-plush surface.
-    float3 plushSheenTerm = float3(0.0);
+    real3 plushSheenTerm = real3(0.0);
     if (lf(kLFPlushScene) && nrH.a > 0.5h && nrH.a < 0.6h && frame.plushSheen > 0.0) {
         float fres = pow(1.0 - saturate(dot(N, V)), 3.0);     // grazing-angle edge
-        float3 sheenTint = albedo * 0.5 + float3(0.5);        // warm-white fibre tip
+        float3 sheenTint = float3(albedo) * 0.5 + float3(0.5);        // warm-white fibre tip
         // Sun-lit sheen + a soft ambient sheen so back/side fur still fuzzes.
         float3 sunSheen = frame.directionalLightColor * (NdotL_sun * visibility);
         float3 ambSheen = desaturateFill(frame.ambientColor, frame.iblDiffuseDesaturation) * ao;
-        plushSheenTerm = sheenTint * fres * frame.plushSheen * (sunSheen + ambSheen);
+        plushSheenTerm = real3(sheenTint * fres * frame.plushSheen * (sunSheen + ambSheen));
     }
 
     // ── Phase 7b cloth sheen — NO LONGER SUMMED HERE (2026-08-09) ─────────────
@@ -3195,7 +3203,7 @@ kernel void illumi_lighting(
     // `clothSheen` above is only the DEBUG accumulator — the energy is already inside
     // `directSun` / `pointSum` / `spotSum` / `dirFillSum` / `indirect`, so adding it again here
     // would double-count it.
-    float3 color = directSun + transmission + dirFillSum + pointSum + spotSum + areaSum + indirect + emission + clearcoat + hotdogCC + plushSheenTerm;
+    float3 color = directSun + float3(transmission) + float3(dirFillSum) + float3(pointSum) + float3(spotSum) + float3(areaSum) + float3(indirect) + float3(emission) + float3(clearcoat) + float3(hotdogCC) + float3(plushSheenTerm);
     // DH-0989 — and the area lights: in this lane they are the window APERTURES the path samples
     // directly (their glossy share comes back through the traced reflections, which see the sky
     // through the same opening).
@@ -3204,14 +3212,14 @@ kernel void illumi_lighting(
 
     // Per-term split-render: isolate ONE contribution so a flooded/flat scene
     // can be decomposed. Surfaces only — sky already returned above.
-    switch (frame.debugTerm) {
-        case 1u: color = directSun + transmission + dirFillSum; break; // direct sun + leaf SSS + fill directionals
-        case 2u: color = pointSum;        break;  // point + synthesised emissive lights
-        case 3u: color = spotSum + areaSum; break; // spot + area lights
-        case 4u: color = dbgDiffuseIBL;   break;  // diffuse IBL (× iblIntensity × ao)
-        case 5u: color = dbgSpecularIBL;  break;  // specular IBL (× iblIntensity × ao)
-        case 6u: color = emission;        break;  // G-buffer emissive surface
-        case 7u: color = dbgAmbient;      break;  // ambient supplement
+    switch (kLightingWhole ? 0u : frame.debugTerm) {
+        case 1u: color = directSun + float3(transmission) + float3(dirFillSum); break; // direct sun + leaf SSS + fill directionals
+        case 2u: color = float3(pointSum);        break;  // point + synthesised emissive lights
+        case 3u: color = float3(spotSum) + float3(areaSum); break; // spot + area lights
+        case 4u: color = float3(dbgDiffuseIBL);   break;  // diffuse IBL (× iblIntensity × ao)
+        case 5u: color = float3(dbgSpecularIBL);  break;  // specular IBL (× iblIntensity × ao)
+        case 6u: color = float3(emission);        break;  // G-buffer emissive surface
+        case 7u: color = float3(dbgAmbient);      break;  // ambient supplement
         // 17 — the per-material cloth sheen lobe on its own. NOT a G-buffer channel: the
         // tonemap's `debugTerm >= 10` branch has no case for 17, so it falls through and this
         // value is tonemapped exactly like cases 1–7. Zero on every non-cloth surface.
@@ -3230,8 +3238,8 @@ kernel void illumi_lighting(
     // At the physically-plausible σ ≈ 1e-4 an interior (< 20 m) sits at T > 0.998 —
     // invisible — so this is a statement about the far field, not a fog look.
     float3 aovSpecPre = float3(0.0), aovDiffSkyPre = float3(0.0);
-    if (kLightingAOVEnabled) { aovSpecPre = specIBLInComposite; aovDiffSkyPre = diffSkyInComposite; }   // DH-1304
-    if (lf(kLFAerial) && frame.aerialPerspectiveDensity > 0.0 && frame.debugTerm == 0u && kLightingIBLEnabled) {
+    if (kLightingAOVEnabled) { aovSpecPre = float3(specIBLInComposite); aovDiffSkyPre = float3(diffSkyInComposite); }   // DH-1304
+    if (lf(kLFAerial) && frame.aerialPerspectiveDensity > 0.0 && (kLightingWhole || frame.debugTerm == 0u) && kLightingIBLEnabled) {
         float viewDist = length(frame.cameraWorldPos - worldPos);
         float t = exp(-frame.aerialPerspectiveDensity * viewDist);
         if (t < 0.9999) {
@@ -3256,8 +3264,8 @@ kernel void illumi_lighting(
                                   * frame.iblIntensity
                                   * (apK != 0.0 ? abs(apK) : 1.0);
                 color = mix(airlight, color, t);
-                specIBLInComposite *= t;   // DH-0896 — what of it survives the extinction
-                diffSkyInComposite *= t;
+                specIBLInComposite *= real3(t);   // DH-0896 — what of it survives the extinction
+                diffSkyInComposite *= real3(t);
                 if (kLightingAOVEnabled) { aovAirT = t; aovAirlight = airlight; }   // DH-1304
             }
         }
@@ -3267,9 +3275,9 @@ kernel void illumi_lighting(
     // tub front the stand-in is ~250x the light the pixel ends with, and the 11-bit residue of the subtraction
     // came out as blotches the size of the rounding steps. The trace adds the share back wherever it does
     // not replace it. Only where the hand-off is written (same test as below), so nothing goes missing.
-    const bool diffSkyLeftOut = (frameFlags & kFrameFlagDiffSkyLeftOut) != 0u
+    const bool diffSkyLeftOut = !kLightingWhole && (frameFlags & kFrameFlagDiffSkyLeftOut) != 0u
                              && diffSkyOut.get_width() == outHDR.get_width() && frame.debugTerm == 0u;
-    if (diffSkyLeftOut) color = max(color - diffSkyInComposite, float3(0.0));
+    if (diffSkyLeftOut) color = max(color - float3(diffSkyInComposite), float3(0.0));
     lightingStore(outHDR, half4(half3(color), 1.0h), gid);
     if (kLightingAOVEnabled) {
         // ── DH-1304 — the per-term split of EXACTLY the `color` written above (IlluminatoramaAOV.h) ──
@@ -3284,30 +3292,30 @@ kernel void illumi_lighting(
         // (the hand-off flags decide its make-up), of which the outdoor-cube diffuse is always a part,
         // and the window apertures when the flags hand those over too.
         float3 handedAp = ((frameFlags & (kFrameFlagPathOwnsIndirect | kFrameFlagGIOwnsApertures)) != 0u)
-                        ? apertureSum : float3(0.0);
+                        ? float3(apertureSum) : float3(0.0);
         float3 envShare  = aovEnvDiffuse * baseAttenForAOV;
         float3 handoff   = (handed && !diffSkyLeftOut) ? aovDiffSkyPre : float3(0.0);   // DH-1961 — left out: never in `color`
-        float3 tDirect   = directSun + (transmission - transmissionEnv) + dirFillSum + pointSum + spotSum + (areaSum - apertureSum)
-                         + (clearcoat + hotdogCC - aovCoatEnv) + plushSheenTerm;
+        float3 tDirect   = directSun + (float3(transmission) - float3(transmissionEnv)) + float3(dirFillSum) + float3(pointSum) + float3(spotSum) + (float3(areaSum) - float3(apertureSum))
+                         + (float3(clearcoat) + float3(hotdogCC) - aovCoatEnv) + float3(plushSheenTerm);
         float3 tSpecular = aovSpecPre + aovCoatEnv;
-        float3 tEnv      = envShare + transmissionEnv + apertureSum - (handed ? envShare + handedAp + leafSkyHanded : float3(0.0));
-        float3 tIndirect = indirect - aovSpecPre - envShare
-                         - (handed ? aovDiffSkyPre - envShare - handedAp - leafSkyHanded : float3(0.0));
+        float3 tEnv      = envShare + float3(transmissionEnv) + float3(apertureSum) - (handed ? envShare + handedAp + float3(leafSkyHanded) : float3(0.0));
+        float3 tIndirect = float3(indirect) - aovSpecPre - envShare
+                         - (handed ? aovDiffSkyPre - envShare - handedAp - float3(leafSkyHanded) : float3(0.0));
         float w = aovU.blend, t = aovAirT;
         aovStore(aovOut, kAOVDirect,       tDirect   * t, w, gid);
         aovStore(aovOut, kAOVIndirect,     tIndirect * t, w, gid);
-        aovStore(aovOut, kAOVEmission,     emission  * t, w, gid);
+        aovStore(aovOut, kAOVEmission,     float3(emission)  * t, w, gid);
         aovStore(aovOut, kAOVEnvironment,  tEnv * t + aovAirlight * (1.0 - t), w, gid);
         aovStore(aovOut, kAOVSpecular,     tSpecular * t, w, gid);
         aovStore(aovOut, kAOVTransmission, float3(0.0), w, gid);
         aovStore(aovOut, kAOVHandoff,      handoff * t, w, gid);
         aovStore(aovOut, kAOVBeauty,       color, w, gid);
     }
-    if (specIBLOut.get_width() == outHDR.get_width() && frame.debugTerm == 0u) {
-        lightingStore(specIBLOut, half4(half3(specIBLInComposite), 0.0h), gid);
+    if (!kLightingWhole && specIBLOut.get_width() == outHDR.get_width() && frame.debugTerm == 0u) {
+        lightingStore(specIBLOut, half4(half3(float3(specIBLInComposite)), 0.0h), gid);
     }
-    if (diffSkyOut.get_width() == outHDR.get_width() && frame.debugTerm == 0u) {
-        lightingStore(diffSkyOut, half4(half3(diffSkyInComposite), 0.0h), gid);
+    if (!kLightingWhole && diffSkyOut.get_width() == outHDR.get_width() && frame.debugTerm == 0u) {
+        lightingStore(diffSkyOut, half4(half3(float3(diffSkyInComposite)), 0.0h), gid);
     }
 
     // Issue #65 — hand the diffuse-lit term to the separable SSS blur. rgb = the
@@ -3319,6 +3327,7 @@ kernel void illumi_lighting(
     }
 }
 
+#ifndef ILLUMI_HALF   // (IlluminatoramaLightingHalf.metal compiles this file again for the kernel above alone)
 // ── The sun's light, as a kernel of its own (Daydream DH-2010) ───────────────────────────────────────
 // How much of the sun reaches each pixel: the shadow map with an edge as wide as its caster is far
 // (IlluminatoramaSunPenumbra.h), the contact march and the clouds, term for term what `illumi_lighting` works out for
@@ -3434,3 +3443,4 @@ kernel void illumi_sun_light_smooth(
     }
     out.write(float4(own), gid);
 }
+#endif

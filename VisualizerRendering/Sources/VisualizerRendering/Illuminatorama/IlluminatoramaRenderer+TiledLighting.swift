@@ -24,6 +24,14 @@ extension IlluminatoramaRenderer {
     /// Off by default: a host opts in, beside `splitLightingEnabled`.
     nonisolated(unsafe) public static var tiledLightingEnabled = false
 
+    /// The tile lists' kernels with what a pixel carries in 16 bits (`illumi_lighting_half`, Daydream DH-2065): a light value moves
+    /// by at most a few parts in a thousand. Off by default: a host opts in, beside `tiledLightingEnabled`.
+    nonisolated(unsafe) public static var halfLightingEnabled = false
+
+    /// Whether the last lighting pass ran the 16-bit kernels.
+    public var halfLightingActive: Bool { tiledLightingActive && gbs.tiledLighting.key?.hasPrefix(Self.halfKey) == true }
+    static let halfKey = "half-"
+
     /// Whether the last lighting pass ran on tile lists (for tests and benches).
     public var tiledLightingActive: Bool { Self.tiledLightingEnabled && splitLightingActive && gbs.tiledLighting.pipelines != nil }
 
@@ -43,7 +51,7 @@ extension IlluminatoramaRenderer {
     /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in `baseTileLists` order:
     /// full, room, outdoors, garden, room with any material. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces;
     /// bit 14: surfaces outside every room (their grid lookup was compiled into every wall: 0.4 ms of a 4K kitchen).
-    private static let baseTileForms: [(clear: UInt32, noSky: Bool)] = {
+    static let baseTileForms: [(clear: UInt32, noSky: Bool)] = {
         let special = IlluminatoramaLeanMaterials.all.subtracting(.coat).rawValue | 1 << 11 | 1 << 12
         let leaf: UInt32 = 1 << 10, indoor: UInt32 = 1 << 5, openAir: UInt32 = 1 << 14, coat = IlluminatoramaLeanMaterials.coat.rawValue
         return [(0, false), (special | leaf | openAir, true), (special | leaf | indoor, true), (special | coat | indoor, false), (openAir, true)]
@@ -52,7 +60,8 @@ extension IlluminatoramaRenderer {
     /// The kernels, or nil: off, or one is still compiling (split lighting covers the whole frame meanwhile).
     func tiledLightingPipelines(rtSun: Bool, apertureGrid: Bool, sunPass: Bool) -> IlluminatoramaTiledLighting.Pipelines? {
         guard Self.tiledLightingEnabled, let lean = gbs.leanMasks else { return nil }
-        let frameKey = Self.lightingFeatureConstants(ibl: iblEnabled, shadow: shadowsEnabled, dfg: dfgLUTEnabled,
+        let half = Self.halfLightingEnabled, function = half ? "illumi_lighting_half" : "illumi_lighting"
+        let frameKey = (half ? Self.halfKey : "") + Self.lightingFeatureConstants(ibl: iblEnabled, shadow: shadowsEnabled, dfg: dfgLUTEnabled,
                                                      rtSunShadow: rtSun, lean: lean).key + "-\(apertureGrid)\(sunPass)"
         if frameKey == gbs.tiledLighting.key, let p = gbs.tiledLighting.pipelines { return p }
         func variant(_ part: UInt32, clear: UInt32, noSky: Bool) -> MTLComputePipelineState? {
@@ -65,8 +74,8 @@ extension IlluminatoramaRenderer {
             cv.setConstantValue(&sky, type: .bool, index: 19)
             let name = key + "-tiled\(part)\(sun ? "s" : "")\(noSky ? "n" : "")"
             return blockingLightingCompile || rtSun
-                ? engine.pipelineCache.pipelineState(name: "illumi_lighting", device: device, constants: cv, variantKey: name)
-                : engine.pipelineCache.pipelineStateAsync(name: "illumi_lighting", device: device, constants: cv, variantKey: name)
+                ? engine.pipelineCache.pipelineState(name: function, device: device, constants: cv, variantKey: name)
+                : engine.pipelineCache.pipelineStateAsync(name: function, device: device, constants: cv, variantKey: name)
         }
         let basePart: UInt32 = apertureGrid ? 3 : 2
         // Every variant is asked for before any is tested, so they compile side by side.
