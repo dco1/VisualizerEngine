@@ -104,6 +104,26 @@ extension IlluminatoramaRenderer {
     /// that cannot be bounded), "state" (raster state / first frame), "off".
     public var sunCascadeLastVerdicts: [String] { shd.lastCascadeVerdicts }
 
+    /// A caster inside this sphere now draws at another level of detail, chosen on the GPU, where no instance changes to show it.
+    /// A map kept while the camera moves (`sunCascadeTurnFrames` > 1) still holds the level it was drawn with, and a crown drawn as
+    /// small leaves inside the large ones its map holds is shaded all over (DH-2039). The host says so in the frame that draws the
+    /// new level, before it renders, and the map the caster is lit from redraws that part. What it casts elsewhere changes only at the
+    /// edge, and waits for the map's own redraw. Judged by distance, whichever way the camera faces, so that a crown behind the camera
+    /// is right when it turns round. A map kept only while the camera stands still holds what is drawn, so there nothing is recorded.
+    public func noteSunCasterDetailChange(center: SIMD3<Float>, radius: Float) {
+        guard sunCascadeReuseEnabled, sunCascadeTurnFrames > 1 else { return }
+        var b = IlluminatoramaCullBounds.empty
+        b.formUnion(center: center, radius: radius)
+        // A map is chosen by depth along the view; in a corner of the picture that is the least share of the distance.
+        let half = camera.halfExtents(atViewDistance: 1), mid = camera.frustumCenter(atViewDistance: 1)
+        let corner = SIMD3(abs(mid.right) + half.width, abs(mid.up) + half.height, 1)
+        let far = simd_distance(camera.position, center) + radius, near = max(0, far - 2 * radius) / simd_length(corner)
+        let splits = shd.cascadeSplitsView
+        for c in 0..<Self.cascadeCount where far > (c == 0 ? 0 : splits[c - 1] * (1 - Self.cascadeBlendFraction)) && (near < splits[c]) {
+            shd.cascadeDetailChange[c].add(b, cap: Self.casterChangeBoundsCap)
+        }
+    }
+
     /// What one cascade does this frame.
     enum CascadePlan: Equatable {
         case reuse
@@ -124,12 +144,27 @@ extension IlluminatoramaRenderer {
     /// Past this share of the slice a region re-render is not worth its clear; draw the whole.
     static let cascadeRegionMaxFraction: Double = 0.5
 
+    /// This frame's plans, decided before the shadow pass because the host culls to them (`shadowViewsThisFrame`). The pass takes
+    /// these same ones (`takeSunCascadePlans`): a change recorded in between waits for the next frame. nil outside a frame.
+    func sunCascadePlansAhead() -> [CascadePlan]? {
+        guard shd.cascadesFitted else { return nil }
+        if let p = shd.cascadePlansAhead { return p }
+        let p = sunCascadePlans()
+        shd.cascadePlansAhead = p
+        return p
+    }
+
+    func takeSunCascadePlans() -> [CascadePlan] {
+        defer { shd.cascadePlansAhead = nil; shd.cascadesFitted = false }
+        return shd.cascadePlansAhead ?? sunCascadePlans()
+    }
+
     /// Decide, per cascade, what its slice needs this frame. Consumes the cascade caster-change
     /// record: after this every slice is reused (no change reaches it), re-rasterised in the
     /// rectangle the changes project to, or re-rendered whole.
     func sunCascadePlans() -> [CascadePlan] {
         let count = Self.cascadeCount
-        defer { shd.cascadeChange.reset() }
+        defer { shd.cascadeChange.reset(); for c in 0..<count { shd.cascadeDetailChange[c].reset() } }
         let key = cascadeRasterKey
         let keyHeld = key == shd.lastCascadeRasterKey
         shd.lastCascadeRasterKey = key
@@ -151,9 +186,10 @@ extension IlluminatoramaRenderer {
             guard let last = shd.lastCascadeVPs[c] else { verdicts[c] = "state"; continue }
             guard last == vp else { verdicts[c] = "matrix"; continue }
             let clip = IlluminatoramaClipVolume(vp)
-            if shd.cascadeChange.unbounded { verdicts[c] = "caster-unbounded"; continue }
+            let detail = shd.cascadeDetailChange[c]
+            if shd.cascadeChange.unbounded || detail.unbounded { verdicts[c] = "caster-unbounded"; continue }
             guard let live else { verdicts[c] = "gpu"; continue }
-            let dirty = (shd.cascadeChange.bounds + live).filter { !clip.excludes($0) }
+            let dirty = (shd.cascadeChange.bounds + detail.bounds + live).filter { !clip.excludes($0) }
             if dirty.isEmpty { plans[c] = .reuse; continue }
             guard sunCascadeRegionEnabled, shd.shadowRegionClearPipeline != nil,
                   let rect = Self.texelRect(of: dirty, vp: vp, width: size.0, height: size.1) else {
@@ -174,7 +210,8 @@ extension IlluminatoramaRenderer {
     /// GPU-CUT indirect draws and GPU-compacted instance records are NOT live here, by the same
     /// contract the spot atlas has reused under since DH-1064: their per-view cut is a function of
     /// the view, and a cascade is only ever reused under the matrix it was drawn with — the camera,
-    /// sun and jitter all held. (Counting them live re-rendered the house's region of every cascade
+    /// sun and jitter all held. (Since DH-2039 a live canvas keeps a map while the camera moves; there the host reports each
+    /// instance that changes level, `noteSunCasterDetailChange`.) (Counting them live re-rendered the house's region of every cascade
     /// on every still frame of 4000 Sunset, whose Signack-cut indirect draws sit inside the house.)
     private func liveShadowCasterBounds() -> [IlluminatoramaCullBounds]? {
         // Is any repacked kind drawn this frame and casting a sun shadow? Asked of the handful of repacked kinds

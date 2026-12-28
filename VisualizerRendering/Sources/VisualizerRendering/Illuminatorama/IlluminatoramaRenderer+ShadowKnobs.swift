@@ -20,6 +20,7 @@ extension IlluminatoramaRenderer {
     public var sunCascadeTurnMargin: Float { get { kShadow.sunCascadeTurnMargin } set { kShadow.sunCascadeTurnMargin = newValue } }
     public var sunNearCascadeTurnMargin: Float { get { kShadow.sunNearCascadeTurnMargin } set { kShadow.sunNearCascadeTurnMargin = newValue } }
     public var sunCascadeTurnLeads: Bool { get { kShadow.sunCascadeTurnLeads } set { kShadow.sunCascadeTurnLeads = newValue } }
+    public var sunCascadeHoldsWholeView: Bool { get { kShadow.sunCascadeHoldsWholeView } set { kShadow.sunCascadeHoldsWholeView = newValue } }
     public var sunCascadeTurnSpreads: Bool { get { kShadow.sunCascadeTurnSpreads } set { kShadow.sunCascadeTurnSpreads = newValue } }
     /// Cascade fits kept from an earlier frame since this renderer was made (DH-1625, `sunCascadeTurnFrames`).
     public var sunCascadeFitsHeld: Int { shd.cascadeFitsHeld }

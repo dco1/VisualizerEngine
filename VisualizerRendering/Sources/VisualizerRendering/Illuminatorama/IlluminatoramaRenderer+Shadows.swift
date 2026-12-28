@@ -42,7 +42,7 @@ extension IlluminatoramaRenderer {
         // DH-1668 — a cascade whose matrix held and that no changed caster reaches keeps its map;
         // one a change DOES reach re-rasterises only the rectangle the change projects to
         // (+SunCascadeReuse.swift). Skipping the pass skips its `.clear` too, so the slice keeps it.
-        let plans = sunCascadePlans()
+        let plans = takeSunCascadePlans()
         // DH-1684 — every cascade this frame rasterises gets its draws written by one GPU dispatch
         // first (+GPUShadowDraws.swift); the loop below then draws only what that path leaves it.
         var gpuView: [Int: Int] = [:]
@@ -145,6 +145,7 @@ extension IlluminatoramaRenderer {
     /// in `cascadeVPs` and `cascadeSplitsView`; `uploadFrameUniforms` then
     /// stuffs them into the frame uniform buffer.
     func updateCascades() {
+        shd.cascadesFitted = true
         let near = max(camera.zNear, 0.05)
         let far = min(shadowMaxDistance, camera.zFar)
         let count = sunShadowCascadeCount   // the active ones share the whole range
@@ -180,6 +181,8 @@ extension IlluminatoramaRenderer {
         let turns = max(1, treeWindStrength > 0 ? min(2, sunCascadeTurnFrames) : sunCascadeTurnFrames)
         shd.cascadeTurnClock &+= 1
         let spreads = cascadesSpread(turns: turns)   // DH-2039
+        let stood = simd_distance(shd.lastCascadeEye ?? camera.position, camera.position) < 0.01
+        shd.lastCascadeEye = camera.position
 
         for c in 0..<count {
             let n = splitsPos[c]
@@ -200,9 +203,10 @@ extension IlluminatoramaRenderer {
             // — same 8 corners the old literal arrays held, no allocation.
             func worldCorner(_ i: Int) -> SIMD3<Float> {
                 let isFar = (i & 4) != 0
-                let d: Float = isFar ? f : n
-                let hH = isFar ? hHF : hHN, hW = isFar ? hWF : hWN
-                let c = isFar ? cF : cN
+                return corner(i, isFar ? f : n, isFar ? (hHF, hWF) : (hHN, hWN), isFar ? cF : cN)
+            }
+            func corner(_ i: Int, _ d: Float, _ h: (height: Float, width: Float), _ c: (up: Float, right: Float)) -> SIMD3<Float> {
+                let hH = h.height, hW = h.width
                 let v = SIMD4<Float>(c.right + ((i & 1) == 0 ? -hW : hW),
                                      c.up + ((i & 2) == 0 ? -hH : hH), -d, 1)
                 let w = invView * v
@@ -232,17 +236,35 @@ extension IlluminatoramaRenderer {
             shd.lastSliceCenters[c] = center
             let takesTurns = turns > 1 && (c >= 1 || margin > 0) && !taaEnabled
             if takesTurns {
+                // DH-2039 — the slice itself, in the light's own axes: a map holds while this is inside it.
+                let axes = SunLightAxes(toLight: toLight)
+                var slice: SunSliceBox?
+                if sunCascadeHoldsWholeView, stood, turnsOnTheSpot(c) {
+                    // It starts where the map before begins to fade into this one (`kCascadeBlendFraction`).
+                    let from = c == 0 ? n : n - Self.cascadeBlendFraction * (n - splitsPos[c - 1])
+                    let hF = camera.halfExtents(atViewDistance: from), cS = camera.frustumCenter(atViewDistance: from)
+                    var box = SunSliceBox()
+                    for i in 0..<4 { box.add(axes.map(corner(i, from, hF, cS))) }
+                    for i in 4..<8 { box.add(axes.map(worldCorner(i))) }
+                    slice = box
+                }
+                /// The room left in a map centred at `at`: by the ball round the slice, or by the slice itself, whichever is more.
+                func room(_ at: SIMD3<Float>, _ mapRadius: Float) -> Float {
+                    let ball = mapRadius - radius - simd_length(center - at)
+                    guard let slice else { return ball }
+                    return max(ball, slice.room(at: axes.map(at), radius: mapRadius, guardTexels: Self.sunMapGuardTexels, mapWidth: shd.shadowMap.width))
+                }
                 if let held = shd.heldCascadeFits[c],
                    spreads ? shd.cascadeEarly != c && shd.cascadeTurnClock - held.drawn < turns : (shd.cascadeTurnClock + c) % turns != 0,
                    held.toLight == toLight, held.mapWidth == shd.shadowMap.width,
-                   simd_length(center - held.center) + radius <= held.radius,
+                   room(held.center, held.radius) >= 0,
                    // …and is not much wider than this frame needs: moving in shrinks the slices, and a map fitted from
                    // further out covers them with texels too coarse (DH-2026).
                    held.radius <= radius * (1 + (c == 0 ? 1 : 2) * margin) + 1.0 / 16 {
                     shd.cascadeVPs[c] = held.vp
                     shd.cascadeFitsHeld += 1
                     shd.heldCascadeFits[c]!.lastRoom = shd.cascadeRoom[c] ?? -1
-                    shd.cascadeRoom[c] = held.radius - radius - simd_length(center - held.center)
+                    shd.cascadeRoom[c] = room(held.center, held.radius)
                     continue
                 }
                 let needed = radius
@@ -250,7 +272,12 @@ extension IlluminatoramaRenderer {
                 // DH-2037 — fitted ahead of a moving view, with the slice at the trailing edge: the same margin lasts
                 // twice as long. Never further than the margin, so the map covers this frame's slice whole.
                 let speed = simd_length(drift)
-                if sunCascadeTurnLeads, speed > 1e-4 { center += drift / speed * (radius - needed) * 0.9 }
+                if sunCascadeTurnLeads, speed > 1e-4 {
+                    // …or, where the slice is narrower than its ball, so that the slice itself has the most room ahead (DH-2039).
+                    let lead = slice?.lead(axes.map(drift), radius: radius, guardTexels: Self.sunMapGuardTexels, mapWidth: shd.shadowMap.width)
+                    if let lead, lead.travel > 1.9 * (radius - needed) { center = axes.world(lead.center) }
+                    else { center += drift / speed * (radius - needed) * 0.9 }
+                }
             }
 
             // Build a stable light-space frame. The "up" pick avoids the
@@ -327,7 +354,7 @@ extension IlluminatoramaRenderer {
             }
             shd.cascadeVPs[c] = cascadeVP
             shd.heldCascadeFits[c] = takesTurns
-                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width, drawn: shd.cascadeTurnClock)
+                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width, drawn: shd.cascadeTurnClock, eye: camera.position)
                 : nil
             shd.cascadeRoom[c] = nil
         }
@@ -900,6 +927,12 @@ final class ShadowState {
     /// DH-1668 — the same record for the SUN CASCADES, consumed by `encodeShadowPasses` (the spot
     /// atlas and the cascades encode under different switches, so each keeps its own).
     var cascadeChange = IlluminatoramaCasterChangeLog()
+    /// This frame's plan for each cascade, once something asked before the shadow pass (`sunCascadePlansAhead`).
+    var cascadePlansAhead: [IlluminatoramaRenderer.CascadePlan]?
+    /// The cascades are fitted and their pass is still to come: the only time a plan may be made ahead of it.
+    var cascadesFitted = false
+    /// Casters that changed level of detail, for the map each is lit from (`noteSunCasterDetailChange`).
+    var cascadeDetailChange = Array(repeating: IlluminatoramaCasterChangeLog(), count: 3)
     /// DH-1668 — meshes removed since the last stability update, by the kind they were drawn as:
     /// last frame's instances may still name them, and their bounds are the OLD pose of a swap.
     /// Emptied at the end of every `updateSceneStability`.
@@ -950,9 +983,13 @@ final class ShadowState {
     /// DH-1625 — the fit each turn-taking cascade currently holds (`sunCascadeTurnFrames`).
     struct HeldCascadeFit { var vp: simd_float4x4; var center: SIMD3<Float>; var radius: Float; var toLight: SIMD3<Float>; var mapWidth: Int
         /// The clock when it was drawn, and the room it had left the frame before last (`cascadeDeadline`).
-        var drawn: Int; var lastRoom: Float = -1 }
+        var drawn: Int; var lastRoom: Float = -1
+        /// Where the camera stood (`turnsOnTheSpot`).
+        var eye = SIMD3<Float>.zero }
     var heldCascadeFits: [HeldCascadeFit?] = Array(repeating: nil, count: 3)
     var cascadeTurnClock = 0
+    /// Where the camera stood last frame (`turnsOnTheSpot`).
+    var lastCascadeEye: SIMD3<Float>?
     /// Each cascade slice's centre last frame (`sunCascadeTurnLeads`).
     var lastSliceCenters: [Int: SIMD3<Float>] = [:]
     var cascadeFitsHeld = 0

@@ -63,6 +63,9 @@ final class ShadowKnobs {
     var sunNearCascadeTurnMargin: Float = 0
     /// Fit a turn-taking cascade ahead of a moving view, so its margin lasts twice as long (DH-2037).
     var sunCascadeTurnLeads = false
+    /// While the camera turns on the spot, keep a sun map while the view itself is inside it, not only the ball round it (DH-2039,
+    /// +SunCascadeTurns.swift). `VIZ_ILLUMI_SUN_MAP_BALL=1` starts it off.
+    var sunCascadeHoldsWholeView = ProcessInfo.processInfo.environment["VIZ_ILLUMI_SUN_MAP_BALL"] != "1"
     /// Never redraw two kept maps on one frame while one can go early (DH-2039, +SunCascadeTurns.swift).
     var sunCascadeTurnSpreads = true
     var sunCascadeTexelSnapEnabled: Bool = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_CASCADE_SNAP"] != "1"

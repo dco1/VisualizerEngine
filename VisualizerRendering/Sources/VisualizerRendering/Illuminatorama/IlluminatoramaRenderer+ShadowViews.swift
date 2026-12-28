@@ -16,10 +16,17 @@ extension IlluminatoramaRenderer {
     /// — sun cascades first, then spot slices, then point faces. Valid from `onEncodeFrameCompute` on
     /// (the cascade, spot and point matrices are refit before it runs). A view whose pass the frame
     /// then skips (static reuse) costs nothing; a view not listed draws a mesh's whole shadow record.
+    /// A sun cascade that redraws only the rectangle a change reached is given as that rectangle's own frustum (Daydream DH-2039):
+    /// a host that culls to it draws one tree again, not the whole neighbourhood.
     public func shadowViewsThisFrame() -> [(view: IlluminatoramaShadowView, viewProjection: simd_float4x4)] {
         var out: [(view: IlluminatoramaShadowView, viewProjection: simd_float4x4)] = []
         if shadowsEnabled {
-            for c in 0..<sunShadowCascadeCount { out.append((.cascade(c), shd.cascadeVPs[c])) }
+            let plans = sunCascadePlansAhead(), size = shd.shadowMap.map(\.width) ?? 0
+            for c in 0..<sunShadowCascadeCount {
+                if case .region(let r)? = plans?[c], size > 0 {
+                    out.append((.cascade(c), Self.scissorFrustum(shd.cascadeVPs[c], r, size: size)))
+                } else { out.append((.cascade(c), shd.cascadeVPs[c])) }
+            }
         }
         if spotShadowsEnabled {
             for (s, caster) in shd.spotShadowCasters.enumerated() { out.append((.spot(s), caster.matrix)) }
