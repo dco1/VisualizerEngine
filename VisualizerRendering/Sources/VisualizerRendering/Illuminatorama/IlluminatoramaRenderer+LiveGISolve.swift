@@ -136,11 +136,9 @@ extension IlluminatoramaRenderer {
 
     /// The solved grid as it stands, to carry across a re-make (nil when there is no answer to keep).
     func liveGICarriedAnswer() -> (grid: IlluminatoramaLiveGIGrid, probes: [IlluminatoramaLiveGIProbe])? {
-        guard lgi.instant, lgi.status.solves > 0, let buf = lgi.probes else { return nil }
-        let n = lgi.status.probeCount
-        guard n > 0, buf.length >= n * MemoryLayout<IlluminatoramaLiveGIProbe>.stride else { return nil }
-        let p = buf.contents().bindMemory(to: IlluminatoramaLiveGIProbe.self, capacity: n)
-        return (lgi.grid, Array(UnsafeBufferPointer(start: p, count: n)))
+        guard lgi.instant, lgi.status.solves > 0 else { return nil }
+        let whole = liveGIProbeSnapshot()
+        return whole.isEmpty ? nil : (lgi.grid, whole)
     }
 
     /// Put a carried answer back where the new lattice still has its points, and keep the grid readable:
@@ -418,7 +416,7 @@ extension IlluminatoramaRenderer {
             enc.setBuffer(probes, offset: 0, index: 4)
             if staged { dispatch(cellsK, count) }                      // DH-2009
             dispatch(nearPatchesK, 1)                                   // DH-2114
-            if sunRays > 0 { dispatch(nearProbesK, count) }
+            dispatch(nearProbesK, count)
             lgi.status.nearSun = sunRays > 0
             rays += live * per + litCount * 2
             lgi.solveOwed = false

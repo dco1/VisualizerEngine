@@ -1630,8 +1630,9 @@ kernel void illumi_live_gi_solve_near_patches(
     near.count = made;
 }
 
-/// …and what each probe has of its light from those patches at close quarters, in the same six facings: the part a surface takes
-/// back out of the grid when it asks the patch itself. One thread per probe of the grid, after the solve.
+/// …and what each probe has of its light from those patches at close quarters, in the same six facings, TAKEN OUT of it: a surface asks
+/// the patch itself (`liveGINearSun`). What was taken stays beside the probe, with (`room`) which patches reach into the cell it is
+/// the first corner of. One thread per probe of the grid, the last thing a solve does.
 kernel void illumi_live_gi_solve_near_probes(
     constant LiveGISolveUniforms&          u             [[buffer(3)]],
     device LiveGIProbe*                    probes        [[buffer(4)]],
@@ -1641,7 +1642,6 @@ kernel void illumi_live_gi_solve_near_probes(
     uint count = uint(u.misc.z);
     if (idx >= count) return;
     const device LiveGINear& near = *(const device LiveGINear*)(probes + 2u * count);
-    if (near.count == 0u) return;
     LiveGIProbe p = probes[idx];
     LiveGIFaces sum = liveGINoLight();
     float3 P = liveGIProbePoint(u.grid, idx);
@@ -1660,8 +1660,23 @@ kernel void illumi_live_gi_solve_near_probes(
             if (w > 0.0) liveGIAddLight(sum, a * share, dir);
         }
     }
-    for (uint k = 0u; k < 6u; ++k) p.face[k] = liveGIPackFace(sum.face[k]);
-    probes[count + idx] = p;
+    LiveGIProbe part = p;
+    for (uint k = 0u; k < 6u; ++k) {
+        half3 out = min(half3(liveGIPackFace(sum.face[k]).xyz), p.face[k].xyz);
+        part.face[k] = half4(out, 0.0h);
+        p.face[k].xyz -= out;
+    }
+    // The cell, wider by what a lookup steps off its surface; the outermost ones speak for what lies past the grid too.
+    float s = u.grid.originSpacing.w;
+    int3 c = int3(liveGIProbeCell(u.grid, idx)), last = int3(u.grid.dimsEnabled.xyz) - 1;
+    float3 lo = P - s * select(float3(0.06), float3(1.0), c == 0), hi = P + s * select(float3(1.06), float3(2.0), c == last);
+    part.room = 0u;
+    for (uint m = 0u; m < near.count; ++m) {
+        LiveGINearPatch q = near.patches[m];
+        if (length(max(max(float3(q.lo) - hi, lo - float3(q.hi)), float3(0.0))) < kLiveGINearReach) part.room |= 1u << m;
+    }
+    probes[count + idx] = part;
+    probes[idx] = p;
 }
 
 /// Daydream DH-2009 — which corners of each open-air lattice cell are open air (bit i: x, y, z = the bits of i), kept in

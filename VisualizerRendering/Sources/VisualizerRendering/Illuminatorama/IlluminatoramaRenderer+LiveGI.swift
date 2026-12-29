@@ -290,9 +290,21 @@ extension IlluminatoramaRenderer {
 
     /// The probes as the GPU last left them (a gate's read-back; waits for nothing — call after an awaited frame).
     public func liveGIProbeSnapshot() -> [IlluminatoramaLiveGIProbe] {
-        guard let b = lgi.probes, lgi.status.probeCount > 0 else { return [] }
-        let p = b.contents().bindMemory(to: IlluminatoramaLiveGIProbe.self, capacity: lgi.status.probeCount)
-        return Array(UnsafeBufferPointer(start: p, count: lgi.status.probeCount))
+        let n = lgi.status.probeCount
+        guard let b = lgi.probes, n > 0 else { return [] }
+        var whole = Array(UnsafeBufferPointer(start: b.contents().bindMemory(to: IlluminatoramaLiveGIProbe.self, capacity: n), count: n))
+        guard lgi.instant else { return whole }
+        // With the light of the sun patches close by, which a solve leaves beside the probes (DH-2114).
+        let stride = MemoryLayout<IlluminatoramaLiveGIProbe>.stride, near = b.contents() + n * stride
+        whole.withUnsafeMutableBytes { bytes in
+            for i in 0..<n {
+                for k in 0..<24 where k % 4 != 3 {
+                    let at = i * stride + k * 2, more = near.load(fromByteOffset: at, as: Float16.self)
+                    if more != 0 { bytes.storeBytes(of: bytes.load(fromByteOffset: at, as: Float16.self) + more, toByteOffset: at, as: Float16.self) }
+                }
+            }
+        }
+        return whole
     }
     /// World position of probe `index`.
     public func liveGIProbePosition(_ index: Int) -> SIMD3<Float> {
@@ -391,7 +403,7 @@ extension IlluminatoramaRenderer {
             if let carried { liveGIRestore(carried) }
         }
         // The one-frame mode is read only once it has an answer: until then the frame is lit as if the grid were off.
-        lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : (lgi.instant && lgi.status.nearSun ? 2 : 1)
+        lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : (lgi.instant ? 2 : 1)   // 2: it leaves out the sun patches near a surface (DH-2114)
         lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? (Self.liveGIOutdoors ? (Self.liveGIOutdoorReflections ? 3 : 2) : 1) : 0, 0)
     }
 

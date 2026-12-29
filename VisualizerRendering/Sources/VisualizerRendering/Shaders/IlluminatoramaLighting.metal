@@ -2887,7 +2887,12 @@ kernel void illumi_lighting(
             // DH-1977 — one walk of the eight probes for both lobes: the diffuse answer (toward N) is kept for
             // the live-GI block below, which used to walk the same cell again.
             float4 giN;
-            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giN); giTowardN = real4(giN);
+            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giN);
+            if (liveGI.dimsEnabled.w > 1u) {   // DH-2114 — the sun patches close by, which the grid leaves out
+                float3 nearR, nearN = liveGINearSun(liveGIProbes, liveGI, worldPos, N, R, fragLayer, nearR);
+                giN.rgb += nearN; giR.rgb += nearR;
+            }
+            giTowardN = real4(giN);
             haveGiTowardN = true;
             float gridSpecW = giR.a * liveGI.params.x;
             if (liveGI.params.w > 0.5) giCoat = real4(float4(giR.rgb, gridSpecW));
@@ -3054,7 +3059,7 @@ kernel void illumi_lighting(
     // host's stand-in fill used to be. Real radiance (not × `iblIntensity`), under the same AO.
     if (lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && interiorFrag) {
         float4 gi = haveGiTowardN ? float4(giTowardN) : liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
-        if (liveGI.dimsEnabled.w > 1u && gi.a > 0.0) gi.rgb = liveGIWithNearSun(liveGIProbes, liveGI, worldPos, N, fragLayer, gi.rgb);   // DH-2114
+        if (!haveGiTowardN && liveGI.dimsEnabled.w > 1u) { float3 unused; gi.rgb += liveGINearSun(liveGIProbes, liveGI, worldPos, N, N, fragLayer, unused); }   // DH-2114
         float3 giDiffuse = float3(giKD) * float3(albedo) * gi.rgb * (ao * gi.a * liveGI.params.x);
         indirect += real3(giDiffuse);
         dbgDiffuseIBL += real3(giDiffuse);

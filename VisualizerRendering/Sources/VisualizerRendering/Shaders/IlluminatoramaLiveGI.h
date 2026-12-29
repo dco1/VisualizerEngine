@@ -300,8 +300,8 @@ static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g
 // A grid half a metre wide cannot say what a wall gets from a patch of sun at its own foot: the nearest probe stands
 // out in the room, PAST the patch, and has its light coming from the wall's side. The wall under a sunny window read a
 // third of an export's; with probes 0.28 m apart it read the export's. So close to a patch a surface asks the patch: the
-// solve leaves its sunlit shape here, and beside every probe the part of its light that came from them at close
-// quarters (`liveGINearShare`). The surface takes that part out of the lookup and adds the patch's own light, exactly. Beyond reach nothing changes. Kept behind the probes in their buffer: count probes, count near parts, this.
+// solve leaves its sunlit shape here, and works out of every probe the part of its light that came from them at close
+// quarters (`liveGINearShare`). That part is taken out of the grid, and the surface adds the patch's own light, exactly. Beyond reach nothing changes. Kept behind the probes in their buffer: count probes, count near parts, this.
 
 static inline void liveGIShutFrame(float3 N, thread float3& T, thread float3& B) {
     T = normalize(cross(abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), N));
@@ -347,36 +347,36 @@ static inline float liveGIBoxDistance(packed_float3 lo, packed_float3 hi, float3
     return length(max(max(float3(lo) - P, P - float3(hi)), float3(0.0)));
 }
 
-/// `gi` = what the grid says a surface at `P` facing `N` receives (E/π); returned with the sun patches close by asked directly.
-static inline float3 liveGIWithNearSun(const device LiveGIProbe* probes, LiveGIGrid g, float3 P, float3 N, uint layerBits, float3 gi) {
-    uint count = g.dimsEnabled.x * g.dimsEnabled.y * g.dimsEnabled.z;
-    const device LiveGINear& near = *(const device LiveGINear*)(probes + 2u * count);
-    // Past the reach the corners of the lookup's cell may still stand inside it: they are taken back there too, or a line shows.
-    float cell = g.originSpacing.w * 1.7320508;
-    bool touched = false;
+/// What the sun patches close by send a surface at `P` facing `N` (E/π), asked directly; `*towardR`: from around `R`, for its reflection. The
+/// grid's own answer leaves this share out (`illumi_live_gi_solve_near_probes`), so it is simply added. Each cell of the grid keeps
+/// which patches reach into it, beside its first point: one read, and nearly every surface is done.
+static inline float3 liveGINearSun(const device LiveGIProbe* probes, LiveGIGrid g, float3 P, float3 N, float3 R, uint layerBits, thread float3& towardR) {
+    towardR = float3(0.0);
+    int3 dims = int3(g.dimsEnabled.xyz);
+    int3 cell = clamp(int3(floor((P - g.originSpacing.xyz) / g.originSpacing.w)), int3(0), dims - 1);
+    uint count = uint(dims.x * dims.y * dims.z);
+    uint reach = probes[count + uint(cell.x + dims.x * (cell.y + dims.y * cell.z))].room;
     float3 own = float3(0.0);
-    uint n = min(near.count, kLiveGINearPatches);
-    for (uint m = 0u; m < n; ++m) {
-        const device LiveGINearPatch& q = near.patches[m];
+    const device LiveGINear& near = *(const device LiveGINear*)(probes + 2u * count);
+    while (reach != 0u) {
+        const device LiveGINearPatch& q = near.patches[ctz(reach)];
+        reach &= reach - 1u;
         if ((q.bits & layerBits) == 0u) continue;
         float d = liveGIBoxDistance(q.lo, q.hi, P);
-        if (d >= kLiveGINearReach + cell) continue;
-        float3 Ns = float3(q.N);
-        if (dot(N, Ns) > 0.98) continue;                              // it faces the way the patch does: neither lights the other
-        touched = true;
-        float3 c = float3(q.center) - P;
-        if (d >= kLiveGINearReach || dot(c, Ns) >= 0.0) continue;
+        float3 Ns = float3(q.N), c = float3(q.center) - P;
+        // (A surface that faces the way the patch does: neither lights the other.)
+        if (d >= kLiveGINearReach || dot(N, Ns) > 0.98 || dot(c, Ns) >= 0.0) continue;
         float3 ex = float3(q.ex), ey = float3(q.ey);
         float3 a = normalize(c - ex - ey), b = normalize(c - ex + ey), e = normalize(c + ex + ey), f = normalize(c + ex - ey);
         float3 v = ltcIntegrateEdge(a, b) + ltcIntegrateEdge(b, e) + ltcIntegrateEdge(e, f) + ltcIntegrateEdge(f, a);   // (its 1/2π is in the edge)
         if (dot(v, c) < 0.0) v = -v;
         // The form factor of a sphere that fills as much, cut by the surface's own horizon.
         float l = length(v);
-        own += float3(q.radiance) * (max((l * l + dot(v, N)) / (l + 1.0), 0.0) * liveGINearShare(d));
+        float2 k = max((l * l + float2(dot(v, N), dot(v, R))) / (l + 1.0), 0.0) * liveGINearShare(d);
+        own += float3(q.radiance) * k.x;
+        towardR += float3(q.radiance) * k.y;
     }
-    if (!touched) return gi;
-    float4 part = liveGISampleToward(probes + count, g, P, N, N, layerBits);
-    return max(gi - part.rgb, float3(0.0)) + own;
+    return own;
 }
 
 #endif
