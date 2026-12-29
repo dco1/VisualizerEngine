@@ -122,15 +122,15 @@ static inline void illumiTriplanarNormal(
     float3 no = t.nObj;
     float3 acc = float3(0.0f);
     if (t.w.x > 0.0f) {
-        float3 tn = normalize(sampleAtlasHex(atlas, s, t.uvX, slice, uvScale, sliceMean, strength, t.dxX, t.dyX).xyz * 2.0f - 1.0f);
+        float3 tn = normalize(illumiNormalMapVector(sampleAtlasHex(atlas, s, t.uvX, slice, uvScale, sliceMean, strength, t.dxX, t.dyX).xyz));
         acc += t.w.x * float3(fabs(tn.z) * no.x, tn.y + no.y, tn.x + no.z);     // u = z, v = y
     }
     if (t.w.y > 0.0f) {
-        float3 tn = normalize(sampleAtlasHex(atlas, s, t.uvY, slice, uvScale, sliceMean, strength, t.dxY, t.dyY).xyz * 2.0f - 1.0f);
+        float3 tn = normalize(illumiNormalMapVector(sampleAtlasHex(atlas, s, t.uvY, slice, uvScale, sliceMean, strength, t.dxY, t.dyY).xyz));
         acc += t.w.y * float3(tn.x + no.x, fabs(tn.z) * no.y, tn.y + no.z);     // u = x, v = z
     }
     if (t.w.z > 0.0f) {
-        float3 tn = normalize(sampleAtlasHex(atlas, s, t.uvZ, slice, uvScale, sliceMean, strength, t.dxZ, t.dyZ).xyz * 2.0f - 1.0f);
+        float3 tn = normalize(illumiNormalMapVector(sampleAtlasHex(atlas, s, t.uvZ, slice, uvScale, sliceMean, strength, t.dxZ, t.dyZ).xyz));
         acc += t.w.z * float3(tn.x + no.x, tn.y + no.y, fabs(tn.z) * no.z);     // u = x, v = y
     }
     // world normal ∝ M⁻ᵀ n_obj = (r0 n.x + r1 n.y + r2 n.z) / det.

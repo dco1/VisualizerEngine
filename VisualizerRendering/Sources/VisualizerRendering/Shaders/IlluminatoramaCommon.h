@@ -775,6 +775,11 @@ struct SpotLight {
     float    openingOffset;
 };
 
+/// The tangent-space vector an 8-bit normal map holds: code 128 is zero and a step is 1/127, the convention its writers
+/// use. `2c - 1` has no code for zero: a FLAT map read as a surface leaning 0.3 degrees in both axes, so every mirror
+/// showed the far side of its room a hand's width off (Daydream DH-2127).
+inline float3 illumiNormalMapVector(float3 c) { return (c * 255.0f - 128.0f) / 127.0f; }
+
 struct Instance {
     float4x4 modelMatrix;
     float4x4 normalMatrix;

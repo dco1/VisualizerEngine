@@ -189,9 +189,9 @@ public enum CoinMaterial {
                 var n = SIMD3<Float>(-dx, -dy, 1)
                 n = n / max(1e-5, (n.x*n.x + n.y*n.y + n.z*n.z).squareRoot())
                 let i = (y*S + x) * 4
-                px[i]   = UInt8(max(0, min(255, (n.x * 0.5 + 0.5) * 255)))
-                px[i+1] = UInt8(max(0, min(255, (n.y * 0.5 + 0.5) * 255)))
-                px[i+2] = UInt8(max(0, min(255, (n.z * 0.5 + 0.5) * 255)))
+                px[i]   = UInt8(max(1, min(255, (n.x * 127).rounded() + 128)))
+                px[i+1] = UInt8(max(1, min(255, (n.y * 127).rounded() + 128)))
+                px[i+2] = UInt8(max(1, min(255, (n.z * 127).rounded() + 128)))
                 px[i+3] = 255
             }
         }

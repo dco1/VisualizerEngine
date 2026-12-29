@@ -136,7 +136,7 @@ static inline __attribute__((always_inline)) void illumiSurfaceNormalMap(
     // Phase 4.5 — tangent-space normal-map sampling. The atlas is the
     // same `bgra8Unorm` non-colour atlas as metallic/roughness; the
     // normal map encodes tangent-space (x,y,z) into [0,1] via
-    // `0.5*(N+1)`. Decode with `2*sample - 1`, then transform into
+    // `(128 + 127 N) / 255` (`illumiNormalMapVector`), then transform into
     // world via TBN. When no normal map is bound, fall through to the
     // geometric normal `n`.
 
@@ -153,7 +153,7 @@ static inline __attribute__((always_inline)) void illumiSurfaceNormalMap(
                                          uint(inst.normalTextureSlice), nonColorUVScale,
                                          nonColorSliceMean,
                                          frame.antiTilingStrength * inst.antiTilingScale, duvdx, duvdy);
-        float3 tangentN = normalize(nmSample.xyz * 2.0 - 1.0);
+        float3 tangentN = normalize(illumiNormalMapVector(nmSample.xyz));
         // Phase 7 detail normal — blended on top of the macro normal at
         // higher UV frequency (pores, weave, grain). Uses overlay-normal
         // blend: partial-derivative add in tangent space, then renormalize.
@@ -191,7 +191,7 @@ static inline __attribute__((always_inline)) void illumiSurfaceNormalMap(
             float4 dnSample = sampleAtlasAspect(nonColorAtlas, texSampler, detailUV,
                                                 uint(inst.detailNormalTextureSlice), nonColorUVScale,
                                                 duvdx * dScale, duvdy * dScale);
-            float3 dn = dnSample.xyz * 2.0 - 1.0;
+            float3 dn = illumiNormalMapVector(dnSample.xyz);
             // NOTE: `dn.z` is deliberately not used — the blend is a partial-derivative add
             // in tangent space, so blue was always dead weight here. S2.4 puts the detail
             // occlusion in it (see below).
