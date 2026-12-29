@@ -314,9 +314,14 @@ kernel void illumi_spec_noise(
     for (uint j = 0u; j < 8u; ++j) for (uint i = 0u; i < 8u; ++i) {
         uint2 p = gid * 8u + uint2(i, j);
         if (p.x >= dim.x || p.y >= dim.y) continue;
-        n += 1.0; lum += max(specLum(float3(hdr.read(p).rgb)), 0.0);
-        if (raw.read(p).a <= 0.0h) continue;
-        const float f = specLum(float3(fres.read(p).rgb));
+        n += 1.0; lum += specLum(float3(hdr.read(p).rgb));
+        const half4 r = raw.read(p);
+        if (r.a <= 0.0h) continue;
+        const float3 fr = float3(fres.read(p).rgb);
+        // Daydream DH-2122 — `hdr` still holds the open-sky stand-in the reflection takes the place of (`raw` is the
+        // difference). Without it a brass pull in a room, all reflection, read ten times too bright and so ten times too quiet.
+        lum += specLum(float3(r.rgb) * fr);
+        const float f = specLum(fr);
         var += float(vIn.read(p).r) * f * f;
     }
     if (n < 1.0) { noise.write(float4(0.0), gid); return; }
