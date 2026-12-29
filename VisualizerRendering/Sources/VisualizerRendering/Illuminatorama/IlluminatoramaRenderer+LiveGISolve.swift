@@ -44,6 +44,20 @@ struct IlluminatoramaLiveGISolveUniforms {
 
 extension IlluminatoramaRenderer {
 
+    /// `LiveGINear` (IlluminatoramaLiveGI.h): a 64-byte head and 16 patches of 128 bytes (DH-2114).
+    static let liveGINearBytes = 64 + 16 * 128
+
+    /// DIAGNOSTIC — the sun patches the last solve left for the surfaces beside them (DH-2114): half sides, centre, radiance, points.
+    public func liveGINearPatches() -> [(center: SIMD3<Float>, ex: SIMD3<Float>, ey: SIMD3<Float>, normal: SIMD3<Float>, radiance: SIMD3<Float>, points: Int)] {
+        guard let b = lgi.probes, lgi.status.nearSun else { return [] }
+        let p = b.contents() + 2 * lgi.status.probeCount * MemoryLayout<IlluminatoramaLiveGIProbe>.stride
+        return (0 ..< min(Int(p.load(as: UInt32.self)), 16)).map { i in
+            let f = (p + 64 + i * 128).assumingMemoryBound(to: Float.self), u = (p + 64 + i * 128).assumingMemoryBound(to: UInt32.self)
+            func v(_ k: Int) -> SIMD3<Float> { SIMD3(f[k], f[k + 1], f[k + 2]) }
+            return (v(8), v(12), v(16), v(20), v(24), u[28].nonzeroBitCount + u[29].nonzeroBitCount)
+        }
+    }
+
     /// Solve the whole grid in the frame something changes, with no memory (DH-1842). Off ⇒ the
     /// spread-out, time-averaged update (DH-1567).
     public var liveGIInstant: Bool {
@@ -62,7 +76,8 @@ extension IlluminatoramaRenderer {
     public var liveGIBouncePasses: Int { get { lgi.bouncePasses } set { lgi.bouncePasses = max(0, min(12, newValue)) } }
     /// DIAGNOSTIC — parts of the solve left out (1 sphere rays' outdoors + glow, 2 aperture samples, 4 the
     /// sun's lit points, 8 the lamps', 64 what stands close before a sunlit point: a curtain's folds, 128 the glowing
-    /// rectangles' lit points, DH-2111), to read what each one brings. 0 ships.
+    /// rectangles' lit points, DH-2111, 256 the census's rule for a point on top of a room, 512 the sun patches asked directly
+    /// by the surfaces close to them, 1024 what the panes keep of the sun, DH-2114), to read what each one brings. 0 ships.
     nonisolated(unsafe) public static var liveGISolveLeftOut = 0
     /// Indoors a clear coat reflects the solved grid's room, as its base layer does; off ⇒ the outdoor sky (Daydream DH-1994).
     nonisolated(unsafe) public static var liveGICoatReflectsRoom = true
@@ -252,6 +267,8 @@ extension IlluminatoramaRenderer {
               let pickK = liveGISolvePipeline("illumi_live_gi_solve_pick"),
               let traceK = liveGISolvePipeline("illumi_live_gi_solve_trace"),
               let gatherK = liveGISolvePipeline("illumi_live_gi_solve_gather"),
+              let nearPatchesK = liveGISolvePipeline("illumi_live_gi_solve_near_patches"),
+              let nearProbesK = liveGISolvePipeline("illumi_live_gi_solve_near_probes"),
               let cellsK = liveGISolvePipeline("illumi_live_gi_solve_cells") else { return }
         liveGINoteLightingChanges()
         if lgi.censusFlag.takeLanded() {
@@ -400,6 +417,9 @@ extension IlluminatoramaRenderer {
             }
             enc.setBuffer(probes, offset: 0, index: 4)
             if staged { dispatch(cellsK, count) }                      // DH-2009
+            dispatch(nearPatchesK, 1)                                   // DH-2114
+            if sunRays > 0 { dispatch(nearProbesK, count) }
+            lgi.status.nearSun = sunRays > 0
             rays += live * per + litCount * 2
             lgi.solveOwed = false
             lgi.status.litPoints = litCount

@@ -69,6 +69,8 @@ public struct IlluminatoramaLiveGIStatus: Equatable, Sendable {
     public var probeCount = 0
     public var dims = SIMD3<Int>(0, 0, 0)
     public var spacing: Float = 0
+    /// The last solve left sun patches for the surfaces close by to ask (DH-2114).
+    public internal(set) var nearSun = false
     /// Whole passes over the grid since the last reset.
     public var sweeps = 0
     /// Update dispatches encoded since the last reset.
@@ -373,7 +375,8 @@ extension IlluminatoramaRenderer {
                 d = dims(spacing)
             }
             let count = d.x * d.y * d.z
-            let length = count * MemoryLayout<IlluminatoramaLiveGIProbe>.stride
+            // The probes, the part of each that came off a sun patch close by, and those patches (DH-2114).
+            let length = 2 * count * MemoryLayout<IlluminatoramaLiveGIProbe>.stride + Self.liveGINearBytes
             if (lgi.probes?.length ?? 0) != length {
                 lgi.probes = device.makeBuffer(length: length, options: .storageModeShared)
                 lgi.probes?.label = "Illuminatorama.liveGI.probes"
@@ -388,7 +391,7 @@ extension IlluminatoramaRenderer {
             if let carried { liveGIRestore(carried) }
         }
         // The one-frame mode is read only once it has an answer: until then the frame is lit as if the grid were off.
-        lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : 1
+        lgi.grid.dimsEnabled.w = lgi.probes == nil || (lgi.instant && lgi.status.solves == 0) ? 0 : (lgi.instant && lgi.status.nearSun ? 2 : 1)
         lgi.grid.params = SIMD4(lgi.strength, Float(lgi.minUpdates) - 0.5, lgi.instant ? (Self.liveGIOutdoors ? (Self.liveGIOutdoorReflections ? 3 : 2) : 1) : 0, 0)
     }
 

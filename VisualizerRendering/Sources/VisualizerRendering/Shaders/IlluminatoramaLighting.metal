@@ -3053,6 +3053,7 @@ kernel void illumi_lighting(
     // host's stand-in fill used to be. Real radiance (not × `iblIntensity`), under the same AO.
     if (lf(kLFLiveGI) && liveGI.dimsEnabled.w != 0u && interiorFrag) {
         float4 gi = haveGiTowardN ? float4(giTowardN) : liveGISample(liveGIProbes, liveGI, worldPos, N, fragLayer);
+        if (liveGI.dimsEnabled.w > 1u && gi.a > 0.0) gi.rgb = liveGIWithNearSun(liveGIProbes, liveGI, worldPos, N, fragLayer, gi.rgb);   // DH-2114
         float3 giDiffuse = float3(giKD) * float3(albedo) * gi.rgb * (ao * gi.a * liveGI.params.x);
         indirect += real3(giDiffuse);
         dbgDiffuseIBL += real3(giDiffuse);

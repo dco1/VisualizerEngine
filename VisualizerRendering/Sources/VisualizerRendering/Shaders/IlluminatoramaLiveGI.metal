@@ -162,24 +162,7 @@ static inline float3 liveGIBinDirection(uint bin, float2 j) {
     return float3(r * cos(phi), z, r * sin(phi));
 }
 
-static inline void liveGIShutFrame(float3 N, thread float3& T, thread float3& B) {
-    T = normalize(cross(abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), N));
-    B = cross(N, T);
-}
-/// The hemisphere over a lit point in 32 cells that bring equal light: four rings of equal sin², eight sectors.
-static inline float3 liveGIShutDirection(uint k, float3 N) {
-    float3 T, B; liveGIShutFrame(N, T, B);
-    float s2 = (float(k >> 3u) + 0.5) * 0.25, s = sqrt(s2), phi = 6.2831853 * (float(k & 7u) + 0.5) * 0.125;
-    return normalize(T * (s * cos(phi)) + B * (s * sin(phi)) + N * sqrt(1.0 - s2));
-}
-/// The bit of the cell that `d` (away from the point) lies in.
-static inline uint liveGIShutBit(float3 d, float3 N) {
-    float3 T, B; liveGIShutFrame(N, T, B);
-    float c = dot(d, N);
-    uint ring = min(uint(max(1.0 - c * c, 0.0) * 4.0), 3u);
-    float turn = atan2(dot(d, B), dot(d, T)) * (1.0 / 6.2831853);
-    return 1u << (ring * 8u + min(uint(fract(turn) * 8.0), 7u));
-}
+// (`liveGIShutFrame`, `liveGIShutDirection`, `liveGIShutBit`: IlluminatoramaLiveGI.h.)
 
 /// What lit point `v` would deliver to a probe at `P` with nothing in the way but what stands at the point itself: `power · cos / d²`, the
 /// distance held to half a probe spacing (a point at a probe's elbow is one sample of a patch, not a
@@ -1110,10 +1093,13 @@ kernel void illumi_live_gi_solve_points(
     hit.muO = saturate(dot(N, Ld));
     float3 A = secondaryAlbedo(hit, p, sc, albedoAtlas);
     float cloud = illumiCloudSunTransmittance(cloudShadow, hit.P, Ld);
-    // The flux through this piece of the opening, sent on by the surface it lands on. Not dimmed by the
-    // pane: no lane's sun is (glass is outside every sun shadow's mask), and the patch this bounces off
-    // is the one the deferred pass draws.
-    float3 power = A * (1.0 / M_PI_F) * u.sunColor.rgb * (cloud * area4 * into / float(per));
+    // The flux through this piece of the opening, sent on by the surface it lands on — less what the pane keeps, by the law an
+    // export's sun obeys (`illumiSunThroughPanes`, DH-2068): a steep sun loses near half at the glass, and undimmed its
+    // bounce lit the room that much too bright (Daydream DH-2114).
+    float graze = 1.0 - saturate(into), g2 = graze * graze, pass = 0.96 * (1.0 - g2 * g2 * graze);
+    float pane = al.apertureOpacity > 0.0 && (uint(u.misc.w) & 1024u) == 0u
+               ? min((1.0 - saturate(al.apertureOpacity)) * pass * pass * (1.0 / 0.8478), 1.0) : 1.0;
+    float3 power = A * (1.0 / M_PI_F) * u.sunColor.rgb * (pane * cloud * area4 * into / float(per));
     out.P = hit.P; out.N = N; out.power = power;
     out.bits = bits & u.masks.x;
     out.luma = dot(power, float3(0.2126, 0.7152, 0.0722));
@@ -1574,6 +1560,108 @@ kernel void illumi_live_gi_solve_gather(
     o.updates = 1024.0;                                               // solved: readable at once
     o.sunUpdates = outside ? -1.0 : 0.0;
     probesOut[idx] = o;
+}
+
+/// Daydream DH-2114 — THE SUN PATCHES A SURFACE STANDS CLOSE TO (IlluminatoramaLiveGI.h): each opening's sunlit points, gathered into the lit
+/// shape they sample, one per flat surface (two at most: a floor and the wall it meets). One thread, after the points.
+kernel void illumi_live_gi_solve_near_patches(
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    device LiveGIProbe*                    probes        [[buffer(4)]],
+    const device RTAreaLight*              areaLights    [[buffer(9)]],
+    const device LiveGILampPoint*          litPoints     [[buffer(15)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0u) return;
+    device LiveGINear& near = *(device LiveGINear*)(probes + 2u * uint(u.misc.z));
+    near.count = 0u;
+    if ((uint(u.misc.w) & 512u) != 0u || u.points.z == 0u) return;
+    uint n = min(max(u.points.y, 1u), 8u), per = n * n, from = u.lights.w + u.stage.y * u.stage.z, made = 0u;
+    float3 Ld = normalize(u.sunDir.xyz);
+    for (uint ap = 0u; ap < u.counts.w; ++ap) {
+        RTAreaLight al = areaLights[ap];
+        uint source = from + ap * per;
+        uint2 left = uint2(0u);
+        for (uint k = 0u; k < per; ++k) {
+            LiveGILampPoint v = litPoints[source + k];
+            if (liveGIPointIsNear(v.bits, v.shut, float3(v.N))) left[k >> 5u] |= 1u << (k & 31u);
+        }
+        for (uint turn = 0u; turn < 2u && made < kLiveGINearPatches; ++turn) {
+            // The surface most of what is left lies on.
+            uint2 best = uint2(0u); uint most = 2u, lead = 0u;
+            for (uint k = 0u; k < per; ++k) {
+                if ((left[k >> 5u] & (1u << (k & 31u))) == 0u) continue;
+                float3 P0 = float3(litPoints[source + k].P), N0 = float3(litPoints[source + k].N);
+                uint2 on = uint2(0u); uint c = 0u;
+                for (uint j = 0u; j < per; ++j) {
+                    if ((left[j >> 5u] & (1u << (j & 31u))) == 0u) continue;
+                    if (abs(dot(float3(litPoints[source + j].P) - P0, N0)) > 0.02 || dot(float3(litPoints[source + j].N), N0) < 0.98) continue;
+                    on[j >> 5u] |= 1u << (j & 31u); ++c;
+                }
+                if (c > most) { most = c; best = on; lead = k; }
+            }
+            if (all(best == 0u)) break;
+            left &= ~best;
+            // The part of the opening those points stand for, laid along the sun on their surface.
+            float3 N = float3(litPoints[source + lead].N), P0 = float3(litPoints[source + lead].P), power = float3(0.0);
+            float2 q0 = float2(1.0), q1 = float2(-1.0);
+            LiveGINearPatch q;
+            q.bits = 0u;
+            for (uint k = 0u; k < per; ++k) {
+                if ((best[k >> 5u] & (1u << (k & 31u))) == 0u) continue;
+                float2 at = (float2(float(k % n), float(k / n)) + 0.5) / float(n) * 2.0 - 1.0;
+                q0 = min(q0, at - 1.0 / float(n)); q1 = max(q1, at + 1.0 / float(n));
+                power += float3(litPoints[source + k].power); q.bits |= litPoints[source + k].bits;
+            }
+            float slant = max(dot(N, Ld), 0.02);
+            float3 X = al.center + al.ex * (0.5 * (q0.x + q1.x)) + al.ey * (0.5 * (q0.y + q1.y));
+            X -= Ld * (dot(X - P0, N) / slant);
+            float3 a = al.ex * (0.5 * (q1.x - q0.x)), b = al.ey * (0.5 * (q1.y - q0.y));
+            a -= Ld * (dot(a, N) / slant); b -= Ld * (dot(b, N) / slant);
+            float area = 4.0 * length(cross(a, b));
+            if (area < 1e-5) continue;
+            float3 reach = abs(a) + abs(b);
+            q.center = X; q.ex = a; q.ey = b; q.N = N; q.radiance = power / area;
+            q.lo = X - reach; q.hi = X + reach; q.source = source; q.points = best;
+            q.spare0 = q.spare1 = q.spare2 = q.spare3 = q.spare4 = 0.0; q.spare5 = uint2(0u);
+            near.patches[made++] = q;
+        }
+        if (made >= kLiveGINearPatches) break;
+    }
+    near.count = made;
+}
+
+/// …and what each probe has of its light from those patches at close quarters, in the same six facings: the part a surface takes
+/// back out of the grid when it asks the patch itself. One thread per probe of the grid, after the solve.
+kernel void illumi_live_gi_solve_near_probes(
+    constant LiveGISolveUniforms&          u             [[buffer(3)]],
+    device LiveGIProbe*                    probes        [[buffer(4)]],
+    const device LiveGILampPoint*          litPoints     [[buffer(15)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint count = uint(u.misc.z);
+    if (idx >= count) return;
+    const device LiveGINear& near = *(const device LiveGINear*)(probes + 2u * count);
+    if (near.count == 0u) return;
+    LiveGIProbe p = probes[idx];
+    LiveGIFaces sum = liveGINoLight();
+    float3 P = liveGIProbePoint(u.grid, idx);
+    uint per = max(u.points.y, 1u) * max(u.points.y, 1u);
+    float minD2 = 0.25 * u.grid.originSpacing.w * u.grid.originSpacing.w;
+    for (uint m = 0u; m < near.count && p.room != 0u; ++m) {
+        LiveGINearPatch q = near.patches[m];
+        float share = liveGINearShare(liveGIBoxDistance(q.lo, q.hi, P));
+        if ((q.bits & p.room) == 0u || share <= 0.0) continue;
+        for (uint k = 0u; k < per; ++k) {
+            if ((q.points[k >> 5u] & (1u << (k & 31u))) == 0u) continue;
+            LiveGILampPoint v = litPoints[q.source + k];
+            if ((v.bits & p.room) == 0u) continue;
+            float w; float3 dir;
+            float3 a = liveGILampTerm(v, P, minD2, p.room, w, dir) * (1.0 / (4.0 * M_PI_F));
+            if (w > 0.0) liveGIAddLight(sum, a * share, dir);
+        }
+    }
+    for (uint k = 0u; k < 6u; ++k) p.face[k] = liveGIPackFace(sum.face[k]);
+    probes[count + idx] = p;
 }
 
 /// Daydream DH-2009 — which corners of each open-air lattice cell are open air (bit i: x, y, z = the bits of i), kept in

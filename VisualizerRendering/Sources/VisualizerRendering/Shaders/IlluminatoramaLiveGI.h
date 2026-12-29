@@ -296,4 +296,87 @@ static inline float4 liveGISample(const device LiveGIProbe* probes, LiveGIGrid g
     return liveGISampleToward(probes, g, P, N, N, layerBits);
 }
 
+// ── Daydream DH-2114: the sun patch beside a surface ─────────────────────────────────────────────────────────────
+// A grid half a metre wide cannot say what a wall gets from a patch of sun at its own foot: the nearest probe stands
+// out in the room, PAST the patch, and has its light coming from the wall's side. The wall under a sunny window read a
+// third of an export's; with probes 0.28 m apart it read the export's. So close to a patch a surface asks the patch: the
+// solve leaves its sunlit shape here, and beside every probe the part of its light that came from them at close
+// quarters (`liveGINearShare`). The surface takes that part out of the lookup and adds the patch's own light, exactly. Beyond reach nothing changes. Kept behind the probes in their buffer: count probes, count near parts, this.
+
+static inline void liveGIShutFrame(float3 N, thread float3& T, thread float3& B) {
+    T = normalize(cross(abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), N));
+    B = cross(N, T);
+}
+/// The hemisphere over a lit point in 32 cells that bring equal light: four rings of equal sin², eight sectors.
+static inline float3 liveGIShutDirection(uint k, float3 N) {
+    float3 T, B; liveGIShutFrame(N, T, B);
+    float s2 = (float(k >> 3u) + 0.5) * 0.25, s = sqrt(s2), phi = 6.2831853 * (float(k & 7u) + 0.5) * 0.125;
+    return normalize(T * (s * cos(phi)) + B * (s * sin(phi)) + N * sqrt(1.0 - s2));
+}
+/// The bit of the cell that `d` (away from the point) lies in.
+static inline uint liveGIShutBit(float3 d, float3 N) {
+    float3 T, B; liveGIShutFrame(N, T, B);
+    float c = dot(d, N);
+    uint ring = min(uint(max(1.0 - c * c, 0.0) * 4.0), 3u);
+    float turn = atan2(dot(d, B), dot(d, T)) * (1.0 / 6.2831853);
+    return 1u << (ring * 8u + min(uint(fract(turn) * 8.0), 7u));
+}
+
+/// A hung cloth lit on its window side (its ways out shut by its own folds, DH-2111) stays the grid's: from close by a surface could not
+/// tell the fold that hides it from itself — a floor patch at the foot of a wall has its ways shut BY that wall.
+static inline bool liveGIPointIsNear(uint bits, uint shut, float3 N) { return bits != 0u && (shut == 0u || abs(N.y) > 0.5); }
+
+/// One opening's sun on ONE flat surface, as the lit parallelogram it is (128 bytes). `points` = which of the opening's lit points
+/// (from `source` on) it stands for; `radiance` = what leaves it, evenly.
+struct LiveGINearPatch {
+    packed_float3 lo;       uint bits;       // its box; its room
+    packed_float3 hi;       uint source;
+    packed_float3 center;   float spare0;
+    packed_float3 ex;       float spare1;    // half its sides
+    packed_float3 ey;       float spare2;
+    packed_float3 N;        float spare3;
+    packed_float3 radiance; float spare4;
+    uint2 points;           uint2 spare5;
+};
+constant uint kLiveGINearPatches = 16u;
+struct LiveGINear { uint count; uint spare[15]; LiveGINearPatch patches[kLiveGINearPatches]; };
+/// How far a patch is asked for its own light (metres), and how much of it at `d` from its box: all of it at hand, none at reach.
+constant float kLiveGINearReach = 1.0;
+static inline float liveGINearShare(float d) { return 1.0 - smoothstep(0.25, kLiveGINearReach, d); }
+static inline float liveGIBoxDistance(packed_float3 lo, packed_float3 hi, float3 P) {
+    return length(max(max(float3(lo) - P, P - float3(hi)), float3(0.0)));
+}
+
+/// `gi` = what the grid says a surface at `P` facing `N` receives (E/π); returned with the sun patches close by asked directly.
+static inline float3 liveGIWithNearSun(const device LiveGIProbe* probes, LiveGIGrid g, float3 P, float3 N, uint layerBits, float3 gi) {
+    uint count = g.dimsEnabled.x * g.dimsEnabled.y * g.dimsEnabled.z;
+    const device LiveGINear& near = *(const device LiveGINear*)(probes + 2u * count);
+    // Past the reach the corners of the lookup's cell may still stand inside it: they are taken back there too, or a line shows.
+    float cell = g.originSpacing.w * 1.7320508;
+    bool touched = false;
+    float3 own = float3(0.0);
+    uint n = min(near.count, kLiveGINearPatches);
+    for (uint m = 0u; m < n; ++m) {
+        const device LiveGINearPatch& q = near.patches[m];
+        if ((q.bits & layerBits) == 0u) continue;
+        float d = liveGIBoxDistance(q.lo, q.hi, P);
+        if (d >= kLiveGINearReach + cell) continue;
+        float3 Ns = float3(q.N);
+        if (dot(N, Ns) > 0.98) continue;                              // it faces the way the patch does: neither lights the other
+        touched = true;
+        float3 c = float3(q.center) - P;
+        if (d >= kLiveGINearReach || dot(c, Ns) >= 0.0) continue;
+        float3 ex = float3(q.ex), ey = float3(q.ey);
+        float3 a = normalize(c - ex - ey), b = normalize(c - ex + ey), e = normalize(c + ex + ey), f = normalize(c + ex - ey);
+        float3 v = ltcIntegrateEdge(a, b) + ltcIntegrateEdge(b, e) + ltcIntegrateEdge(e, f) + ltcIntegrateEdge(f, a);   // (its 1/2π is in the edge)
+        if (dot(v, c) < 0.0) v = -v;
+        // The form factor of a sphere that fills as much, cut by the surface's own horizon.
+        float l = length(v);
+        own += float3(q.radiance) * (max((l * l + dot(v, N)) / (l + 1.0), 0.0) * liveGINearShare(d));
+    }
+    if (!touched) return gi;
+    float4 part = liveGISampleToward(probes + count, g, P, N, N, layerBits);
+    return max(gi - part.rgb, float3(0.0)) + own;
+}
+
 #endif
