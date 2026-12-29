@@ -594,6 +594,9 @@ final class RTKnobs {
     var svgfSigmaL: Float = 4.0
     /// Depth edge-stopping weight (σ_Z). Default 1.0.
     var svgfSigmaZ: Float = 1.0
+    /// Daydream DH-2120 — a still's filter measures a tap's distance from the surface's own PLANE, not its raw depth change, so a
+    /// receding wall is smoothed as evenly as one seen head on. The share of the depth change a tap may lie off the plane; 0 = off.
+    var svgfStillPlaneTolerance: Float = getenv("VIZ_ILLUMI_SVGF_PLANE").flatMap { Float(String(cString: $0)) } ?? 0
     /// Normal edge-stopping exponent (σ_N). Higher = tighter. The clean bilateral
     /// fallback uses 16; at 128 the `dot(n,nN)^σN` weight amplifies the fp16
     /// oct-encoded normal g-buffer's quantization steps into structured wNorm

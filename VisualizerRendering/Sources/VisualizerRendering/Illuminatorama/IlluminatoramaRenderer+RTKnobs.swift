@@ -163,6 +163,7 @@ extension IlluminatoramaRenderer {
     public var svgfLevels: Int { get { kRT.svgfLevels } set { kRT.svgfLevels = newValue } _modify { yield &kRT.svgfLevels } }
     public var svgfSigmaL: Float { get { kRT.svgfSigmaL } set { kRT.svgfSigmaL = newValue } _modify { yield &kRT.svgfSigmaL } }
     public var svgfSigmaZ: Float { get { kRT.svgfSigmaZ } set { kRT.svgfSigmaZ = newValue } _modify { yield &kRT.svgfSigmaZ } }
+    public var svgfStillPlaneTolerance: Float { get { kRT.svgfStillPlaneTolerance } set { kRT.svgfStillPlaneTolerance = newValue } }   // DH-2120
     public var svgfSigmaN: Float { get { kRT.svgfSigmaN } set { kRT.svgfSigmaN = newValue } _modify { yield &kRT.svgfSigmaN } }
     public var svgfLumFloor: Float { get { kRT.svgfLumFloor } set { kRT.svgfLumFloor = newValue } _modify { yield &kRT.svgfLumFloor } }
     public var emissionSliceBounceColors: [Int32: SIMD3<Float>] { get { kRT.emissionSliceBounceColors } set { kRT.emissionSliceBounceColors = newValue } _modify { yield &kRT.emissionSliceBounceColors } }

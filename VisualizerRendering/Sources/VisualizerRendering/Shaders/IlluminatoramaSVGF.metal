@@ -264,6 +264,7 @@ struct SVGFAtrousUniforms {
     // surface keeps its detail while a noisy one is smoothed as before. No luminance edge-stop, so no
     // bias (DH-1344).
     float varGate;
+    float planeTolerance;   // DH-2120 — with flags bit 5: how far off its plane a tap may lie, as a share of its depth change
 };
 
 // B3-spline 1-D à-trous weights (sum = 1). 2D weight = h[i+2] × h[j+2].
@@ -343,6 +344,30 @@ kernel void illumi_svgf_atrous(
     float  dzdx  = (dX >= 0.99999) ? 0.0 : (viewPosFromDepth(ndcX, dX, frame.invProjection).z - zC);
     float  dzdy  = (dY >= 0.99999) ? 0.0 : (viewPosFromDepth(ndcY, dY, frame.invProjection).z - zC);
 
+    // Daydream DH-2120 — the surface's own PLANE (flags bit 5). |zN − zC| is the whole slope over the tap, so a receding
+    // wall's own neighbours were weighed e^−1 and only the taps level with the pixel 1: the filter smoothed along lines
+    // of equal depth and left streaks. 1/z is linear across the screen on a plane, so the plane's depth at the tap is
+    // known; what counts is how far the tap lies off it. The smaller of the two differences on each axis: the other
+    // may reach over an edge onto something else.
+    const bool planeStop = (u.flags & 32u) != 0u;
+    float izC = 1.0 / zC, dizX = 0.0, dizY = 0.0;
+    if (planeStop) {
+        for (int a = 0; a < 2; ++a) {
+            float best = INFINITY;
+            for (int e = -1; e <= 1; e += 2) {
+                int2 q = int2(gid) + (a == 0 ? int2(e, 0) : int2(0, e));
+                if (q.x < 0 || q.y < 0 || q.x >= int(u.width) || q.y >= int(u.height)) continue;
+                float dq = gDepth.read(uint2(q)).r;
+                if (dq >= 0.99999) continue;
+                float2 ndcQ = (float2(q) + 0.5) * invWH * 2.0 - 1.0; ndcQ.y = -ndcQ.y;
+                float g = (1.0 / viewPosFromDepth(ndcQ, dq, frame.invProjection).z - izC) * float(e);
+                if (abs(g) < abs(best)) best = g;
+            }
+            if (isinf(best)) best = 0.0;
+            if (a == 0) dizX = best; else dizY = best;
+        }
+    }
+
     // Daydream DH-0966 — the RT pass writes GI ALREADY multiplied by the pixel's textured albedo, so a
     // spatial filter over it blurs the albedo's own grain (wood figure, fabric weave) along with the
     // noise — the price of reaching far enough to flatten a low-frequency blob. In a still the
@@ -408,6 +433,13 @@ kernel void illumi_svgf_atrous(
                 nd, frame.invProjection).z;
             float  expDz    = dzdx * float(i * step) + dzdy * float(j * step);
             float  wDepth   = exp(-abs(zN - zC) / (u.sigmaZ * abs(expDz) + 1e-2));
+            if (planeStop) {
+                float izP = izC + dizX * float(i * step) + dizY * float(j * step);
+                float off = izP * izC > 0.0 ? abs(zN - 1.0 / izP) : INFINITY;
+                // Never less than the slope test gives: on a small curved piece (a lamp shade) the plane at one pixel
+                // says little about the next few.
+                wDepth = max(wDepth, exp(-off / (u.planeTolerance * abs(zN - zC) + 1e-2)));
+            }
 
             // Normal edge-stopping.
             float3 nN   = octDecode(float2(gNormal.read(np).rg));

@@ -550,6 +550,7 @@ extension IlluminatoramaRenderer {
         var sigmaL: Float; var sigmaZ: Float; var sigmaN: Float; var lumFloor: Float = 0
         /// DH-1016 — the variance gate (0 = off); see `svgfStillVarianceGate`.
         var varGate: Float = 0
+        var planeTolerance: Float = 0   // DH-2120 — with flags bit 5
     }
 
     /// SVGF denoiser for the RT GI term: variance estimate + N à-trous cascade
@@ -614,10 +615,12 @@ extension IlluminatoramaRenderer {
             let flags: UInt32 = (giIrradianceMode && level == levels - 1 ? 1 : 0)
                 | (!svgfStillLuminanceStop && rtGIStaticAccumulation ? (guided ? 8 : 4) : 0)
                 | (svgfStillDespeckle && rtGIStaticAccumulation && level == levels - 1 ? 16 : 0)   // DH-2082
+                | (svgfStillPlaneTolerance > 0 && rtGIStaticAccumulation ? 32 : 0)   // DH-2120
             var u = SVGFAtrousUniforms(width: W, height: H, stepSize: stepSize, flags: flags,
                                         sigmaL: guided ? svgfStillGuideSigma : svgfSigmaL, sigmaZ: svgfSigmaZ, sigmaN: svgfSigmaN,
                                         lumFloor: guided ? svgfStillGuideFloor : effectiveSVGFLumFloor,
-                                        varGate: rtGIStaticAccumulation ? svgfStillVarianceGate : 0)
+                                        varGate: rtGIStaticAccumulation ? svgfStillVarianceGate : 0,
+                                        planeTolerance: svgfStillPlaneTolerance)
             enc.setBytes(&u, length: MemoryLayout<SVGFAtrousUniforms>.stride, index: 0)
             enc.setBuffer(frameUniformBuffer, offset: 0, index: 1)  // invProjection for linear depth
             dispatch(enc, pipeline: rts.svgfAtrousPipeline, width: width, height: height)
