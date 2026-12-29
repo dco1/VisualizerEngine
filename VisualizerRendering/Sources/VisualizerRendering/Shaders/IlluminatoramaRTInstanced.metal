@@ -3133,7 +3133,7 @@ kernel void illumi_rt_lighting_tlas(
         const PathGlossyLobe lobeCoat = reflLobe(V, Nc, float3(0.04), coatTraceRough, dfgLUT);
         // DH-2070 — the grain, read as the deferred kernel reads it: amount and axis in the class tag, the per-texel angle in
         // `material`.
-        float grainA = nrH.a > 2.001h ? float(nrH.a) - 2.0 : (nrH.a > 1.001h ? float(nrH.a) - 1.0 : 0.0);
+        float grainA = nrH.a > 3.5h ? 0.0 : nrH.a > 2.001h ? float(nrH.a) - 2.0 : (nrH.a > 1.001h ? float(nrH.a) - 1.0 : 0.0);
         float3 grainDir = float3(0.0);
         if (reflGGX && grainA > 0.001) {
             grainDir = anisoBaseTangent(N, nrH.a > 2.001h);

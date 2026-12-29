@@ -140,6 +140,9 @@ static inline __attribute__((always_inline)) GBufferOut illumiGBufferPack(
         wTag = (inst.anisotropy < 0.0f)
              ? 2.0h + half(clamp(-inst.anisotropy, 0.0f, 1.0f))
              : 1.0h + half(clamp(inst.anisotropy, 0.0f, 1.0f));
+        // Daydream DH-2113 — a colour alpha ABOVE 1 is how much of the window behind a hung cloth its own other folds hide
+        // from this point (1 + hidden): the band [4, 5], read back by the thin-sheet term. No other mesh ships alpha > 1.
+        if (in.vertexColor.a > 1.0005f) wTag = 4.0h + half(clamp(in.vertexColor.a - 1.0f, 0.0f, 1.0f));
     }
     o.normalRoughness = half4(half(oct.x), half(oct.y), half(matRough), wTag);
     // Phase 4.9 — emission can be a texture (used heavily by Plus scenes

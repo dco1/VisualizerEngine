@@ -2053,7 +2053,7 @@ kernel void illumi_lighting(
     // and nothing could say otherwise. The reconstruction is still per-instance from a world
     // reference (not per-plank), but it's the STRETCH plus the AXIS that kill the plastic look.
     real aniso; bool grainVertical;
-    if (!lf(kLFAniso))       { aniso = 0.0;                 grainVertical = false; }
+    if (!lf(kLFAniso) || nrH.a > 3.5h) { aniso = 0.0;       grainVertical = false; }   // [4, 5] = a cloth's hidden window (DH-2113)
     else if (nrH.a > 2.001h) { aniso = float(nrH.a - 2.0h); grainVertical = true;  }
     else if (nrH.a > 1.001h) { aniso = float(nrH.a - 1.0h); grainVertical = false; }
     else                     { aniso = 0.0;                 grainVertical = false; }
@@ -2586,7 +2586,10 @@ kernel void illumi_lighting(
                 if (kLightingRTSunShadow && kLightingShadowEnabled) {
                     backVis = rtSunSoftVisibility(rtSunAccel, frame, rtPos - through, -N, Ld, gid);
                 } else {
-                    backVis = sunVisibility(shadowMap, shadowSampler, frame, worldPos - through, -N, back,
+                    // Daydream DH-2113 — pushed toward the SUN, not off the face: a push along the light clears the sheet by as
+                    // much and leaves every other shadow's edge where it falls. Off the face a steep sun moved it up to 25 cm
+                    // sideways, past the window head's shadow, and the cloth glowed right up to its rod.
+                    backVis = sunVisibility(shadowMap, shadowSampler, frame, worldPos + Ld * kThinSheetThroughMetres, Ld, back,
                                             gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h), 0u, nullptr }, sunSharp);
                 }
                 backVis *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
@@ -2596,7 +2599,8 @@ kernel void illumi_lighting(
             float3 incident = frame.directionalLightColor * back * backVis;
             float3 skyBack = float3(0.0);
             if (interiorFrag) {   // DH-2099 — indoors the far face sees its room's windows, not the whole sky
-                if (kLightingIBLEnabled) skyBack = windowSkyOnFace(areaLights, frame.areaLightCount, fragLayer, worldPos, -N, irradianceCube) * frame.iblIntensity;
+                if (kLightingIBLEnabled) skyBack = windowSkyOnFace(areaLights, frame.areaLightCount, fragLayer, worldPos, -N, irradianceCube)
+                                                * (frame.iblIntensity * (nrH.a > 3.5h ? saturate(5.0 - float(nrH.a)) : 1.0));   // DH-2113 — less what its other folds hide
             } else if (kLightingIBLEnabled) {
                 constexpr sampler ttSampler(filter::linear, mip_filter::linear);
                 skyBack = float3(irradianceCube.sample(ttSampler, -N).rgb) * frame.iblIntensity * interiorIBLK;
