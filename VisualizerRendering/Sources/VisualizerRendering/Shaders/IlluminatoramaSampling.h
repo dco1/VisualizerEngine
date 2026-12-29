@@ -98,6 +98,29 @@ static inline uint illumiPixelSeed(uint2 pixel, uint salt) {
     return illumiPCG(illumiPCG(pixel.x ^ (pixel.y << 16u)) ^ salt);
 }
 
+/// Spread the low 16 bits of `x` to the even bits (one axis of a Morton / Z-order index).
+static inline uint illumiSpreadBits(uint x) {
+    x &= 0xFFFFu;
+    x = (x | (x << 8u)) & 0x00FF00FFu;
+    x = (x | (x << 4u)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2u)) & 0x33333333u;
+    return (x | (x << 1u)) & 0x55555555u;
+}
+
+/// Daydream DH-2119 — sample `index` of a pixel that will take 2^`netLog` of them, from ONE sequence laid over the
+/// whole screen along a Z-order curve (Ahmed & Wonka 2020, "Screen-space blue-noise diffusion of Monte Carlo sampling
+/// error via hierarchical ordering of pixels"). Each pixel still owns an aligned power-of-two block, so its own samples
+/// are stratified exactly as before; but so are the samples of every aligned 2x2, 4x4, 8x8 … block of pixels TOGETHER.
+/// Independent per-pixel scrambles leave white noise, whose low frequencies no denoiser removes: it only smears them
+/// into blotches. Here neighbours cover each other's gaps, so what a filter averages converges like one pixel with all
+/// their samples. The Owen shuffle of the index keeps the blocks and hides the curve. Samples past the block (a longer
+/// run, the 32-frame offset of a still) take a fresh randomisation.
+static inline float2 illumiSobolScreen2D(uint index, uint netLog, uint2 pixel, uint salt) {
+    uint z = illumiSpreadBits(pixel.x) | (illumiSpreadBits(pixel.y) << 1u);
+    uint seed = illumiPCG(illumiPCG(index >> netLog) ^ salt);
+    return illumiSobolOwen2DShuffled((z << netLog) | (index & ((1u << netLog) - 1u)), seed);
+}
+
 /// Orthonormal basis whose seam is OFF the axis-aligned normals. `illumiONB` (Duff) flips on the
 /// sign of n.z, and a y-up interior's floors, ceilings and x-facing walls all sit at n.z ≈ ±0 —
 /// a normal rebuilt from depth then flips its disk 180° per pixel at random.

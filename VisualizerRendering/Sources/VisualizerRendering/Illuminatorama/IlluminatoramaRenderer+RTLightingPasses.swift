@@ -46,6 +46,11 @@ extension IlluminatoramaRenderer {
             reflEnabled: rtReflectionsEnabled ? 1 : 0)
         // DH-0887 — the GI's progressive sample index: contiguous per dispatch of THIS pass.
         u.giProgressiveIndex = rts.rtGIProgressiveIndex
+        if rtPathScreenNets, rts.stillPathFrames > 0 {   // DH-2119 — 2^k ≥ the paths a pixel will average
+            let paths = rts.stillPathFrames * Int(u.giRays)
+            let k = Int.bitWidth - max(0, paths - 1).leadingZeroBitCount
+            u.pathNetLog = k <= 10 ? UInt32(k) + 1 : 0   // 32 bits hold the Z-order index above these: past 10 the pattern would repeat within a picture
+        }
         u.surfaceSnapULPs = effectiveRTSurfaceSnapULPs
         u.surfaceSnapMinUpY = rtSurfaceSnapMinUpY          // DH-0952
         u.surfaceSnapClearance = rtSurfaceSnapClearance

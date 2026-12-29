@@ -212,6 +212,9 @@ final class RTState {
     /// is contiguous (`rtInstFrameSeed` also advances in the glass pass, and every-other Sobol
     /// index covers only half of the unit square).
     var rtGIProgressiveIndex: UInt32 = 0
+    /// DH-2119 — frames the running still averages together (0 ⇒ none is running): what the path lane's samples are
+    /// shared out between neighbouring pixels for.
+    var stillPathFrames: Int = 0
 
     /// True after a successful TLAS (re)build/refit this frame — the RT pass
     /// then traces the instance AS instead of the primitive-AS soup.

@@ -210,7 +210,14 @@ struct RTInstUniforms {
     float reflNoiseTarget;   // DH-2072 — > 0 ⇒ noisy blocks trace up to `kReflAdaptiveMaxRays` reflection rays
     uint  pathPrimaryLobe;   // DH-2076 — 1 ⇒ a rough matte primary weighs each path by its own direction (`pathPrimaryEON`)
     uint  thinFarTraced;     // DH-2110 — 1 ⇒ a thin sheet's far face is traced as well (`thinSheetFarTraced`)
+    uint  pathNetLog;        // DH-2119 — k + 1 ⇒ a still of 2^k paths a pixel shares its nets between pixels (`illumiSobolScreen2D`); 0 ⇒ off
 };
+
+/// A path's 2-D sample: the pixel's own sequence, or (DH-2119) its share of one sequence laid over the screen.
+static inline float2 pathSobol2D(uint netLog, uint index, uint2 gid, uint salt) {
+    return netLog == 0u ? illumiSobolOwen2DShuffled(index, illumiPixelSeed(gid, salt))
+                        : illumiSobolScreen2D(index, netLog - 1u, gid, salt);
+}
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
 /// `kPathFlagLightSampling`: (1) the aperture estimator and the cosine continuation are COMBINED
@@ -1134,7 +1141,7 @@ static inline float3 pathSampleLocalLights(thread Isect& isect, instance_acceler
         W += wk;
     }
     if (W <= 0.0) return float3(0.0);
-    float2 sel = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, lightSalt + 0u));
+    float2 sel = pathSobol2D(u.pathNetLog, sampleIndex, gid, lightSalt + 0u);
     float pick = sel.x * W, acc = 0.0;
     uint j = n; float wj = 0.0;
     for (uint k = 0u; k < n; ++k) {
@@ -1159,7 +1166,7 @@ static inline float3 pathSampleLocalLights(thread Isect& isect, instance_acceler
             // DH-1363 inc. 2 — the NEE target is a point drawn uniformly on the emitting OPENING (the shade's rim,
             // the can's aperture), and the cone's law is evaluated from it: the far field is the cone's by
             // construction, the near field, the penumbra and the housing's own occlusion are the opening's.
-            float2 q = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, lightSalt + 1u));
+            float2 q = pathSobol2D(u.pathNetLog, sampleIndex, gid, lightSalt + 1u);
             float3 ax = normalize(sl.direction), t, bt;
             pathBasis(ax, t, bt);
             float rr = sl.openingRadius * sqrt(q.x), ph = 2.0 * M_PI_F * q.y;
@@ -1171,7 +1178,7 @@ static inline float3 pathSampleLocalLights(thread Isect& isect, instance_acceler
     } else {
         RTAreaLight al = sec.areaLights[j - nP - nS];
         castsShadow = al.castsShadow != 0 && p.areaShadowRays > 0u;
-        float2 q = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, lightSalt + 1u));
+        float2 q = pathSobol2D(u.pathNetLog, sampleIndex, gid, lightSalt + 1u);
         target = al.center + al.ex * (q.x * 2.0 - 1.0) + al.ey * (q.y * 2.0 - 1.0);
         gap = 0.02;                                        // never the pane / lens itself
     }
@@ -1503,7 +1510,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
     if (v > 0u) {
         float nl = saturate(dot(N, Ld));
         if (nl > 0.0 && any(u.sunColor > 0.0) && (u.pathFlags & kPathFlagDebugNoSun) == 0u) {
-            float2 sq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 3u));
+            float2 sq = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 3u);
             ray sr; sr.origin = Pofs;
             sr.direction = coneSample(Ld, u.sunSoftnessRad, sq.x, sq.y);
             sr.min_distance = tMin; sr.max_distance = 1e4;
@@ -1574,7 +1581,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
     }
     s.wSum = wSum;
     if (wSum > 0.0) {
-        float2 sel = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
+        float2 sel = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 2u);
         // `pickU` (not `pick`): DH-1891 — a scalar named `pick` here shadowed the vertex's lobe-pick
         // probabilities, so the stack MIS below weighted the window NEE against a random number.
         float pickU = sel.x * wSum, acc = 0.0, pj = 0.0;
@@ -1586,7 +1593,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
         }
         if (j < portalCount && pj > 0.0) {
             RTAreaLight al = sec.areaLights[j];
-            float2 pq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 1u));
+            float2 pq = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 1u);
             float3 X = al.center + al.ex * (pq.x * 2.0 - 1.0) + al.ey * (pq.y * 2.0 - 1.0);
             float3 toX = X - Pofs;
             float dist = length(toX);
@@ -1642,7 +1649,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
     if (v == c.maxB) return false;
 
     // ── Continuation (cosine) ──
-    float2 bq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 0u));
+    float2 bq = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 0u);
     float3 dir;
     float pdfSpec = 0.0;                     // DH-1308 — the VNDF density of `dir` (spec vertices)
     if (s.bruteV) {
@@ -1813,7 +1820,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             stNext.lobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
             stNext.lobeC = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
             pickNext = float3(wD, wS, wC) / wT;
-            float xi = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x474C4F53u + v)).x * wT;   // 'GLOS'
+            float xi = pathSobol2D(u.pathNetLog, sampleIndex, gid, 0x474C4F53u + v).x * wT;   // 'GLOS'
             if ((u.pathFlags & kPathFlagDebugGlossyBrute) != 0u) {
                 bruteNext = true;
                 nextLobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
@@ -1850,7 +1857,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             float3 Ath = c.glossy ? Ahit : saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
             float3 tau = min(thinSheetTransmittance(Ath, ratio), max(1.0 - Ath, 0.0));
             float pT = pathLuma(tau) / max(pathLuma(tau) + pathLuma(Ath), 1e-6);
-            float xi = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x5448494Eu + v)).y;   // 'THIN'
+            float xi = pathSobol2D(u.pathNetLog, sampleIndex, gid, 0x5448494Eu + v).y;   // 'THIN'
             if (pT > 0.0 && xi < pT) {
                 thinT = true; thinW = tau / pT;
                 specNext = false; bruteNext = false;
@@ -1911,7 +1918,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
         // the roulette judges it by the lobe's albedo instead; 1 for every other vertex (unchanged).
         float3 Tq = (specNext || bruteNext) ? s.T * rrAlb : s.T;
         float q = clamp(max(Tq.r, max(Tq.g, Tq.b)), 0.05, 0.95);
-        float2 rr = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
+        float2 rr = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 2u);
         if (rr.y >= q) return false;
         s.T /= q; s.Tnee /= q;
     }
@@ -2054,7 +2061,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         if (v > 0u) {
             float nl = saturate(dot(N, Ld));
             if (nl > 0.0 && any(u.sunColor > 0.0) && (u.pathFlags & kPathFlagDebugNoSun) == 0u) {
-                float2 sq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 3u));
+                float2 sq = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 3u);
                 isect.accept_any_intersection(true);
                 ray sr; sr.origin = Pofs;
                 sr.direction = coneSample(Ld, u.sunSoftnessRad, sq.x, sq.y);
@@ -2115,7 +2122,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             wSum += w;
         }
         if (wSum > 0.0) {
-            float2 sel = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
+            float2 sel = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 2u);
             float pickU = sel.x * wSum, acc = 0.0, pj = 0.0;   // not `pick`: DH-1891
             uint j = portalCount;
             for (uint i = 0u; i < portalCount; ++i) {
@@ -2125,7 +2132,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             }
             if (j < portalCount && pj > 0.0) {
                 RTAreaLight al = sec.areaLights[j];
-                float2 pq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 1u));
+                float2 pq = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 1u);
                 float3 X = al.center + al.ex * (pq.x * 2.0 - 1.0) + al.ey * (pq.y * 2.0 - 1.0);
                 float3 toX = X - Pofs;
                 float dist = length(toX);
@@ -2176,7 +2183,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         if (v == maxB) break;
 
         // ── Continuation (cosine) ──
-        float2 bq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 0u));
+        float2 bq = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 0u);
         float3 dir;
         float pdfSpec = 0.0;                     // DH-1308 — the VNDF density of `dir` (spec vertices)
         if (bruteV) {
@@ -2327,7 +2334,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 stNext.lobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
                 stNext.lobeC = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
                 pickNext = float3(wD, wS, wC) / wT;
-                float xi = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x474C4F53u + v)).x * wT;   // 'GLOS'
+                float xi = pathSobol2D(u.pathNetLog, sampleIndex, gid, 0x474C4F53u + v).x * wT;   // 'GLOS'
                 if ((u.pathFlags & kPathFlagDebugGlossyBrute) != 0u) {
                     bruteNext = true;
                     nextLobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
@@ -2364,7 +2371,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 float3 Ath = glossy ? Ahit : saturate(secondaryAlbedo(h, pFull, sec, albedoAtlas));
                 float3 tau = min(thinSheetTransmittance(Ath, ratio), max(1.0 - Ath, 0.0));
                 float pT = pathLuma(tau) / max(pathLuma(tau) + pathLuma(Ath), 1e-6);
-                float xi = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x5448494Eu + v)).y;   // 'THIN'
+                float xi = pathSobol2D(u.pathNetLog, sampleIndex, gid, 0x5448494Eu + v).y;   // 'THIN'
                 if (pT > 0.0 && xi < pT) {
                     thinT = true; thinW = tau / pT;
                     specNext = false; bruteNext = false;
@@ -2425,7 +2432,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             // the roulette judges it by the lobe's albedo instead; 1 for every other vertex (unchanged).
             float3 Tq = (specNext || bruteNext) ? T * rrAlb : T;
             float q = clamp(max(Tq.r, max(Tq.g, Tq.b)), 0.05, 0.95);
-            float2 rr = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, dimSalt + 2u));
+            float2 rr = pathSobol2D(u.pathNetLog, sampleIndex, gid, dimSalt + 2u);
             if (rr.y >= q) break;
             T /= q; Tnee /= q;
         }
@@ -3615,7 +3622,7 @@ kernel void illumi_rt_trace_first(
         uint sampleIndex = u.giProgressiveIndex * u.giRays + g;
         const float3 Ng = leaf2 && leafSampleIsFar(sampleIndex, gid) ? -N : N;
         if (leaf2) sampleIndex >>= 1u;
-        float2 bq = illumiSobolOwen2DShuffled(sampleIndex, illumiPixelSeed(gid, 0x50415448u));   // v = 0: dimSalt + 0
+        float2 bq = pathSobol2D(u.pathNetLog, sampleIndex, gid, 0x50415448u);   // v = 0: dimSalt + 0
         ray r; r.origin = P0 + Ng * tMin; r.direction = illumiCosineHemisphereAxisSafe(Ng, bq);
         r.min_distance = tMin; r.max_distance = 1e4;
         auto h = isect.intersect(r, accel, u.transportRayMask);

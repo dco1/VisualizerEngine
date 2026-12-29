@@ -296,6 +296,8 @@ extension IlluminatoramaRenderer {
         var reflNoiseTarget: Float = 0, pathPrimaryLobe: UInt32 = 0   // DH-2076
         /// DH-2110 — `thinFarTraced`.
         var thinFarTraced: UInt32 = 0
+        /// DH-2119 — `pathNetLog`.
+        var pathNetLog: UInt32 = 0
 
         mutating func setInteriorRoomGains(_ gains: [Float], enabled: Bool) {
             let p = InteriorRoomGains.pack(gains, enabled: enabled)

@@ -194,6 +194,11 @@ public final class IlluminatoramaStillSession {
             r.rts.rtGIProgressiveIndex = 0; r.rts.rtInstFrameSeed = 0; r.pfx.taaFrameIndex = 0
         }
         if case .accumulate(1) = kind, previous == .cacheBuild { r.rts.rtGIProgressiveIndex = (r.rts.rtGIProgressiveIndex + 31) / 32 * 32 }
+        switch kind {   // DH-2119
+        case .accumulate: r.rts.stillPathFrames = accumulatedFrames
+        case .cacheBuild: r.rts.stillPathFrames = r.rtPathScreenNetsInCacheBuild ? cacheBuildFrames : 0
+        case .warmup: r.rts.stillPathFrames = 0
+        }
         switch kind {
         case .warmup, .cacheBuild:
             // Held out of every accumulator: no jitter, and a blend of 1 so the history is
@@ -253,6 +258,7 @@ public final class IlluminatoramaStillSession {
         r.taaJitterPixels = savedJitter; r.taaHistoryBlend = savedBlend; r.ssaoTemporalBlend = savedAO
         r.autoExposureEnabled = savedExposure
         r.rtPathTracedGI = savedPathGI
+        r.rts.stillPathFrames = 0
         IlluminatoramaSharedSettings.shared.svgfEnabled = savedSVGF.shared
         r.svgfLevels = savedSVGF.levels
         r.reconstructionFilter = savedFilter

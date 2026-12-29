@@ -169,6 +169,11 @@ final class RTKnobs {
     /// one kernel, the continuations and NEE shadow rays queued to lean ones) before the lighting kernel, which reads
     /// the result. Supersedes `rtPathTraceFirst` when both are on. `VIZ_ILLUMI_PATH_WAVEFRONT=1` turns it on.
     var rtPathWavefront: Bool = getenv("VIZ_ILLUMI_PATH_WAVEFRONT").map { String(cString: $0) == "1" } ?? false
+    /// Daydream DH-2119 — a still's paths take their samples from one sequence laid over the screen, so neighbouring pixels
+    /// cover each other's gaps (`illumiSobolScreen2D`). Same rays; what is left after the filter is finer and fainter.
+    var rtPathScreenNets: Bool = getenv("VIZ_ILLUMI_PATH_SCREEN_NETS").map { String(cString: $0) != "0" } ?? true
+    /// …and the frames that fill the radiance cache too.
+    var rtPathScreenNetsInCacheBuild: Bool = getenv("VIZ_ILLUMI_PATH_SCREEN_NETS_BUILD").map { String(cString: $0) != "0" } ?? true
     /// Paths per wavefront tile — the state is 376 B a path (+ 92 B of rays and records), so 262 144 ≈ 123 MB.
     var rtPathWavefrontTilePaths: Int = 262_144
     /// **Daydream DH-1588 — the sun cascades PROVE a GI / reflection hit's shadow; the TLAS answers the rest.**
