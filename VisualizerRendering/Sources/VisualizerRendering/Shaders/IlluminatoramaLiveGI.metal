@@ -694,7 +694,7 @@ struct LiveGISolveUniforms {
     uint4  lights;      // x = point lights, y = spot lights, z = rays per lamp, w = lamp rays
     uint4  points;      // x = lit points (lamp rays + glowing rectangles' + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
     uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
-    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in, 32 what the yard keeps of the sky: it gets the whole dome, 64 what stands close before a sunlit point: nothing does, 128 the glowing rectangles' lit points)
+    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in, 32 what the yard keeps of the sky: it gets the whole dome, 64 what stands close before a sunlit point: nothing does, 128 the glowing rectangles' lit points, 256 the census's rule for a point on top of a room)
     uint4  stage;       // x = 0 every probe, 1 the open air's only, 2 the rooms' only (DH-1998: the open air is solved first, and lights the yard the rooms see); y = glowing rectangles, z = rays to each (DH-2111)
 };
 
@@ -965,7 +965,7 @@ kernel void illumi_live_gi_solve_census(
     intersector<triangle_data, instancing, curve_data> isect;
     isect.set_triangle_cull_mode(triangle_cull_mode::none);
     isect.accept_any_intersection(false);
-    uint back = 0u, escaped = 0u, escapedDown = 0u, skyAbove = 0u;
+    uint back = 0u, escaped = 0u, escapedDown = 0u, skyAbove = 0u, ownedAbove = 0u;
     uchar votes[32];
     for (uint b = 0u; b < 32u; ++b) votes[b] = uchar(0);
     for (uint i = 0u; i < kLiveGIBins; ++i) {
@@ -990,11 +990,17 @@ kernel void illumi_live_gi_solve_census(
             continue;
         }
         uint m = bits & u.masks.x;
+        if (i < kLiveGIBins / 2u) ownedAbove++;
         while (m != 0u) { uint b = uint(ctz(m)); m &= (m - 1u); votes[b] = uchar(min(255u, uint(votes[b]) + 1u)); }
     }
     uint mask = 0u;
     uint need = max(2u, kLiveGIBins / 3u);
-    if (back * 5u <= kLiveGIBins * 2u && escaped * 5u < kLiveGIBins * 3u
+    // Standing ON a room, not in it (Daydream DH-2112): over a wall's head or the edge of a ceiling slab all eight downward rays
+    // meet the room's own bits, and trees and neighbours beside it keep the sky's share under a quarter. Such a point took the
+    // yard's light and lit the tops of the walls inside. A room has something of its own above the point too; under the
+    // invisible lid of a cut-away view it may not, but there no ray meets the sky or the inside of a roof either.
+    bool above = ownedAbove == 0u && skyAbove + back > 0u && (uint(u.misc.w) & 256u) == 0u;
+    if (!above && back * 5u <= kLiveGIBins * 2u && escaped * 5u < kLiveGIBins * 3u
         && escapedDown * 4u < kLiveGIBins && skyAbove * 4u < kLiveGIBins) {
         for (uint b = 0u; b < 32u; ++b) if (uint(votes[b]) >= need) mask |= (1u << b);
     }
