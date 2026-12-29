@@ -103,6 +103,14 @@ static inline float leafGlossRoughness(float roughness, float tag) {
 static inline bool leafFarFaceTraced(float tag, float ratio) {
     return ratio > 0.0f && tag > kLeafPhysicalTagMin && tag < 0.5f;
 }
+/// DH-1539 — how far past a thin translucent sheet (a curtain's two-skin shell is ≤ 6 mm) its far face's light is looked up.
+constant float kThinSheetThroughMetres = 0.03;
+/// Daydream DH-2110 — a thin-sheet pixel (the material's own `translucency`, untinted) whose far face the export's path lane
+/// traces, as a leaf's: so a curtain's folds hide the window from one another and pass its light between them. Not a sheet
+/// that glows itself, nor a tinted one: a lit globe's and a lamp shade's far face is lit by the lamp inside.
+static inline bool thinSheetFarTraced(float tag, bool trans, float weight, bool tinted, float3 emission, bool on) {
+    return on && trans && !tinted && weight > 0.001f && tag >= 1.0f && all(emission <= float3(0.0f));
+}
 /// Its GI samples alternate faces (`sampleIndex` + a per-pixel offset), and each face walks its own low-discrepancy
 /// sequence at `sampleIndex / 2` — every other point of ONE sequence covers half of the hemisphere.
 static inline bool leafSampleIsFar(uint sampleIndex, uint2 gid) { return ((sampleIndex + gid.x + gid.y) & 1u) != 0u; }

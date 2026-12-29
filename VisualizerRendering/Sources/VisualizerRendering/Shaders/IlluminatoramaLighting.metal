@@ -374,8 +374,6 @@ static inline float sunVisibility(
 // against the doctrine). So the slab stays an occluder here; the residual −19
 // is flagged as a Danny look-call in known-issues § S4.1.
 constant uint kRTSunShadowRayMask = 0x01 | 0x04;
-/// DH-1539 — how far past a thin translucent sheet (a curtain's two-skin shell is ≤ 6 mm) the far face's sun is looked up.
-constant float kThinSheetThroughMetres = 0.03;
 // Below this unshadowed luminance (HDR, pre-exposure) a portal's visibility is not traced —
 // the light's whole contribution is under a rounding error of the frame's exposure range.
 constant float kRTAreaShadowSkipLuma = 0.002;
@@ -2605,6 +2603,9 @@ kernel void illumi_lighting(
             }
             transmission += real3(ttTint * (incident + skyBack) * tt);
             transmissionEnv += real3(ttTint * skyBack * tt);
+            // DH-2110 — the export's paths gather this light themselves: it joins the hand-off, as a leaf's does.
+            if (transOn && thinSheetFarTraced(float(nrH.a), ml.trans, ml.transWeight, ml.transColorSet, float3(gEmission.read(gid).rgb),
+                                              (frameFlags & kFrameFlagThinFarFaceTraced) != 0u)) leafSkyHanded = real3(ttTint * skyBack * tt);
         }
     }
     // The DIFFUSE lobe's interior factor. As the host's irradiance bands take over

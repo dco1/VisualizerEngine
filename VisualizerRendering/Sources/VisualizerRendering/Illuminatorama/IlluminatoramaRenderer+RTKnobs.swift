@@ -104,6 +104,13 @@ extension IlluminatoramaRenderer {
     /// Daydream DH-2049 — the export's paths light a leaf from its FAR face as well as its near one, in place of the
     /// deferred estimate (the open sky behind it, unshadowed by the crown). `VIZ_LEAF_FAR_TRACED=0` keeps the estimate.
     var leafFarFaceTracedThisFrame: Bool { Self.leafFarFaceLever && diffSkyLeftOutThisFrame && leafTransmittanceRatio > 0 }
+    /// Daydream DH-2110 — the same for a thin sheet (a curtain: `translucencyWeight`): its folds hide the window
+    /// from one another and pass its light between them. `VIZ_THIN_FAR_TRACED=0` keeps the deferred estimate.
+    /// Not with trace-first, whose first rays are cast without the material record.
+    var thinFarFaceTracedThisFrame: Bool {
+        Self.thinFarFaceLever && translucencyEnabled && diffSkyLeftOutThisFrame && (rtPathWavefront || !rtPathTraceFirst)
+    }
+    static let thinFarFaceLever = getenv("VIZ_THIN_FAR_TRACED").map { String(cString: $0) != "0" } ?? true
     /// Daydream DH-2050 — a leaf shades with the face the viewer sees. The export's path lane by default; the live view
     /// waits on a taste call (it reads softer and paler). `VIZ_LEAF_FACES_VIEWER=1` everywhere, `=0` nowhere.
     var leafFacesViewerThisFrame: Bool { Self.leafFacesViewerLever ?? leafFarFaceTracedThisFrame }

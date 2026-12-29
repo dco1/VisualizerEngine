@@ -209,6 +209,7 @@ struct RTInstUniforms {
     uint  leafFacesViewer;   // DH-2050 — 1 ⇒ a leaf shades with the face the viewer sees
     float reflNoiseTarget;   // DH-2072 — > 0 ⇒ noisy blocks trace up to `kReflAdaptiveMaxRays` reflection rays
     uint  pathPrimaryLobe;   // DH-2076 — 1 ⇒ a rough matte primary weighs each path by its own direction (`pathPrimaryEON`)
+    uint  thinFarTraced;     // DH-2110 — 1 ⇒ a thin sheet's far face is traced as well (`thinSheetFarTraced`)
 };
 
 /// DH-1011 — `RTInstUniforms.pathFlags` bits.
@@ -2584,7 +2585,7 @@ kernel void illumi_rt_lighting_tlas(
     bool layeredSpecRT = (u.pathFlags & kPathFlagLayeredSpecular) != 0u;
     bool layeredCoatRT = (u.pathFlags & kPathFlagLayeredCoat) != 0u;   // DH-1309
     bool filmRT = (u.pathFlags & kPathFlagThinFilm) != 0u;   // DH-1014 thin film
-    MaterialLayers mlRT = (layeredSpecRT || layeredCoatRT || filmRT)
+    MaterialLayers mlRT = (layeredSpecRT || layeredCoatRT || filmRT || u.thinFarTraced != 0u)
                         ? illumiMaterialLayersAt(layerInstances, illumiMaterialLayerSlot(gMaterialLayer.read(gid).r), 0xFFFFFFFFu)
                         : illumiMaterialLayersNone();
     if (!layeredSpecRT) mlRT.spec = false;
@@ -2775,8 +2776,11 @@ kernel void illumi_rt_lighting_tlas(
                 && ((illumiPixelSeed(gid >> 4u, 0x52434253u) + u.giProgressiveIndex) & ((1u << rcStrideLog) - 1u)) != 0u;
             // DH-2049 — a leaf is lit from both sides: its samples alternate faces, each worth two. The far face's are
             // weighted by what the blade lets through over what it reflects (the caller multiplies by the albedo).
-            const bool leaf2 = leafFarFaceTraced(float(nrH.a), u.leafFarRatio);
-            const float3 leafFarW = leaf2 ? 2.0 * leafTransmittance(albedo, leafThickness(float(nrH.a)), u.leafFarRatio)
+            // DH-2110 — so is a thin sheet (a curtain): its far face counts for the share the sheet passes.
+            const bool sheet2 = thinSheetFarTraced(float(nrH.a), mlRT.trans, mlRT.transWeight, mlRT.transColorSet,
+                                                   float3(gEmission.read(gid).rgb), u.thinFarTraced != 0u);
+            const bool leaf2 = sheet2 || leafFarFaceTraced(float(nrH.a), u.leafFarRatio);
+            const float3 leafFarW = sheet2 ? float3(2.0 * mlRT.transWeight) : leaf2 ? 2.0 * leafTransmittance(albedo, leafThickness(float(nrH.a)), u.leafFarRatio)
                                                 / max(albedo, 1e-4) : float3(0.0);
             if (kRTPathWavefront) {
                 for (uint g = 0; g < (rcStrideSkip ? 0u : u.giRays); ++g) {
@@ -2790,7 +2794,7 @@ kernel void illumi_rt_lighting_tlas(
                 uint sIdx = u.giProgressiveIndex * u.giRays + g;
                 const bool farS = leaf2 && leafSampleIsFar(sIdx, gid);
                 if (leaf2) sIdx >>= 1u;
-                float3 Lg = illumiPathTraceIncoming(isect, accel, Pofs - N * max(u.rayTMin, 1e-3), farS ? -N : N, primaryLayer,
+                float3 Lg = illumiPathTraceIncoming(isect, accel, Pofs - N * (max(u.rayTMin, 1e-3) + (farS && sheet2 ? kThinSheetThroughMetres : 0.0)), farS ? -N : N, primaryLayer,
                                                     sIdx, gid, u, sec,
                                                     secFull, skyEquirect, irrCube, albedoAtlas, seed, rcKeys, rcData,
                                                     dfgLUT, envPart,
@@ -3757,6 +3761,8 @@ kernel void illumi_path_wf_init(
     texture2d<half,  access::read>  gNormalRgh [[texture(1)]],
     texture2d<half,  access::read>  gAlbedoMet [[texture(2)]],
     texture2d<half,  access::read>  gEmission  [[texture(3)]],
+    texture2d<uint,  access::read>  gMaterialLayer [[texture(14)]],   // DH-2110
+    const device float4*            layerInstances [[buffer(26)]],
     instance_acceleration_structure accel      [[buffer(0)]],
     const device RTInstanceData*    insts      [[buffer(1)]],
     constant RTInstUniforms&        u          [[buffer(3)]],
@@ -3811,14 +3817,20 @@ kernel void illumi_path_wf_init(
     // The lighting kernel's `Pofs`, then the path's P0 = Pofs − N·t — the same float ops.
     float3 PofsK = P + N * max(u.rayTMin, 1e-3);
     float3 P0 = PofsK - N * max(u.rayTMin, 1e-3);
-    const bool leaf2 = leafFarFaceTraced(float(gNormalRgh.read(gid).a), u.leafFarRatio);   // DH-2049
+    // DH-2110 — the same pixels as the lighting kernel's `sheet2`.
+    MaterialLayers ml = u.thinFarTraced != 0u ? illumiMaterialLayersAt(layerInstances, illumiMaterialLayerSlot(gMaterialLayer.read(gid).r), 0xFFFFFFFFu)
+                                              : illumiMaterialLayersNone();
+    const bool sheet2 = thinSheetFarTraced(float(nrH0.a), ml.trans, ml.transWeight, ml.transColorSet,
+                                           float3(gEmission.read(gid).rgb), u.thinFarTraced != 0u);
+    const bool leaf2 = sheet2 || leafFarFaceTraced(float(nrH0.a), u.leafFarRatio);   // DH-2049
     uint seed0 = pcgHash((gid.x + gid.y * u.width + u.frameSeed * 9781u) ^ 0x50415448u);
     half4 am = u.pathPrimaryLobe != 0u ? gAlbedoMet.read(gid) : half4(0.0h);
     uint prim = leaf2 ? 0u : pathPrimaryPack(u, float3(am.rgb), illumiUnpackDiffuseRoughness(am.a),
                                               am.a < 0.0h ? float(gEmission.read(gid).a) : 0.0);
     for (uint g = 0u; g < u.giRays; ++g) {
         PathState s;
-        pathInit(s, P0, leaf2 && leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid) ? -N : N, primaryLayer, prim);
+        const bool farS = leaf2 && leafSampleIsFar(u.giProgressiveIndex * u.giRays + g, gid);
+        pathInit(s, farS && sheet2 ? P0 - N * kThinSheetThroughMetres : P0, farS ? -N : N, primaryLayer, prim);
         state[base + g].leaf2 = leaf2 ? 1u : 0u;
         wfPack(state[base + g], s, kWFAlive | kWFFresh, pcgHash(seed0 + g), float3(0.0), float3(0.0));
     }

@@ -67,6 +67,8 @@ using namespace metal;
 /// Daydream DH-2049 — the trace gathers the light on a leaf's FAR face too (`leafFarFaceTraced`), so the deferred
 /// estimate of it (the open sky along −N, unshadowed) joins the hand-off. Set only with `kFrameFlagDiffSkyLeftOut`.
 #define kFrameFlagLeafFarFaceTraced 8388608u
+/// Daydream DH-2110 — the same for a thin sheet (a curtain: `thinSheetFarTraced`).
+#define kFrameFlagThinFarFaceTraced 536870912u
 /// Daydream DH-2050 — leaves shade with the face the viewer sees (`leafNormalToViewer`, `leafGlossRoughness`).
 #define kFrameFlagLeafFacesViewer 16777216u
 /// Daydream DH-1984 (`IlluminatoramaRenderer.normalFootprintShading`): a surface that turns within one pixel is

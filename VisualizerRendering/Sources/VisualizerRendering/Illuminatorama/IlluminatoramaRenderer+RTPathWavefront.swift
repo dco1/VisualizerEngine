@@ -104,6 +104,7 @@ extension IlluminatoramaRenderer {
         enc.setTexture(gbs.gbufferNormalRgh, index: 1)
         enc.setTexture(gbs.gbufferAlbedoMet, index: 2)
         enc.setTexture(gbs.gbufferEmission, index: 3)
+        enc.setTexture(gbs.gbufferMaterialLayer, index: 14)   // DH-2110
         enc.setBuffer(state, offset: 0, index: 4)
         enc.setBuffer(shadowRays, offset: 0, index: 5)
         enc.setBuffer(vis, offset: 0, index: 6)
