@@ -116,8 +116,8 @@ constant float kPlaneBiasFull = 0.020;
 /// the transition continuous, so there is no depth at which a tap pops in. Real occluders sit far
 /// off the plane and reach weight 1 well inside the band, so contact darkening and room-scale AO
 /// are unchanged.
-static inline float gtaoPlaneWeight(float3 d, float3 Ngeo, float dist) {
-    return smoothstep(kPlaneBias * dist, kPlaneBiasFull * dist, dot(d, Ngeo));
+static inline float gtaoPlaneWeight(float rise) {             // `rise` = dot(d / dist, Ngeo): the edges are constants, no division
+    return smoothstep(kPlaneBias, kPlaneBiasFull, rise);
 }
 
 /// **Thin-step guard for the WIDE ring (DH-0963).** `gtaoPlaneWeight` is RELATIVE to distance, so a
@@ -125,8 +125,8 @@ static inline float gtaoPlaneWeight(float3 d, float3 Ngeo, float dist) {
 /// smeared a dark halo with streaks under every ceiling downlight in the live canvas. The ring
 /// exists to ground furniture-scale objects; an occluder that stands less than ~1 cm off the
 /// surface is trim, not furniture. Ramp 1 cm -> 3 cm so nothing pops.
-static inline float gtaoRingHeightWeight(float3 d, float3 Ngeo) {
-    return smoothstep(0.01, 0.03, dot(d, Ngeo));
+static inline float gtaoRingHeightWeight(float height) {
+    return smoothstep(0.01, 0.03, height);
 }
 
 // **Why there IS a guard, after shipping without one.** DH-0527 first shipped this march
@@ -162,17 +162,16 @@ static inline float gtaoArc(float h, float n, float cosN, float sinN) {
 // exactly the signal AO exists to produce while leaving the far, room-scale term at full
 // strength. Squaring holds the near field at ~94 % and does its rolling off near the radius,
 // where the cut is meant to happen. Measured: contact localization Δ 0.12 → 0.22.
-static inline float gtaoFalloff(float dist, float radius) {
-    float x = clamp(dist / radius, 0.0, 1.0);
-    return 1.0 - x * x;
+static inline float gtaoFalloff(float dist2, float invRadius2) {      // both squared: 1 − (dist / radius)²
+    return 1.0 - min(dist2 * invRadius2, 1.0);
 }
 
 // The WIDE ring's falloff (DH-0441): the near kernel's complement times the ring's own
 // quadratic. Zero at the shaded point (the near kernel owns that occluder in full), ~1 just
 // past `nearRadius`, zero again at `farRadius`. The two weights never both claim an occluder
 // in full, which is what makes the kernels disjoint — and the hand-off is continuous.
-static inline float gtaoRingFalloff(float dist, float nearRadius, float farRadius) {
-    return (1.0 - gtaoFalloff(dist, nearRadius)) * gtaoFalloff(dist, farRadius);
+static inline float gtaoRingFalloff(float dist2, float invNear2, float invFar2) {
+    return min(dist2 * invNear2, 1.0) * gtaoFalloff(dist2, invFar2);
 }
 
 /// **An occluder the picture cannot resolve grounds nothing (Daydream DH-1997).** The ring asks how high a surface
@@ -189,26 +188,44 @@ static inline float gtaoRingResolved(float slope, float z, float pixelAngle, flo
 /// The slope a tapped surface is seen at, from the G-buffer's normal.
 static inline float gtaoSlopeAt(texture2d<half, access::read> gNormalRgh, float2 p, float3 P, float4x4 view) {
     float3 N = octDecode(float2(gNormalRgh.read(uint2(p)).rg));
-    return abs(dot(normalize((view * float4(N, 0.0)).xyz), normalize(P)));
+    return abs(dot((view * float4(N, 0.0)).xyz, normalize(P)));   // the camera only turns N
 }
 
 // The ring's march steps per side. Its taps are spread across the band beyond the near
 // kernel, so the pass costs 48 more half-res depth reads while the ring is on, and none off.
 constant uint kGtaoFarSteps = 4;
 
-// One depth tap at full-res position `p`: the view-space offset `d` from the shaded point and
-// its length. False off screen, on sky, or on the shaded point itself.
+/// `viewPosFromDepth` for a texel, with what is the same at every tap of a pixel worked out once. A projection's inverse, perspective or
+/// parallel, shifted off its axis or not, has only these terms; the general matrix cost a tap 16 multiplies for them.
+struct GtaoUnproject {
+    float2 scale, shift;      // view x, y times w, from a texel's index
+    float4 zw;                // (z at depth 0, z per depth, w at depth 0, w per depth)
+};
+static inline GtaoUnproject gtaoUnproject(float4x4 invProj, float2 fdim) {
+    float2 k = float2(invProj[0][0], -invProj[1][1]), step = 2.0 / fdim;
+    GtaoUnproject u;
+    u.scale = step * k;
+    u.shift = (0.5 * step - 1.0) * k + invProj[3].xy;
+    u.zw = float4(invProj[3].z, invProj[2].z, invProj[3].w, invProj[2].w);
+    return u;
+}
+static inline float3 gtaoViewAt(GtaoUnproject u, uint2 px, float depth) {
+    float2 zw = u.zw.xz + u.zw.yw * depth;
+    return float3(float2(px) * u.scale + u.shift, zw.x) / zw.y;
+}
+
+// One depth tap at full-res position `p`: the way to it from the shaded point (view space, unit length), and how far, squared.
+// False off screen, on sky, on the shaded point itself, or past `reach2`, where every kernel is zero.
 static inline bool gtaoTap(depth2d<float, access::read> gDepth, float2 p, float2 fdim,
-                           float4x4 invProj, float3 Pview, thread float3 &d, thread float &dist) {
+                           GtaoUnproject u, float3 Pview, float reach2, thread float3 &dir, thread float &dist2) {
     if (p.x < 0.0 || p.y < 0.0 || p.x >= fdim.x || p.y >= fdim.y) return false;
     uint2 sPx = uint2(p);
     float sd = gDepth.read(sPx);
     if (sd >= 0.99999) return false;
-    float2 sndc = (float2(sPx) + 0.5) / fdim * 2.0 - 1.0;
-    sndc.y = -sndc.y;
-    d = viewPosFromDepth(sndc, sd, invProj) - Pview;
-    dist = length(d);
-    return dist > 1e-4;
+    float3 d = gtaoViewAt(u, sPx, sd) - Pview;
+    dist2 = dot(d, d);
+    dir = d * rsqrt(max(dist2, 1e-12));
+    return dist2 > 1e-8 && dist2 < reach2;
 }
 
 // Both sides' arc integrals for one slice from the two horizon cosines, clamped to the
@@ -225,12 +242,9 @@ static inline float gtaoSliceVisibility(float horizonPos, float horizonNeg,
 // View-space position at an integer full-res pixel, clamped to the buffer. Used to
 // reconstruct the GEOMETRIC surface normal from depth (below).
 static inline float3 gtaoViewPos(depth2d<float, access::read> gDepth, int2 p, int2 mx,
-                                 float2 fdim, float4x4 invProj) {
+                                 GtaoUnproject u) {
     p = clamp(p, int2(0), mx);
-    float z = gDepth.read(uint2(p));
-    float2 ndc = (float2(p) + 0.5) / fdim * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    return viewPosFromDepth(ndc, z, invProj);
+    return gtaoViewAt(u, uint2(p), gDepth.read(uint2(p)));
 }
 
 kernel void illumi_ssao(
@@ -268,9 +282,8 @@ kernel void illumi_ssao(
     // Reconstruct view-space position. GTAO works in view space so the horizon deltas are
     // true camera-space vectors and the radius is metres.
     float2 fdim = float2(fullW, fullH);
-    float2 ndc = (float2(fullGid) + 0.5) / fdim * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    float3 Pview = viewPosFromDepth(ndc, depth, frame.invProjection);
+    const GtaoUnproject unp = gtaoUnproject(frame.invProjection, fdim);
+    float3 Pview = gtaoViewAt(unp, fullGid, depth);
     float3 V = normalize(-Pview);                 // surface → camera (view space)
 
     // ONE normal, reconstructed from depth: the true surface plane. The min-|Δz| pick per
@@ -278,10 +291,10 @@ kernel void illumi_ssao(
     // (The bump-mapped G-buffer normal is deliberately NOT read here — see `Narc` below.)
     int2 gpx = int2(fullGid);
     int2 gmx = int2(int(fullW) - 1, int(fullH) - 1);
-    float3 Pr = gtaoViewPos(gDepth, gpx + int2( 1, 0), gmx, fdim, frame.invProjection);
-    float3 Pl = gtaoViewPos(gDepth, gpx + int2(-1, 0), gmx, fdim, frame.invProjection);
-    float3 Pu = gtaoViewPos(gDepth, gpx + int2( 0, 1), gmx, fdim, frame.invProjection);
-    float3 Pd = gtaoViewPos(gDepth, gpx + int2( 0,-1), gmx, fdim, frame.invProjection);
+    float3 Pr = gtaoViewPos(gDepth, gpx + int2( 1, 0), gmx, unp);
+    float3 Pl = gtaoViewPos(gDepth, gpx + int2(-1, 0), gmx, unp);
+    float3 Pu = gtaoViewPos(gDepth, gpx + int2( 0, 1), gmx, unp);
+    float3 Pd = gtaoViewPos(gDepth, gpx + int2( 0,-1), gmx, unp);
     float3 ddx = (abs(Pr.z - Pview.z) < abs(Pview.z - Pl.z)) ? (Pr - Pview) : (Pview - Pl);
     float3 ddy = (abs(Pu.z - Pview.z) < abs(Pview.z - Pd.z)) ? (Pu - Pview) : (Pview - Pd);
     float3 Ngeo = cross(ddx, ddy);
@@ -309,6 +322,7 @@ kernel void illumi_ssao(
     float3 Narc = Ngeo;
 
     float radius = max(0.001, frame.ssaoRadius);
+    float radius2 = radius * radius, invRadius2 = 1.0 / radius2;
 
     // Screen-space march extent. A view-space offset of `radius` at this pixel's depth
     // projects to `radius · focal · 0.5 · dim / |z|` pixels; because focalX·W == focalY·H
@@ -342,6 +356,7 @@ kernel void illumi_ssao(
     // `ssaoFarIntensity` scales — at both intensities 1.0 the result is the union's
     // visibility, exactly.
     float farRadius = frame.ssaoFarRadius;
+    float farRadius2 = farRadius * farRadius, invFarRadius2 = 1.0 / max(farRadius2, 1e-6);
     float pixelAngle = 2.0 / (focalY * float(fullH));      // a pixel's width a metre away
     float farStrength = farRadius > radius ? frame.ssaoFarIntensity * gtaoRingResolved(dot(Ngeo, V), -Pview.z, pixelAngle, farRadius) : 0.0;
     bool  farOn = farStrength > 0.0;
@@ -415,7 +430,7 @@ kernel void illumi_ssao(
         // contributes, which is what turns the radius dial into a true world distance.
         float horizonPos = -1.0;   // +omega side
         float horizonNeg = -1.0;   // -omega side
-        float3 d; float dist;
+        float3 dir; float dist2;
         for (uint k = 0; k < kGtaoSteps; ++k) {
             // Quadratic step spacing (XeGTAO's `pow` distribution). Four samples spread
             // LINEARLY over [kGtaoMinPix, maxPix] put nothing in the near field — at a
@@ -430,13 +445,13 @@ kernel void illumi_ssao(
             float t = mix(kGtaoMinPix, maxPix, frac * frac);
             float2 off = omega * t;
 
-            if (gtaoTap(gDepth, float2(fullGid) + off, fdim, frame.invProjection, Pview, d, dist)) {
-                float fall = gtaoFalloff(dist, radius) * gtaoPlaneWeight(d, Ngeo, dist);
-                horizonPos = max(horizonPos, mix(-1.0, dot(d / dist, V), fall));
+            if (gtaoTap(gDepth, float2(fullGid) + off, fdim, unp, Pview, radius2, dir, dist2)) {
+                float fall = gtaoFalloff(dist2, invRadius2) * gtaoPlaneWeight(dot(dir, Ngeo));
+                horizonPos = max(horizonPos, mix(-1.0, dot(dir, V), fall));
             }
-            if (gtaoTap(gDepth, float2(fullGid) - off, fdim, frame.invProjection, Pview, d, dist)) {
-                float fall = gtaoFalloff(dist, radius) * gtaoPlaneWeight(d, Ngeo, dist);
-                horizonNeg = max(horizonNeg, mix(-1.0, dot(d / dist, V), fall));
+            if (gtaoTap(gDepth, float2(fullGid) - off, fdim, unp, Pview, radius2, dir, dist2)) {
+                float fall = gtaoFalloff(dist2, invRadius2) * gtaoPlaneWeight(dot(dir, Ngeo));
+                horizonNeg = max(horizonNeg, mix(-1.0, dot(dir, V), fall));
             }
         }
 
@@ -452,19 +467,27 @@ kernel void illumi_ssao(
                 float frac = (float(k) + stepJitter) / float(kGtaoFarSteps);
                 float t = mix(kGtaoMinPix, farMaxPix, frac * frac);
                 float2 off = omega * t;
-                if (gtaoTap(gDepth, float2(fullGid) + off, fdim, frame.invProjection, Pview, d, dist)) {
-                    float fall = gtaoRingFalloff(dist, radius, farRadius) * gtaoPlaneWeight(d, Ngeo, dist)
-                                 * gtaoRingHeightWeight(d, Ngeo);
-                    if (fall > 0.0) fall *= gtaoRingResolved(gtaoSlopeAt(gNormalRgh, float2(fullGid) + off, Pview + d, frame.view),
-                                                                -(Pview.z + d.z), pixelAngle, farRadius);
-                    unionPos = max(unionPos, mix(-1.0, dot(d / dist, V), fall));
+                if (gtaoTap(gDepth, float2(fullGid) + off, fdim, unp, Pview, farRadius2, dir, dist2)) {
+                    float rise = dot(dir, Ngeo), dist = sqrt(dist2);
+                    float fall = gtaoRingFalloff(dist2, invRadius2, invFarRadius2) * gtaoPlaneWeight(rise) * gtaoRingHeightWeight(rise * dist);
+                    // How well it is resolved only lowers it: not asked of a tap that is under the horizon already.
+                    float c = dot(dir, V);
+                    if (mix(-1.0, c, fall) > unionPos) {
+                        float3 at = Pview + dir * dist;
+                        fall *= gtaoRingResolved(gtaoSlopeAt(gNormalRgh, float2(fullGid) + off, at, frame.view), -at.z, pixelAngle, farRadius);
+                        unionPos = max(unionPos, mix(-1.0, c, fall));
+                    }
                 }
-                if (gtaoTap(gDepth, float2(fullGid) - off, fdim, frame.invProjection, Pview, d, dist)) {
-                    float fall = gtaoRingFalloff(dist, radius, farRadius) * gtaoPlaneWeight(d, Ngeo, dist)
-                                 * gtaoRingHeightWeight(d, Ngeo);
-                    if (fall > 0.0) fall *= gtaoRingResolved(gtaoSlopeAt(gNormalRgh, float2(fullGid) - off, Pview + d, frame.view),
-                                                                -(Pview.z + d.z), pixelAngle, farRadius);
-                    unionNeg = max(unionNeg, mix(-1.0, dot(d / dist, V), fall));
+                if (gtaoTap(gDepth, float2(fullGid) - off, fdim, unp, Pview, farRadius2, dir, dist2)) {
+                    float rise = dot(dir, Ngeo), dist = sqrt(dist2);
+                    float fall = gtaoRingFalloff(dist2, invRadius2, invFarRadius2) * gtaoPlaneWeight(rise) * gtaoRingHeightWeight(rise * dist);
+                    // How well it is resolved only lowers it: not asked of a tap that is under the horizon already.
+                    float c = dot(dir, V);
+                    if (mix(-1.0, c, fall) > unionNeg) {
+                        float3 at = Pview + dir * dist;
+                        fall *= gtaoRingResolved(gtaoSlopeAt(gNormalRgh, float2(fullGid) - off, at, frame.view), -at.z, pixelAngle, farRadius);
+                        unionNeg = max(unionNeg, mix(-1.0, c, fall));
+                    }
                 }
             }
             unionVisibility += projLen * gtaoSliceVisibility(unionPos, unionNeg, n, cosNorm, sinNorm);

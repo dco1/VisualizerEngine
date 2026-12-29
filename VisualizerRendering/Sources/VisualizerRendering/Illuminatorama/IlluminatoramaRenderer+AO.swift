@@ -243,9 +243,13 @@ extension IlluminatoramaRenderer {
     static let ssaoSlicesFunctionConstantIndex = 32
     static let ssaoStepsFunctionConstantIndex = 33
 
+    /// DIAGNOSTIC — a bench's own build of `illumi_ssao`, so two versions can take turns within one run. nil: the shipped one.
+    public nonisolated(unsafe) static var ssaoDiagnosticPipeline: MTLComputePipelineState?
+
     /// The SSAO pipeline for the host's `ssaoSlices` x `ssaoSteps`. The 6 x 4 default is the stock pipeline;
     /// any other pair compiles a variant once (first use) and keeps it. A failed compile falls back to stock.
     func ssaoPipelineForQuality() -> MTLComputePipelineState {
+        if let p = Self.ssaoDiagnosticPipeline { return p }
         let slices = max(1, min(12, ssaoSlices)), steps = max(1, min(12, ssaoSteps))
         if slices == 6 && steps == 4 { return aos.ssaoPipeline }
         let key = "ssao-\(slices)x\(steps)"
