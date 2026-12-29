@@ -184,6 +184,8 @@ final class LiveGIState {
     var solvePipelines: [String: MTLComputePipelineState] = [:]
     /// Every opening the house has onto the outdoors (`liveGIOpenings`), and its copy for the kernels.
     var openings: [IlluminatoramaAreaLight] = []
+    /// The glowing rectangles whose light the grid bounces (`liveGIEmitters`).
+    var emitters: [IlluminatoramaAreaLight] = []
     var skyGeneration = 0
     var skyGenerationSeen = 0
     var openingsBuffer: MTLBuffer?
@@ -452,6 +454,8 @@ extension IlluminatoramaRenderer {
             f += [iblIntensity, ambientColor.x, ambientColor.y, ambientColor.z, Float(lgi.openings.count),
                   scotopicDesaturation]
             for o in lgi.openings { f += [o.center.x, o.center.y, o.center.z, o.ex.x, o.ex.z, o.ey.y, o.apertureOpacity] }
+            f += [Float(lgi.emitters.count)]
+            for e in lgi.emitters { f += [e.center.x, e.center.y, e.center.z, e.ex.x, e.ex.z, e.ey.y, e.color.x, e.color.y, e.color.z] }
         }
         f += ordered(pointLights.map { l in [l.position.x, l.position.y, l.position.z, l.radius, l.color.x, l.color.y, l.color.z] })
         f += ordered(spotLights.map { l in

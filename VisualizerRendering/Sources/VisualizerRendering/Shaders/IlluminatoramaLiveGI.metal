@@ -74,7 +74,7 @@ struct LiveGIUpdateUniforms {
 struct LiveGILampPoint {
     packed_float3 P;      uint bits;      // the room bits of the surface; 0 ⇒ the ray lit nothing
     packed_float3 N;      float luma;     // luma of `power`
-    packed_float3 power;  float spare;
+    packed_float3 power;  uint shut;   // bit k: something stands close before the point in cell k of its hemisphere (`liveGIShutBit`)
 };
 // A lamp's ray passes through the lamp's OWN glowing parts (its shade, its globe, its flame: the instances
 // whose glow the light already delivers) and stops at anything else. A fixed gap — the path lane's shadow
@@ -162,7 +162,26 @@ static inline float3 liveGIBinDirection(uint bin, float2 j) {
     return float3(r * cos(phi), z, r * sin(phi));
 }
 
-/// What lit point `v` would deliver to a probe at `P` with nothing in the way: `power · cos / d²`, the
+static inline void liveGIShutFrame(float3 N, thread float3& T, thread float3& B) {
+    T = normalize(cross(abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), N));
+    B = cross(N, T);
+}
+/// The hemisphere over a lit point in 32 cells that bring equal light: four rings of equal sin², eight sectors.
+static inline float3 liveGIShutDirection(uint k, float3 N) {
+    float3 T, B; liveGIShutFrame(N, T, B);
+    float s2 = (float(k >> 3u) + 0.5) * 0.25, s = sqrt(s2), phi = 6.2831853 * (float(k & 7u) + 0.5) * 0.125;
+    return normalize(T * (s * cos(phi)) + B * (s * sin(phi)) + N * sqrt(1.0 - s2));
+}
+/// The bit of the cell that `d` (away from the point) lies in.
+static inline uint liveGIShutBit(float3 d, float3 N) {
+    float3 T, B; liveGIShutFrame(N, T, B);
+    float c = dot(d, N);
+    uint ring = min(uint(max(1.0 - c * c, 0.0) * 4.0), 3u);
+    float turn = atan2(dot(d, B), dot(d, T)) * (1.0 / 6.2831853);
+    return 1u << (ring * 8u + min(uint(fract(turn) * 8.0), 7u));
+}
+
+/// What lit point `v` would deliver to a probe at `P` with nothing in the way but what stands at the point itself: `power · cos / d²`, the
 /// distance held to half a probe spacing (a point at a probe's elbow is one sample of a patch, not a
 /// singularity). `w` is the pick weight: its luma, quartered for a point in a room the probe is not in
 /// (probably behind a wall — still picked, or a doorway's light would never be found).
@@ -174,6 +193,7 @@ static inline float3 liveGILampTerm(LiveGILampPoint v, float3 P, float minD2, ui
     dir = to * rsqrt(max(d2, 1e-8));
     float c = -dot(float3(v.N), dir);
     if (c <= 0.0) return float3(0.0);
+    if (v.shut != 0u && (v.shut & liveGIShutBit(-dir, float3(v.N))) != 0u) return float3(0.0);
     float g = c / max(d2, minD2);
     w = v.luma * g * ((v.bits & mask) != 0u ? 1.0 : 0.25);
     return float3(v.power) * g;
@@ -256,6 +276,58 @@ static inline LiveGIRay liveGIConnect(instance_acceleration_structure accel, Liv
     return out;
 }
 
+/// Where a lamp's ray (o, d) lands and what leaves there, as lit point `tid`. `intensity · solid` is the flux the ray's
+/// lamp sends, `m` its rays; `reach` the lamp's fall-off radius, measured from `from`.
+static inline void liveGILampLands(instance_acceleration_structure accel, const device RTInstanceData* insts,
+                                   const device float4* objNormal, uint4 masks, const device float2* objUV,
+                                   const device float2* albedoUVScale, texture2d_array<float, access::sample> albedoAtlas,
+                                   device LiveGILampPoint* lampPoints, uint tid,
+                                   float3 origin, float3 d, float3 from, float radius, float soft, float3 flux, uint m)
+{
+    intersector<triangle_data, instancing, curve_data> isect;
+    isect.set_triangle_cull_mode(triangle_cull_mode::none);
+    isect.accept_any_intersection(false);
+    ray ry;
+    ry.origin = origin; ry.direction = d;
+    ry.min_distance = kLiveGILampGap; ry.max_distance = radius;
+    auto res = isect.intersect(ry, accel, masks.y);
+    for (uint hop = 0u; hop < kLiveGILampHops; ++hop) {
+        if (res.type == intersection_type::none) return;
+        if (!secondaryGlowCounted(res.instance_id, insts)) break;
+        if (hop + 1u == kLiveGILampHops) return;
+        ry.min_distance = res.distance + 1e-3;
+        res = isect.intersect(ry, accel, masks.y);
+    }
+    uint iid = res.instance_id, prim = res.primitive_id;
+    float3 N = hitWorldNormal(iid, prim, insts, objNormal);
+    if (dot(N, d) >= 0.0) return;                                     // a back face: nothing leaves toward the room
+    uint bits = secondaryLayerBits(iid, insts);
+    if (bits == 0xFFFFFFFFu || (bits & masks.x) == 0u) return;        // the yard: not a room's light
+
+    SecondaryShadeParams p;
+    p.albedoAtlasEnabled = masks.z;     p.objUVCount = masks.w;
+    SecondaryScene sc;
+    sc.insts = insts;                   sc.objNormal = objNormal;
+    sc.objUV = objUV;                   sc.uvScale = albedoUVScale;
+    SecondaryHit hit;
+    hit.P = origin + d * res.distance;
+    hit.N = N;
+    hit.bary = res.triangle_barycentric_coord;
+    hit.instanceID = iid; hit.primitiveID = prim;
+    hit.muO = saturate(-dot(N, d));
+    float3 A = secondaryAlbedo(hit, p, sc, albedoAtlas);
+    // E·dA = I · window² · d²/(d² + r²) · dΩ — the cosine and the 1/d² of the irradiance are the patch's own area.
+    float dist = distance(hit.P, from);
+    float window = saturate(1.0 - pow(dist / radius, 4.0));
+    float fall = window * window * (dist * dist) / max(dist * dist + soft * soft, 1e-4);
+    float3 power = A * (1.0 / M_PI_F) * flux * (fall / float(m));
+    LiveGILampPoint out;
+    out.P = hit.P; out.N = N; out.power = power; out.shut = 0u;
+    out.bits = bits & masks.x;
+    out.luma = dot(power, float3(0.2126, 0.7152, 0.0722));
+    lampPoints[tid] = out;
+}
+
 /// THE LAMPS' RAYS — one thread per ray, `lamps.z` per lamp (points first, then spots): where the lamp's
 /// light lands and what leaves there. Directions follow the R2 sequence over updates, so a lamp's pool
 /// is covered evenly in a few updates instead of at random. They ride the probes' own dispatch (the
@@ -273,7 +345,7 @@ static inline void liveGILampRay(instance_acceleration_structure accel, const de
     uint m = max(u.lamps.z, 1u);
     uint lamp = tid / m, k = tid % m;
     LiveGILampPoint out;
-    out.P = float3(0.0); out.N = float3(0.0); out.power = float3(0.0); out.bits = 0u; out.luma = 0.0; out.spare = 0.0;
+    out.P = float3(0.0); out.N = float3(0.0); out.power = float3(0.0); out.bits = 0u; out.luma = 0.0; out.shut = 0u;
     lampPoints[tid] = out;
 
     // A stratum per ray (k of m), walked by the R2 sequence over updates, offset per lamp.
@@ -315,48 +387,32 @@ static inline void liveGILampRay(instance_acceleration_structure accel, const de
         }
     }
     if (radius <= kLiveGILampGap) return;
+    liveGILampLands(accel, insts, objNormal, u.masks, objUV, albedoUVScale, albedoAtlas, lampPoints, tid,
+                    origin, d, origin, radius, soft, intensity * solid, m);
+}
 
-    intersector<triangle_data, instancing, curve_data> isect;
-    isect.set_triangle_cull_mode(triangle_cull_mode::none);
-    isect.accept_any_intersection(false);
-    ray ry;
-    ry.origin = origin; ry.direction = d;
-    ry.min_distance = kLiveGILampGap; ry.max_distance = radius;
-    auto res = isect.intersect(ry, accel, u.masks.y);
-    for (uint hop = 0u; hop < kLiveGILampHops; ++hop) {
-        if (res.type == intersection_type::none) return;
-        if (!secondaryGlowCounted(res.instance_id, insts)) break;
-        if (hop + 1u == kLiveGILampHops) return;
-        ry.min_distance = res.distance + 1e-3;
-        res = isect.intersect(ry, accel, u.masks.y);
-    }
-    uint iid = res.instance_id, prim = res.primitive_id;
-    float3 N = hitWorldNormal(iid, prim, insts, objNormal);
-    if (dot(N, d) >= 0.0) return;                                     // a back face: nothing leaves toward the room
-    uint bits = secondaryLayerBits(iid, insts);
-    if (bits == 0xFFFFFFFFu || (bits & u.masks.x) == 0u) return;      // the yard: not a room's light
-
-    SecondaryShadeParams p;
-    p.albedoAtlasEnabled = u.masks.z;   p.objUVCount = u.masks.w;
-    SecondaryScene sc;
-    sc.insts = insts;                   sc.objNormal = objNormal;
-    sc.objUV = objUV;                   sc.uvScale = albedoUVScale;
-    SecondaryHit hit;
-    hit.P = origin + d * res.distance;
-    hit.N = N;
-    hit.bary = res.triangle_barycentric_coord;
-    hit.instanceID = iid; hit.primitiveID = prim;
-    hit.muO = saturate(-dot(N, d));
-    float3 A = secondaryAlbedo(hit, p, sc, albedoAtlas);
-    // E·dA = I · window² · d²/(d² + r²) · dΩ — the cosine and the 1/d² of the irradiance are the patch's own area.
-    float dist = res.distance;
-    float window = saturate(1.0 - pow(dist / radius, 4.0));
-    float fall = window * window * (dist * dist) / max(dist * dist + soft * soft, 1e-4);
-    float3 power = A * (1.0 / M_PI_F) * intensity * (fall * solid / float(m));
-    out.P = hit.P; out.N = N; out.power = power;
-    out.bits = bits & u.masks.x;
-    out.luma = dot(power, float3(0.2126, 0.7152, 0.0722));
-    lampPoints[tid] = out;
+/// A GLOWING RECTANGLE'S RAYS (Daydream DH-2111) — a closed curtain with the daylight behind it, a light strip. The deferred
+/// pass lights a room with it directly; what comes back off the walls was in no list here, and a room behind closed
+/// linen stood at half its light. Ray `k` of `m`: an even walk over the rectangle, the cosine law over the directions.
+static inline void liveGIEmitterRay(instance_acceleration_structure accel, const device RTInstanceData* insts,
+                                    const device float4* objNormal, uint4 masks, const device float2* objUV,
+                                    const device float2* albedoUVScale, texture2d_array<float, access::sample> albedoAtlas,
+                                    device LiveGILampPoint* lampPoints, uint tid, RTAreaLight al, uint emitter, uint k, uint m)
+{
+    float3 nL = cross(al.ex, al.ey);
+    float len = length(nL);
+    if (len < 1e-8 || al.radius <= kLiveGILampGap) return;
+    nL /= len;
+    uint h = pcgHash(emitter * 0x9E3779B9u + 0x7Fu);
+    float2 off = float2(float(h >> 8u), float(pcgHash(h) >> 8u)) * (1.0 / 16777216.0);
+    float2 q = fract(off + (float(k) + 0.5) * float2(0.7548776662, 0.5698402910)) * 2.0 - 1.0;
+    float sides = 1.0;
+    if (al.twoSided > 0.5) { sides = 2.0; if ((k & 1u) != 0u) nL = -nL; }
+    float3 origin = al.center + al.ex * q.x + al.ey * q.y;
+    float3 d = cosineSample(nL, (float(k) + 0.5) / float(m), fract(off.y + float(k) * 0.6180339887));
+    // A rectangle of colour C lights like an emitter of radiance C / 2π (the scale of `ltcPolygonForm`): it sends π times that per m².
+    liveGILampLands(accel, insts, objNormal, masks, objUV, albedoUVScale, albedoAtlas, lampPoints, tid,
+                    origin, d, al.center, al.radius, 0.0, al.color * (0.5 * 4.0 * len * sides), m);
 }
 
 kernel void illumi_live_gi_trace(
@@ -636,10 +692,10 @@ struct LiveGISolveUniforms {
     float4 skyAmbient;  // rgb; w = max ray distance (m)
     uint4  counts;      // x = probes on the live list, y = sphere rays per probe (16·k), z = samples per aperture side (n: n² each), w = area lights
     uint4  lights;      // x = point lights, y = spot lights, z = rays per lamp, w = lamp rays
-    uint4  points;      // x = lit points (lamp rays + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
+    uint4  points;      // x = lit points (lamp rays + glowing rectangles' + sun rays), y = sun rays per aperture side (n: n² each), z = sun rays, w = pass (0 = first arrival, ≥ 1 = a bounce)
     uint4  masks;       // x = interior layer mask, y = transport ray mask, z = albedo atlas on, w = objUV count
-    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in, 32 what the yard keeps of the sky: it gets the whole dome)
-    uint4  stage;       // x = 0 every probe, 1 the open air's only, 2 the rooms' only (DH-1998: the open air is solved first, and lights the yard the rooms see)
+    float4 misc;        // x = diffuse roughness on, y = 1 ⇒ aperture samples on Fibonacci lattices (0 ⇒ the n × n grid), z = probes in the grid, w = parts left OUT (a diagnostic: 1 sphere rays' outdoors + glow, 2 aperture samples, 4 the sun's lit points, 8 the lamps', 16 the lit points of rooms a probe is not in, 32 what the yard keeps of the sky: it gets the whole dome, 64 what stands close before a sunlit point: nothing does, 128 the glowing rectangles' lit points)
+    uint4  stage;       // x = 0 every probe, 1 the open air's only, 2 the rooms' only (DH-1998: the open air is solved first, and lights the yard the rooms see); y = glowing rectangles, z = rays to each (DH-2111)
 };
 
 /// `LiveGIHit.bits` of a yard surface an open-air point's ray landed on: the open air's own light falls on it (DH-1998).
@@ -956,6 +1012,9 @@ kernel void illumi_live_gi_solve_census(
     probes[idx] = p;
 }
 
+/// How far inside an opening's plane something hung before it may stand (metres).
+constant float kLiveGICurtainGap = 0.5;
+
 /// THE LIT POINTS — one thread per ray: the lamps' (`liveGILampRay`, with nothing left to the frame),
 /// then the sun's through every aperture.
 kernel void illumi_live_gi_solve_points(
@@ -976,7 +1035,7 @@ kernel void illumi_live_gi_solve_points(
 {
     if (tid >= u.points.x) return;
     if (tid < u.lights.w) {
-        if ((uint(u.misc.w) & 8u) != 0u) { LiveGILampPoint z; z.P = float3(0.0); z.N = float3(0.0); z.power = float3(0.0); z.bits = 0u; z.luma = 0.0; z.spare = 0.0; litPoints[tid] = z; return; }
+        if ((uint(u.misc.w) & 8u) != 0u) { LiveGILampPoint z; z.P = float3(0.0); z.N = float3(0.0); z.power = float3(0.0); z.bits = 0u; z.luma = 0.0; z.shut = 0u; litPoints[tid] = z; return; }
         LiveGIUpdateUniforms lu;
         lu.grid = u.grid;
         lu.sunDir = float4(u.sunDir.xyz, 0.0);  lu.sunColor = float4(u.sunColor.rgb, 0.0);
@@ -991,10 +1050,18 @@ kernel void illumi_live_gi_solve_points(
         return;
     }
     LiveGILampPoint out;
-    out.P = float3(0.0); out.N = float3(0.0); out.power = float3(0.0); out.bits = 0u; out.luma = 0.0; out.spare = 0.0;
+    out.P = float3(0.0); out.N = float3(0.0); out.power = float3(0.0); out.bits = 0u; out.luma = 0.0; out.shut = 0u;
     litPoints[tid] = out;
+    uint glowRays = u.stage.y * u.stage.z;
+    if (tid < u.lights.w + glowRays) {                                // the glowing rectangles, kept behind the openings
+        uint g = (tid - u.lights.w) / u.stage.z;
+        if ((uint(u.misc.w) & 128u) != 0u) return;
+        liveGIEmitterRay(accel, insts, objNormal, u.masks, objUV, albedoUVScale, albedoAtlas, litPoints, tid,
+                         areaLights[u.counts.w + g], g, (tid - u.lights.w) % u.stage.z, u.stage.z);
+        return;
+    }
     uint n = max(u.points.y, 1u), per = n * n;
-    uint s = tid - u.lights.w, ap = s / per, k = s % per;
+    uint s = tid - u.lights.w - glowRays, ap = s / per, k = s % per;
     if (ap >= u.counts.w || (uint(u.misc.w) & 4u) != 0u) return;
     RTAreaLight al = areaLights[ap];
     if (al.isAperture <= 0.5) return;
@@ -1044,6 +1111,18 @@ kernel void illumi_live_gi_solve_points(
     out.P = hit.P; out.N = N; out.power = power;
     out.bits = bits & u.masks.x;
     out.luma = dot(power, float3(0.2126, 0.7152, 0.0722));
+    // DAYLIGHT CAUGHT BEHIND A CURTAIN (Daydream DH-2111). A room's lit points reach all its probes unshadowed, which
+    // holds for a patch on the floor. A closed curtain is lit on its WINDOW side, and its folds turn that side to the
+    // left and right: the wall the sunny fold faces was lit straight through the cloth, a blackout's as much as a
+    // linen's. So a point close behind the opening asks, once, which ways out of it are shut.
+    if (res.distance * into < kLiveGICurtainGap && (uint(u.misc.w) & 64u) == 0u) {
+        isect.accept_any_intersection(true);
+        ry.origin = hit.P + N * 0.002; ry.min_distance = 1e-3; ry.max_distance = 1.2 * kLiveGICurtainGap;
+        for (uint c = 0u; c < 32u; ++c) {
+            ry.direction = liveGIShutDirection(c, N);
+            if (isect.intersect(ry, accel, u.masks.y).type != intersection_type::none) out.shut |= 1u << c;
+        }
+    }
     litPoints[tid] = out;
 }
 

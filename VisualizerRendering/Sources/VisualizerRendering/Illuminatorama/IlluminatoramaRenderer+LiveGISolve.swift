@@ -61,7 +61,8 @@ extension IlluminatoramaRenderer {
     /// Bounces after the first arrival, iterated in the frame (no rays).
     public var liveGIBouncePasses: Int { get { lgi.bouncePasses } set { lgi.bouncePasses = max(0, min(12, newValue)) } }
     /// DIAGNOSTIC — parts of the solve left out (1 sphere rays' outdoors + glow, 2 aperture samples, 4 the
-    /// sun's lit points, 8 the lamps'), to read what each one brings. 0 ships.
+    /// sun's lit points, 8 the lamps', 64 what stands close before a sunlit point: a curtain's folds, 128 the glowing
+    /// rectangles' lit points, DH-2111), to read what each one brings. 0 ships.
     nonisolated(unsafe) public static var liveGISolveLeftOut = 0
     /// Indoors a clear coat reflects the solved grid's room, as its base layer does; off ⇒ the outdoor sky (Daydream DH-1994).
     nonisolated(unsafe) public static var liveGICoatReflectsRoom = true
@@ -85,6 +86,31 @@ extension IlluminatoramaRenderer {
     public var liveGIOpenings: [IlluminatoramaAreaLight] {
         get { lgi.openings }
         set { lgi.openings = newValue }
+    }
+    /// **Every glowing rectangle in the house's rooms** — a closed curtain with daylight behind it, a light strip — so that what
+    /// it sheds comes back off the walls too (Daydream DH-2111). The host's whole list, like `liveGIOpenings`, in the
+    /// area lights' own units; an aperture among them is skipped. Empty ⇒ the solve is what it was.
+    public var liveGIEmitters: [IlluminatoramaAreaLight] {
+        get { lgi.emitters }
+        set { lgi.emitters = newValue }
+    }
+    /// The glowing rectangles in pieces of at most `piece` metres a side: each sends its own few rays, so a wide one covers
+    /// the room as evenly as a small one covers its pool.
+    static func liveGIEmitterPieces(_ emitters: [IlluminatoramaAreaLight], piece: Float = 0.8) -> [IlluminatoramaAreaLight] {
+        var out: [IlluminatoramaAreaLight] = []
+        for e in emitters where e.isAperture == 0 && simd_reduce_max(e.color) > 0 {
+            let nx = max(1, min(8, Int((2 * simd_length(e.ex) / piece).rounded(.up))))
+            let ny = max(1, min(8, Int((2 * simd_length(e.ey) / piece).rounded(.up))))
+            for i in 0 ..< nx {
+                for j in 0 ..< ny {
+                    var p = e
+                    p.ex = e.ex / Float(nx); p.ey = e.ey / Float(ny)
+                    p.center = e.center + p.ex * Float(2 * i + 1 - nx) + p.ey * Float(2 * j + 1 - ny)
+                    out.append(p)
+                }
+            }
+        }
+        return out
     }
     /// The sky texture's content, as a number that moves when the SKY changes (the host's
     /// `VolumetricCloudRenderer.domeContentGeneration`, not its count of bakes: the dome is re-drawn as the
@@ -251,7 +277,8 @@ extension IlluminatoramaRenderer {
         // The OPENINGS the solve aims at and sends the sun through: the host's own list, which holds every
         // one of them whatever this frame's view registers as a light.
         let areaCount = lgi.openings.count
-        let openingBytes = max(areaCount, 1) * MemoryLayout<IlluminatoramaAreaLight>.stride
+        let glows = Self.liveGIEmitterPieces(lgi.emitters)
+        let openingBytes = max(areaCount + glows.count, 1) * MemoryLayout<IlluminatoramaAreaLight>.stride
         if (lgi.openingsBuffer?.length ?? 0) < openingBytes {
             lgi.openingsBuffer = device.makeBuffer(length: openingBytes * 2, options: .storageModeShared)
             lgi.openingsBuffer?.label = "Illuminatorama.liveGI.openings"
@@ -260,11 +287,16 @@ extension IlluminatoramaRenderer {
         lgi.openings.withUnsafeBytes { src in
             if let base = src.baseAddress, src.count > 0 { memcpy(openingsBuffer.contents(), base, src.count) }
         }
+        glows.withUnsafeBytes { src in                                // the glowing rectangles, after the openings
+            let at = areaCount * MemoryLayout<IlluminatoramaAreaLight>.stride
+            if let base = src.baseAddress, src.count > 0 { memcpy(openingsBuffer.contents() + at, base, src.count) }
+        }
         let sunPer = lgi.sunSide * lgi.sunSide
         let sunRays = simd_reduce_add(rtSunColor) > 0 ? areaCount * sunPer : 0
         let raysPerLamp = lampCount > 0 ? max(1, min(32, (lgi.maxLitPoints) / lampCount)) : 0
         let lampRays = lampCount * raysPerLamp
-        let litCount = lampRays + sunRays
+        let raysPerGlow = glows.isEmpty ? 0 : max(1, min(32, lgi.maxLitPoints / glows.count))
+        let litCount = lampRays + glows.count * raysPerGlow + sunRays
         // Never smaller than ONE of the largest entry bound here (a lit point, 48 bytes): a scene with
         // nothing lit — no lamp on, no sun through an opening — asks for zero bytes, and a kernel that
         // declares the buffer must still be handed room for an element. A release build does not care;
@@ -295,6 +327,8 @@ extension IlluminatoramaRenderer {
         let texturing = glassHitTexturingEnabled && rts.rtObjUVBuffer != nil && rts.rtObjUVCount > 0
         u.masks = SIMD4(interiorLayerMask, Self.rtTransportRayMask, texturing ? 1 : 0, UInt32(rts.rtObjUVCount))
         u.misc = SIMD4(diffuseRoughnessEnabled ? 1 : 0, Self.liveGIApertureFibonacci ? (Self.liveGIShareOpenings ? 2 : 1) : 0, Float(count), Float(Self.liveGISolveLeftOut))
+
+        u.stage.y = UInt32(glows.count); u.stage.z = UInt32(raysPerGlow)
 
         guard let enc = timedComputeEncoder(cb, "liveGI") else { return }
         enc.label = "Illuminatorama.liveGI.solve"
