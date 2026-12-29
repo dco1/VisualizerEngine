@@ -107,6 +107,42 @@ final class SignackInstanceBatchTests: XCTestCase {
         XCTAssertTrue(used.contains(buckets - 1), "far plants go to the impostor")
     }
 
+    /// Daydream DH-2108 — the runs a host names for the camera's rung 0 each get a record with bucket 0's instances; the bucket's own
+    /// records, camera and shadow, are as they were, an unused run is empty, and so is the record that never draws.
+    func testCameraRunsReachTheirRecordsAndNothingElse() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let pipelines = SignackGPUPipelines.shared(device: device) else { throw XCTSkip("no Metal") }
+        let rungs = Self.rungs()
+        guard let batch = SignackGPUInstanceBatch(device: device, rungs: rungs, impostorIndexCount: 24, capacity: 4, instanceStride: 16)
+        else { return XCTFail("batch") }
+        var view = Self.view(); view.frustum = nil
+        batch.setInstances(count: 3) { raw, b in
+            for i in 0 ..< 3 {
+                raw.storeBytes(of: SIMD4<UInt32>(UInt32(i), 7, 7, 7), toByteOffset: i * 16, as: SIMD4<UInt32>.self)
+                b[i] = SignackGPUInstanceBounds(center: view.position + SIMD3(0, 0, i < 2 ? -0.01 : -5000), radius: 1, scale: 1)
+            }
+        }
+        func record(_ off: Int) -> [UInt32] { (0 ..< 5).map { batch.drawArgs.contents().load(fromByteOffset: off + 4 * $0, as: UInt32.self) } }
+        func encode() {
+            guard let cb = queue.makeCommandBuffer() else { return XCTFail("cb") }
+            SignackGPUInstancePass.encode([(batch, view)], pipelines: pipelines, commandBuffer: cb)
+            cb.commit(); cb.waitUntilCompleted()
+        }
+        let own = [SignackGPUInstanceBatch.primaryOffset(bucket: 0), SignackGPUInstanceBatch.shadowOffset(bucket: 0)]
+        encode()
+        let before = own.map(record)
+        XCTAssertEqual(before[0][1], 2, "two instances stand at the camera")
+        batch.cameraRuns = [3 ..< 9, 30 ..< 60]
+        encode()
+        XCTAssertEqual(own.map(record), before)
+        for (i, r) in [3 ..< 9, 30 ..< 60, 0 ..< 0, 0 ..< 0].enumerated() {
+            let a = record(SignackGPUInstanceBatch.cameraRunOffset(i))
+            XCTAssertEqual([a[0], a[1], a[2], a[3], a[4]], [UInt32(r.count), 2, UInt32(r.lowerBound), 0, before[0][4]], "run \(i)")
+        }
+        XCTAssertEqual(record(SignackGPUInstanceBatch.emptyOffset), [0, 0, 0, 0, 0])
+        XCTAssertEqual(batch.drawArgs.length, SignackGPUInstanceBatch.emptyOffset + 32)
+    }
+
     /// DH-1470 — a host that packs the impostor after the rungs in ONE index buffer names where it
     /// starts; the impostor bucket's records (primary and shadow) draw from there, rungs unchanged.
     func testImpostorIndexStartReachesTheRecords() throws {

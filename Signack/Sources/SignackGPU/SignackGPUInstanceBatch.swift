@@ -107,7 +107,21 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
     /// DH-1493 — byte offset of shadow view `view`'s record for `bucket` (`view` is the index into
     /// this frame's `shadowViews`).
     public static func shadowViewOffset(view: Int, bucket: Int) -> Int { maxBuckets * 64 + (view * maxBuckets + bucket) * 32 }
-    static let drawArgsLength = maxBuckets * 64 + SignackShadowViews.maxViews * maxBuckets * 32
+    /// Index runs the CAMERA draws of rung 0 (at most `maxCameraRuns`), for a host that knows which parts of its finest rung are in
+    /// the picture (Daydream DH-2108): each has a record of its own at `cameraRunOffset`, with the instances of bucket 0. The
+    /// bucket's own records and every shadow record are as they were. Read when `encode` runs.
+    public var cameraRuns: [Range<Int>] = []
+    public static let maxCameraRuns = 4
+    public static func cameraRunOffset(_ run: Int) -> Int { shadowViewOffset(view: SignackShadowViews.maxViews, bucket: 0) + run * 32 }
+    /// A record that never draws anything: for a mesh that has nothing to say in one of the passes.
+    public static let emptyOffset = cameraRunOffset(maxCameraRuns)
+    static let drawArgsLength = emptyOffset + 32
+
+    private func bindCameraRuns(_ enc: MTLComputeCommandEncoder) {
+        var words = (SIMD4<UInt32>.zero, SIMD4<UInt32>.zero)   // mirror of `SignackCameraRuns`
+        for (i, r) in cameraRuns.prefix(Self.maxCameraRuns).enumerated() { words.0[i] = UInt32(r.lowerBound); words.1[i] = UInt32(r.count) }
+        enc.setBytes(&words, length: 32, index: 10)
+    }
 
     /// Replace the instance set (≤ capacity): `write` fills `count` records at the raw pointer
     /// (stride `instanceStride`) and their bounds.
@@ -170,6 +184,7 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
             if instanceCount > 0, hasViews { perInstance(pipelines.instancesViewsWrite) }
         case .finalize:
             enc.setComputePipelineState(pipelines.instancesFinalize)
+            bindCameraRuns(enc)
             enc.dispatchThreads(MTLSize(width: bucketCount, height: 1, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: bucketCount, height: 1, depth: 1))
         }

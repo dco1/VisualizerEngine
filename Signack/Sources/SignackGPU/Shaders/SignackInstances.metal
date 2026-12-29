@@ -240,11 +240,20 @@ kernel void signack_instances_views_write(
     }
 }
 
+/// Daydream DH-2108 — up to four index runs the CAMERA draws of rung 0, for a host that knows which parts of it are in the
+/// picture (mirror of Swift `cameraRuns`; an unused run has no indices). One record each, after the shadow views' records.
+struct SignackCameraRuns {
+    uint4 indexStart;
+    uint4 indexCount;
+};
+constant uint SIGNACK_CAMERA_RUN_BASE = SIGNACK_MAX_BUCKETS * 64u + SIGNACK_INST_MAX_VIEWS * SIGNACK_MAX_BUCKETS * 32u;
+
 kernel void signack_instances_finalize(
     constant SignackInstanceUniforms& U         [[buffer(0)]],
     device atomic_uint*                counters [[buffer(4)]],
     device SignackInstancedArgs*       args     [[buffer(5)]],   // [bucket · 2 + list], 32-B stride
     device uint*                       viewBook [[buffer(8)]],   // DH-1493
+    constant SignackCameraRuns& C               [[buffer(10)]],  // DH-2108
     uint b                                      [[thread_position_in_grid]])
 {
     uint buckets = U.rungCount + (signack_has_impostor(U) ? 1u : 0u);
@@ -262,6 +271,12 @@ kernel void signack_instances_finalize(
         a.instanceCount = atomic_load_explicit(&counters[list * buckets + b], memory_order_relaxed);
         device SignackInstancedArgs* dst = (device SignackInstancedArgs*)((device uchar*)args + (b * 2u + list) * 32u);
         *dst = a;
+        if (b == 0u && list == 0u) {
+            for (uint i = 0; i < 4u; ++i) {
+                a.indexStart = C.indexStart[i]; a.indexCount = C.indexCount[i];
+                *(device SignackInstancedArgs*)((device uchar*)args + SIGNACK_CAMERA_RUN_BASE + i * 32u) = a;
+            }
+        }
         atomic_store_explicit(&counters[list * buckets + b], 0u, memory_order_relaxed);
     }
     // DH-1493: one record per shadow view, at 8·64 + (v·8 + b)·32 — the shadow list's rung (two
