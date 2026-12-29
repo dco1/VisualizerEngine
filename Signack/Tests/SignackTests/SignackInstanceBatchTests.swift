@@ -59,8 +59,10 @@ final class SignackInstanceBatchTests: XCTestCase {
         func r() -> Float { s = s &* 6364136223846793005 &+ 1442695040888963407; return Float(s >> 40) / Float(1 << 24) }
         for _ in 0..<n {
             let scale = 0.4 + r()
-            bounds.append(SignackGPUInstanceBounds(center: SIMD3((r() - 0.5) * 300, 0.5, (r() - 0.5) * 300),
-                                                   radius: 3 * scale, scale: scale))
+            // Daydream DH-2117: every other plant also has a fitted box, a narrow one.
+            let c = SIMD3((r() - 0.5) * 300, 0.5, (r() - 0.5) * 300)
+            bounds.append(SignackGPUInstanceBounds(center: c, radius: 3 * scale, scale: scale,
+                                                   halfExtents: bounds.count % 2 == 0 ? .zero : SIMD3(0.3, 2.5, 0.3) * scale))
         }
         batch.setInstances(count: n) { raw, b in
             for i in 0..<n {
@@ -70,6 +72,12 @@ final class SignackInstanceBatchTests: XCTestCase {
         }
         var view = Self.view()
         view.rungErrorScale = [1, 0.5, 0.5]
+        let trimmed = bounds.filter { b in
+            var ball = b; ball = SignackGPUInstanceBounds(center: SIMD3(b.sphere.x, b.sphere.y, b.sphere.z), radius: b.sphere.w, scale: b.scale)
+            return Self.reference(ball, view, rungs: rungs.rungs, impostor: true)?.1 == true
+                && Self.reference(b, view, rungs: rungs.rungs, impostor: true)?.1 == false
+        }.count
+        XCTAssertGreaterThan(trimmed, 0, "the view must have plants whose box is out of the picture and whose sphere is not")
         guard let cb = queue.makeCommandBuffer() else { return XCTFail("cb") }
         SignackGPUInstancePass.encode([(batch, view)], pipelines: pipelines, commandBuffer: cb)
         cb.commit(); cb.waitUntilCompleted()

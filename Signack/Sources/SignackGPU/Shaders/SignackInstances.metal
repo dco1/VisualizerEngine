@@ -43,7 +43,7 @@ struct SignackInstanceUniforms {        // mirror of Swift SignackGPUInstanceUni
     uint   instanceCount;
     uint   instanceStride;              // bytes, a multiple of 16
     uint   isOrthographic;
-    uint   cull;                        // 0 = no frustum test (everything on screen)
+    uint   cull;                        // bit 0 = frustum test (else everything is on screen) · bit 1 = spheres only (A/B)
     float  maxDistance;                 // beyond this a plant is not drawn at all (0 = no limit)
     uint   viewCount;                   // DH-1493 — shadow views (0 = none: exactly the two lists)
     uint   impostorIndexStart;          // DH-1470 — the impostor's first index (0 = its own index buffer)
@@ -54,8 +54,9 @@ static_assert(sizeof(SignackInstanceUniforms) == 256, "mirror of Swift SignackGP
 struct SignackInstanceBounds {          // per instance, world space (32 B)
     float4 sphere;                      // centre, radius (wind reach included)
     float  scale;                       // object → world scale (rung errors are object-space)
-    float  _pad0, _pad1, _pad2;
+    packed_float3 half_;                // half a world-aligned box about the same centre round what the RUNGS draw; 0 = none (DH-2117)
 };
+static_assert(sizeof(SignackInstanceBounds) == 32, "mirror of Swift SignackGPUInstanceBounds");
 
 /// Whether the batch has an impostor bucket: its own indices, or (DH-1973) an empty one — a part a
 /// sibling's impostor already pictures stops drawing at the impostor's distance.
@@ -93,11 +94,11 @@ struct SignackInstOcclusionUniforms {
 };
 static_assert(sizeof(SignackInstOcclusionUniforms) == 96, "mirror of Swift SignackGPUOcclusion.Uniforms");
 
-/// Is the sphere (c, r) hidden behind everything over its footprint in the pyramid? Conservative:
+/// Is the box (c, half size r) hidden behind everything over its footprint in the pyramid? Conservative:
 /// the footprint is the projected bounding CUBE (dilated), its depth the cube's nearest corner, the
 /// occluder depth the pyramid's MAX over every texel the footprint touches. Anything crossing the
 /// near plane is visible.
-static bool signack_inst_occluded(float3 c, float r, constant SignackInstOcclusionUniforms& O, texture2d<float, access::read> hzb) {
+static bool signack_inst_occluded(float3 c, float3 r, constant SignackInstOcclusionUniforms& O, texture2d<float, access::read> hzb) {
     if (O.enabled == 0 || O.mipCount == 0) return false;
     float2 lo = float2(1.0e30f), hi = float2(-1.0e30f);
     float zmin = 1.0e30f;
@@ -158,15 +159,17 @@ kernel void signack_instances_classify(
             if (signack_rung_error(U, k) * b.scale * pxPerUnit <= U.threshold) bucket = k;
         }
     }
+    // DH-2117: the tighter of the sphere and the box round the rungs; an impostor may picture more than this part.
+    float3 h = bucket < U.rungCount && b.half_[0] > 0.0f && (U.cull & 2u) == 0 ? min(float3(b.half_), r) : float3(r);
     bool onScreen = true;
-    if (U.cull != 0) {
+    if ((U.cull & 1u) != 0) {
         for (uint p = 0; p < 6; ++p) {
             float4 pl = U.planes[p];
-            if (dot(pl.xyz, c) + pl.w < -r) { onScreen = false; break; }
+            if (dot(pl.xyz, c) + pl.w < -min(r, dot(abs(pl.xyz), h))) { onScreen = false; break; }
         }
     }
     // DH-1466: a plant hidden behind last frame's depth is drawn by the shadow passes only.
-    if (onScreen && O.enabled != 0 && signack_inst_occluded(c, r, O, hzb)) onScreen = false;
+    if (onScreen && O.enabled != 0 && signack_inst_occluded(c, h, O, hzb)) onScreen = false;
     // DH-1493: which shadow views can this plant land in? (The same sphere the shadow list keeps.)
     if (U.viewCount > 0) {
         uint mask = 0;

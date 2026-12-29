@@ -8,10 +8,20 @@ public struct SignackGPUInstanceBounds: Sendable, Equatable {
     public var sphere: SIMD4<Float>
     /// Object → world scale: the rungs' errors are object-space.
     public var scale: Float
-    var pad0: Float = 0, pad1: Float = 0, pad2: Float = 0
+    /// Half the size of a world-aligned box about the same centre that holds all the RUNGS draw (wind reach included); zero =
+    /// none, the sphere alone. The camera's tests use whichever is tighter (Daydream DH-2117). An impostor keeps the sphere:
+    /// it may picture more than this batch's own part.
+    var halfX: Float = 0, halfY: Float = 0, halfZ: Float = 0
 
-    public init(center: SIMD3<Float>, radius: Float, scale: Float) {
+    public init(center: SIMD3<Float>, radius: Float, scale: Float, halfExtents h: SIMD3<Float> = .zero) {
         sphere = SIMD4(center, radius); self.scale = scale
+        halfX = h.x; halfY = h.y; halfZ = h.z
+    }
+
+    /// Half the box the camera's tests use for this instance in a rung's bucket, or in the impostor's.
+    public func testedHalf(impostor: Bool) -> SIMD3<Float> {
+        let r = SIMD3(repeating: sphere.w), h = SIMD3(halfX, halfY, halfZ)
+        return impostor || h.x <= 0 ? r : simd_min(h, r)
     }
 }
 
@@ -83,7 +93,7 @@ struct SignackGPUInstanceUniforms {
         instanceCount = UInt32(batch.instanceCount)
         instanceStride = UInt32(batch.instanceStride)
         isOrthographic = view.isOrthographic ? 1 : 0
-        cull = view.frustum == nil ? 0 : 1
+        cull = (view.frustum == nil ? 0 : 1) | (SignackGPUInstanceBatch.testsFittedBoxes ? 0 : 2)
         maxDistance = view.maxDistance
     }
 }
@@ -134,7 +144,11 @@ extension SignackGPUInstanceBatch {
         if impostor, 2 * r * px < v.impostorPixels { bucket = rungs.count } else {
             for k in 1..<max(1, rungs.count) where rungs[k].error * v.errorScale(k) * b.scale * px <= v.threshold { bucket = k }
         }
-        let on = v.frustum.map { f in f.planes.allSatisfy { simd_dot(SIMD3($0.x, $0.y, $0.z), c) + $0.w >= -r } } ?? true
+        let h = b.testedHalf(impostor: bucket >= rungs.count)
+        let on = v.frustum.map { f in f.planes.allSatisfy { p in
+            let n = SIMD3(p.x, p.y, p.z)
+            return simd_dot(n, c) + p.w >= -min(r, simd_dot(simd_abs(n), h))
+        } } ?? true
         return (bucket, on)
     }
 }

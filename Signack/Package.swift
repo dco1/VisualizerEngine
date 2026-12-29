@@ -65,7 +65,12 @@ let package = Package(
             name: "SignackGPU",
             dependencies: ["Signack"],
             resources: [.process("Shaders")],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+                // Optimise in Debug too: this runs EVERY FRAME (the batches' uploads, and the per-tree pick a host mirrors).
+                // Left out until Daydream DH-2118, where that pick alone was half of a live frame's processor time.
+                .unsafeFlags(["-O"], .when(configuration: .debug)),
+            ]
         ),
         // S6 — the scatter RULE layer. Depends on nothing (not even `Signack`): a planting is
         // points, and points need no geometry system. Same `-O` reason as the CPU target.

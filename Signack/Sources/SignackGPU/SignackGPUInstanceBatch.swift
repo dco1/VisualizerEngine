@@ -58,6 +58,8 @@ public final class SignackGPUInstanceBatch: @unchecked Sendable {
     let instView: MTLBuffer
 
     public static let maxBuckets = 8
+    /// Off = the camera's tests use each instance's sphere alone (A/B lever, Daydream DH-2117).
+    public nonisolated(unsafe) static var testsFittedBoxes = true
 
     public init?(device: MTLDevice, rungs: SignackRungs, impostorIndexCount: Int, impostorIndexStart: Int = 0,
                  emptyImpostor: Bool = false,
