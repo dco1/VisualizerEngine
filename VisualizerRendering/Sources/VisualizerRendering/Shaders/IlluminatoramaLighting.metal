@@ -1193,6 +1193,28 @@ static inline float3 evalAreaLight(AreaLight al, float3 worldPos, float3 N, floa
     return float3((diffuse + spec) * lightColor * window);
 }
 
+/// DH-2099 — the sky a surface facing `N` gets through the windows of its own room, per unit albedo and on the irradiance
+/// cube's scale: for each opening, how much of it the surface sees times the mean sky and ground that opening looks out on,
+/// through its pane. What stands behind a curtain is this, not the open sky: all of it over the glass, next to none over the
+/// wall beside it. (Not `AreaLight.color`: a window's carries a stand-in for the room's own bounce, several times its sky.)
+static float3 windowSkyOnFace(const device AreaLight* areaLights, uint count, uint fragLayer, float3 worldPos, float3 N,
+                              texturecube<half> irradianceCube) {
+    constexpr sampler s(filter::linear, mip_filter::linear);
+    float3 sum = float3(0.0);
+    for (uint i = 0; i < count; ++i) {
+        AreaLight al = areaLights[i];
+        if (al.isAperture <= 0.5 || (al.layerMask & fragLayer) == 0u) continue;
+        float3 inward = cross(al.ex, al.ey);
+        if (dot(inward, worldPos - al.center) <= 0.0) continue;
+        float ff = ltcPolygonForm(N, al.center - al.ex - al.ey - worldPos, al.center - al.ex + al.ey - worldPos,
+                                  al.center + al.ex + al.ey - worldPos, al.center + al.ex - al.ey - worldPos, false);
+        if (ff <= 0.0) continue;
+        sum += float3(irradianceCube.sample(s, -normalize(inward)).rgb)
+             * (min(ff / kAreaLightFormScale, 1.0) * (1.0 - saturate(al.apertureOpacity)));
+    }
+    return sum;
+}
+
 // Pull a fill colour toward its own luminance, ramped IN by how saturated it
 // already is, scaled by `amount` (0 = no-op). Used to tame the monochromatic
 // colour of indirect fill from a saturated environment (Phase 4.32).
@@ -2540,8 +2562,8 @@ kernel void illumi_lighting(
     // carries it in `material.r` (kExtendedGBuffer). Incident on the far face: the sun when it is
     // behind the sheet, through the same cascade visibility (a panel's underside sits in its own
     // top face's shadow, so this is mostly the SKY's job), plus the sky's hemispherical irradiance
-    // from the back side — the same convolved cube the diffuse IBL reads, sampled with −N, with
-    // the same interior dimming. Energy: never more than arrives (albedo ≤ 1, t ≤ 1). Only the
+    // from the back side — the same convolved cube the diffuse IBL reads, sampled with −N. Indoors, the
+    // light of the room's own windows instead (`windowSkyOnFace`). Energy: never more than arrives (albedo ≤ 1, t ≤ 1). Only the
     // ordinary-opaque class (the leaf, plush and shade classes have their own thin-sheet terms).
     // DH-1302 — the same term from the material-layer record on EVERY lane (live and still), tinted by
     // the material's own transmission colour (the albedo when none): `max` with the photo lane's
@@ -2573,7 +2595,9 @@ kernel void illumi_lighting(
             }
             float3 incident = frame.directionalLightColor * back * backVis;
             float3 skyBack = float3(0.0);
-            if (kLightingIBLEnabled) {
+            if (interiorFrag) {   // DH-2099 — indoors the far face sees its room's windows, not the whole sky
+                if (kLightingIBLEnabled) skyBack = windowSkyOnFace(areaLights, frame.areaLightCount, fragLayer, worldPos, -N, irradianceCube) * frame.iblIntensity;
+            } else if (kLightingIBLEnabled) {
                 constexpr sampler ttSampler(filter::linear, mip_filter::linear);
                 skyBack = float3(irradianceCube.sample(ttSampler, -N).rgb) * frame.iblIntensity * interiorIBLK;
             }
