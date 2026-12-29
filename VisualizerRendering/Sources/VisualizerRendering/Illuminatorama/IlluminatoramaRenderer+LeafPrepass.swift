@@ -18,6 +18,9 @@ extension IlluminatoramaRenderer {
         return String(cString: v) != "0"
     }()
 
+    /// Bench lever: leaves drawn once although the prepass is on, whatever +LeafPassChoice says.
+    nonisolated(unsafe) public static var leafPrepassSkippedKinds: Set<MeshKind> = []
+
     /// Daydream DH-2014 — a prepassed leaf whose mesh is `plainSurface` runs the slim fragment. Env
     /// `ILLUMINATORAMA_PLAIN_LEAVES=0` turns it off.
     nonisolated(unsafe) public static var plainLeavesEnabled =

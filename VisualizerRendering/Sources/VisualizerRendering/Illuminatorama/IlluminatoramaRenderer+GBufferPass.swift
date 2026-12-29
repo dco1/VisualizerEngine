@@ -111,6 +111,7 @@ extension IlluminatoramaRenderer {
         let (visDraws, deferred) = collectVisBufferDraws(extended: extended, cullClip: cullClip)
         let soft = encodeSoftRaster(cb, visDraws, extended: extended)
 
+        beginLeafPassCounts(pass)   // DH-2116
         guard let enc = timedRenderEncoder(cb, pass, "gbuffer") else { return }
         enc.label = "Illuminatorama.gbuffer"
         enc.setRenderPipelineState(basePipe)
@@ -186,6 +187,8 @@ extension IlluminatoramaRenderer {
         // DH-1989 — the leaf depth prepass: every cutout group this loop will draw with the cutout pipeline, drawn
         // first with the cutout test alone, so the material below runs for the winning layer only.
         var leafPrepassed = false
+        let onceDrawnLeaves = KindProbe(Self.leafPrepassSkippedKinds.union(gbs.leafPassChoice.once))   // DH-2116
+        var leafOnceBound = false
         func encodeLeafPrepass() {
         if Self.leafDepthPrepassEnabled, leafCutoutEnabled, leafCutoutGBufferPipeline(extended: extended) != nil,
            let pre = leafPrepassPipeline(extended: extended), leafPrepassEqualDepthState() != nil {
@@ -198,11 +201,13 @@ extension IlluminatoramaRenderer {
                 if !prevPosKinds.isEmpty, prevPosKinds.contains(group.kind, hash: kindHash) { continue }
                 if !cameraHiddenKinds.isEmpty, cameraHiddenKinds.contains(group.kind) { continue }
                 if let cullClip, gi < gbs.meshGroupCullBounds.count, cullClip.excludes(gbs.meshGroupCullBounds[gi]) { continue }
+                if !onceDrawnLeaves.isEmpty, onceDrawnLeaves.contains(group.kind, hash: kindHash) { continue }
                 if !leafPrepassed { enc.setRenderPipelineState(pre); leafPrepassed = true }
                 let want: MTLCullMode = mesh.doubleSided ? .none : .back
                 if cull != want { cull = want; enc.setCullMode(want) }
                 enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
                 enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
+                countLeaves(enc, pass, group.kind, mesh, instances: group.count)
                 let off = instStride * group.start
                 for run in visibleInstanceRuns(group, mesh, cullClip) ?? [(0, group.count)] {
                     let runOff = off + instStride * run.first
@@ -213,6 +218,7 @@ extension IlluminatoramaRenderer {
                     enc.drawMesh(mesh, instanceCount: run.count, withSoft: !vbs.soft.dropForTest)
                 }
             }
+            endLeafCount(enc, pass)
             if leafPrepassed {   // back to the state the material loop believes is bound
                 enc.setRenderPipelineState(basePipe)
                 prevVertsBound = false; interiorBound = false; cutoutBound = false; octaBound = false
@@ -220,7 +226,7 @@ extension IlluminatoramaRenderer {
             }
         }
         }
-        var leafEqualBound = false
+        var leafDepthBound = 0   // 0 the pass's own, 1 a prepassed leaf, 2 a leaf drawn once beside prepassed ones
         let plainLeaves = leafPrepassPlain(extended: extended)   // DH-2014
         var plainLeafBound = false
         // DH-1989 — SOLID geometry first, then cutout leaves, then stand-in cards. A fragment that may discard
@@ -288,9 +294,11 @@ extension IlluminatoramaRenderer {
             } else if mesh.leafCutout, leafCutoutEnabled, let cp = leafCutoutGBufferPipeline(extended: extended) {
                 // DH-1989 — a prepassed leaf already owns its pixel's depth: it draws with the ORDINARY fragment (no
                 // discard, so the tile can defer it) under `equal`, and exactly the winning layer runs the material.
-                let slim = leafPrepassed && plainLeaves != nil && mesh.plainSurface && gbs.surfaceVariants.tags(of: mesh)?.isEmpty == true ? plainLeaves : nil
-                if !cutoutBound || octaBound || plainLeafBound != (slim != nil) {
-                    enc.setRenderPipelineState(slim ?? (leafPrepassed ? basePipe : cp))   // DH-1487
+                let once = !leafPrepassed || (!onceDrawnLeaves.isEmpty && onceDrawnLeaves.contains(group.kind, hash: kindHash))
+                let slim = !once && plainLeaves != nil && mesh.plainSurface && gbs.surfaceVariants.tags(of: mesh)?.isEmpty == true ? plainLeaves : nil
+                if !cutoutBound || octaBound || plainLeafBound != (slim != nil) || leafOnceBound != once {
+                    enc.setRenderPipelineState(slim ?? (once ? cp : basePipe))   // DH-1487
+                    leafOnceBound = once
                     plainLeafBound = slim != nil
                 }
                 cutoutBound = true
@@ -310,10 +318,10 @@ extension IlluminatoramaRenderer {
                 }
             }
             // DH-1989 — a prepassed leaf group already owns its depth: test `equal` so only the winning layer shades.
-            let wantEqual = leafPrepassed && cutoutBound
-            if wantEqual != leafEqualBound {
-                leafEqualBound = wantEqual
-                enc.setDepthStencilState(wantEqual ? leafPrepassEqualDepthState() : gbs.depthState)
+            let leafDepth = !cutoutBound || prevPos != nil ? 0 : (!leafOnceBound ? 1 : (onceDrawnLeaves.isEmpty ? 0 : 2))
+            if leafDepth != leafDepthBound {
+                leafDepthBound = leafDepth
+                enc.setDepthStencilState(leafDepth == 1 ? leafPrepassEqualDepthState() : leafDepth == 2 ? leafOnceDepthState() : gbs.depthState)
             }
             enc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBuffer(frameUniformBuffer, offset: 0, index: 1)
@@ -323,6 +331,9 @@ extension IlluminatoramaRenderer {
             // Per-instance culling (+InstanceCull): the runs of this group the camera can see, each
             // drawn with the ring bound at its first record; nil = the whole group in one draw.
             let runs = visibleInstanceRuns(group, mesh, cullClip) ?? [(0, group.count)]
+            let counting = cutoutBound && leafOnceBound
+            if counting { countLeaves(enc, pass, group.kind, mesh, instances: group.count) }
+            defer { if counting { endLeafCount(enc, pass) } }
             for run in runs {
                 let runOff = off + instStride * run.first
                 let inst = mesh.instanceBinding(ring: currentInstanceBuffer, groupOffset: runOff)
@@ -352,7 +363,7 @@ extension IlluminatoramaRenderer {
         // analytic depth + analytic motion vectors. The param buffer is bound at
         // the same per-group offset as the instance buffer (grouped-order aligned).
         }   // phase
-        if leafEqualBound { enc.setDepthStencilState(gbs.depthState) }
+        if leafDepthBound != 0 { enc.setDepthStencilState(gbs.depthState) }
         if substrateBiased { substrateBiased = false; enc.setDepthBias(0, slopeScale: 0, clamp: 0) }
 
         if let sqPipe = gbs.superquadricImpostorPipeline, !gbs.impostorMeshKinds.isEmpty {

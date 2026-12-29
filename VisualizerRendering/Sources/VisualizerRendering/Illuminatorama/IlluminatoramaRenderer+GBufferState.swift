@@ -43,6 +43,7 @@ final class GBufferState {
     var passTimer: IlluminatoramaPassTimer!
 
     let inFlightSemaphore = DispatchSemaphore(value: IlluminatoramaRenderer.maxFramesInFlight)
+    var leafPassChoice = IlluminatoramaRenderer.LeafPassChoice()   // DH-2116
     var frameOrder = IlluminatoramaRenderer.FrameOrder()   // DH-2034
 
     let swapProbePath = ProcessInfo.processInfo.environment["VIZ_ILLUMI_SWAP_PATH"]
