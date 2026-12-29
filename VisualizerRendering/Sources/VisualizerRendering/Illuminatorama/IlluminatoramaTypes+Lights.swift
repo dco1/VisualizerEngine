@@ -92,6 +92,8 @@ public struct IlluminatoramaAreaLight {
     /// (its fitted `color` only weights the choice between apertures) and takes over its diffuse
     /// share from the deferred pass; an emitter (a light strip, a skylight lens) stays an emitter.
     /// Was `_pad2` — same 4 bytes. Default 0 ⇒ every existing caller is an emitter, unchanged.
+    /// `-1` (Daydream DH-2110): a light standing in for the sky behind a hole that is really there (a glazed skylight). The
+    /// deferred pass treats it as an emitter; a traced path walks out through the hole instead, so it lights no path vertex.
     public var isAperture: Float = 0
     /// **Room-only receivers** for a rect (Daydream DH-1836) — the point light's `roomOnly` (DH-1616),
     /// on every lane that reads area lights (deferred, GI secondary hits, path vertices). 1 ⇒ the rect

@@ -424,6 +424,10 @@ final class RTKnobs {
     /// Daydream DH-2041 — a path on the path-traced lane is dimmed by each window pane it crosses (`apertureOpacity` of the
     /// frame's aperture area lights). Off: it walks out through a window as through an open hole.
     var rtPathPanesDim: Bool = false
+    /// Daydream DH-2110 — a path vertex is lit by the frame's area EMITTERS (light strips, skylight lenses, a closed
+    /// curtain's glow). Off, their light stops at the first surface it lands on: none of it bounces. The windows
+    /// (`isAperture`) are not part of this: aiming at those is `secondaryAreaLightsEnabled`.
+    var rtPathEmitters: Bool = false
     /// Daydream DH-1961 — the traced reflection replaces the layered COAT's environment lobe as well as the base's
     /// (`kPathFlagCoatTraced` + `kFrameFlagCoatTraced`). Off, the coat keeps the prefiltered OUTDOOR sky, which in a
     /// closed lamp-lit room is far brighter than the room it should reflect. Off by default so other hosts' look is unchanged.

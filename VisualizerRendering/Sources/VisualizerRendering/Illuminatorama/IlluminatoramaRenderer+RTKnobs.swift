@@ -85,6 +85,8 @@ extension IlluminatoramaRenderer {
     public var rtReflectionCacheReadsSharpLobes: Bool { get { kRT.rtReflectionCacheReadsSharpLobes } set { kRT.rtReflectionCacheReadsSharpLobes = newValue } _modify { yield &kRT.rtReflectionCacheReadsSharpLobes } }
     /// Daydream DH-2041 — see `IlluminatoramaRTKnobs.rtPathPanesDim`.
     public var rtPathPanesDim: Bool { get { kRT.rtPathPanesDim } set { kRT.rtPathPanesDim = newValue } }
+    /// Daydream DH-2110 — see `IlluminatoramaRTKnobs.rtPathEmitters`.
+    public var rtPathEmitters: Bool { get { kRT.rtPathEmitters } set { kRT.rtPathEmitters = newValue } }
     /// Daydream DH-1953 — see `IlluminatoramaRTKnobs.rtMetalNoDiffuseGI`.
     public var rtMetalNoDiffuseGI: Bool { get { kRT.rtMetalNoDiffuseGI } set { kRT.rtMetalNoDiffuseGI = newValue } _modify { yield &kRT.rtMetalNoDiffuseGI } }
     /// Daydream DH-1961 — see `IlluminatoramaRTKnobs.rtCoatTracedReflection`.

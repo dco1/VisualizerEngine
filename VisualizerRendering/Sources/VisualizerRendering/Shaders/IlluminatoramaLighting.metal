@@ -2592,6 +2592,8 @@ kernel void illumi_lighting(
                                             gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h), 0u, nullptr }, sunSharp);
                 }
                 backVis *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
+                if ((frameFlags & kFrameFlagSunThroughPanes) != 0u && backVis > 0.0)   // DH-2110 — a curtain's sun came through the glass
+                    backVis *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos - N * 2e-3, Ld);
             }
             float3 incident = frame.directionalLightColor * back * backVis;
             float3 skyBack = float3(0.0);

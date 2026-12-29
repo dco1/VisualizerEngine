@@ -994,7 +994,7 @@ static inline float3 pathSpotContribution(RTSpotLight sl, float3 P, float3 N, ui
 /// An area EMITTER's (not an aperture's) unshadowed term — `secondaryAreaLightFill`'s per-light
 /// body before its visibility rays, including its `kSecondaryAreaSkip` cut.
 static inline float3 pathEmitterContribution(RTAreaLight al, float3 P, float3 N, uint layerBits) {
-    if (al.isAperture > 0.5 || (al.layerMask & layerBits) == 0u) return float3(0.0);
+    if (abs(al.isAperture) > 0.5 || (al.layerMask & layerBits) == 0u) return float3(0.0);   // −1: a skylight, whose sky the path finds itself
     if (al.roomOnly > 0.5 && layerBits == 0xFFFFFFFFu) return float3(0.0);   // DH-1836 — room fragments only
     float3 nL = cross(al.ex, al.ey);
     float  nLlen = length(nL);
@@ -1327,6 +1327,7 @@ static inline float3 pathSkyOrOutdoor(thread Isect& isect, instance_acceleration
 // which random-number stream the outdoor hit shading draws from.
 struct PathCtx {
     uint portalCount;
+    uint emitterCount;      // Daydream DH-2110 — `pathEmitterCount`
     bool rcWrite, rcRead; float rcCell;
     SecondaryShadeParams pFull, pOut, pVert;
     float  tMin; float3 Ld;
@@ -1336,9 +1337,17 @@ struct PathCtx {
     float  glossyMinR, lampMinAlpha, sunOmega, sunChord;
 };
 
+/// Daydream DH-2110 — how many area lights a path vertex looks through for EMITTERS (a light strip, a skylight's lens, a
+/// closed curtain's glow; an aperture among them weighs nothing). Its own count (`rtPathEmitters`, on `interiorIrrDown.w`),
+/// so their light bounces without every vertex also aiming at the windows, which is what `portalCount` buys.
+static inline uint pathEmitterCount(constant RTInstUniforms& u) {
+    return uint(max(0.0, max(u.interiorRoomGainMeta.y, u.interiorIrrDown.w)));
+}
+
 static inline PathCtx pathCtx(constant RTInstUniforms& u, SecondaryShadeParams pFull) {
     PathCtx c;
     c.portalCount = uint(max(0.0, u.interiorRoomGainMeta.y));
+    c.emitterCount = pathEmitterCount(u);
     // DH-1344 — radiance cache: per recorded vertex, its cell, the throughput arriving at it (before its
     // albedo) and the radiance gathered before it, so its own suffix estimate can be written at the end.
     c.rcWrite = u.radCacheCell > 0.0; c.rcRead = u.radCacheCell < 0.0;
@@ -1533,8 +1542,8 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
             Lv += c.lampNear ? pathLampSum(P, N, layerBits, c.pVert, sec, c.nearLevers)
                              : secondaryLocalLightFill(P, N, layerBits, c.pVert, sec);
             // Area EMITTERS (light strips, skylight lenses) — the apertures are sampled below.
-            if (portalCount > 0u) {
-                SecondaryShadeParams pA = c.pVert; pA.areaLightCount = portalCount;
+            if (c.emitterCount > 0u) {
+                SecondaryShadeParams pA = c.pVert; pA.areaLightCount = c.emitterCount;
                 Lv += secondaryAreaLightFill(isect, accel, P, N, layerBits, pA, sec, seed, true);
             }
         } else {
@@ -1544,7 +1553,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                                     : c.lampNear ? pathLampSum(P, N, layerBits, c.pVert, sec, c.nearLevers)
                                                  : secondaryLocalLightFill(P, N, layerBits, c.pVert, sec);
             float3 cl = pathSampleLocalLights<Defer>(isect, accel, P, N, Pofs, layerBits, c.lampShadows, true,
-                                                     portalCount, c.pVert, sec, u, sampleIndex, lightSalt, gid, s.st.on, s.st,
+                                                     c.emitterCount, c.pVert, sec, u, sampleIndex, lightSalt, gid, s.st.on, s.st,
                                                      locReq);
             if (Defer && locReq.on) locC = cl; else Lv += cl;
         }
@@ -1962,7 +1971,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                                              const device RTPreHit* preHit,
                                              uint prim)   // DH-2076 — `pathPrimaryPack`
 {
-    uint portalCount = uint(max(0.0, u.interiorRoomGainMeta.y));
+    uint portalCount = uint(max(0.0, u.interiorRoomGainMeta.y)), emitterCount = pathEmitterCount(u);
     float3 Lenv = float3(0.0);
     if (kRTAOVEnabled) LenvOut = float3(0.0);
     // DH-1344 — radiance cache: per recorded vertex, its cell, the throughput arriving at it (before its
@@ -2077,8 +2086,8 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 Lv += lampNear ? pathLampSum(P, N, layerBits, pVert, sec, nearLevers)
                                : secondaryLocalLightFill(P, N, layerBits, pVert, sec);
                 // Area EMITTERS (light strips, skylight lenses) — the apertures are sampled below.
-                if (portalCount > 0u) {
-                    SecondaryShadeParams pA = pVert; pA.areaLightCount = portalCount;
+                if (emitterCount > 0u) {
+                    SecondaryShadeParams pA = pVert; pA.areaLightCount = emitterCount;
                     Lv += secondaryAreaLightFill(isect, accel, P, N, layerBits, pA, sec, seed, true);
                 }
             } else {
@@ -2088,7 +2097,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                                       : lampNear ? pathLampSum(P, N, layerBits, pVert, sec, nearLevers)
                                                  : secondaryLocalLightFill(P, N, layerBits, pVert, sec);
                 Lv += pathSampleLocalLights<false>(isect, accel, P, N, Pofs, layerBits, lampShadows, true,
-                                            portalCount, pVert, sec, u, sampleIndex, lightSalt, gid, st.on, st, noReq);
+                                            emitterCount, pVert, sec, u, sampleIndex, lightSalt, gid, st.on, st, noReq);
             }
         }
 
