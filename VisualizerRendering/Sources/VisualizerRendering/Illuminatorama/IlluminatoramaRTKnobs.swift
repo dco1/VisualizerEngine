@@ -176,6 +176,10 @@ final class RTKnobs {
     var rtPathScreenNetsInCacheBuild: Bool = getenv("VIZ_ILLUMI_PATH_SCREEN_NETS_BUILD").map { String(cString: $0) != "0" } ?? true
     /// Paths per wavefront tile — the state is 376 B a path (+ 92 B of rays and records), so 262 144 ≈ 123 MB.
     var rtPathWavefrontTilePaths: Int = 262_144
+    /// DH-2125 — a path-traced (still) frame's lighting is encoded as this many bands of rows, each its own command
+    /// buffer, so no single job holds the GPU for seconds. 1 (the default) = one dispatch; a still whose frame the GPU
+    /// aborted goes on in `IlluminatoramaStillSession.pathBandsAfterFailure`. `VIZ_ILLUMI_PATH_BANDS`.
+    var rtPathFrameBands: Int = getenv("VIZ_ILLUMI_PATH_BANDS").flatMap { Int(String(cString: $0)) } ?? 1
     /// **Daydream DH-1588 — the sun cascades PROVE a GI / reflection hit's shadow; the TLAS answers the rest.**
     /// The one-bounce TLAS pass traces one hard sun shadow ray at every GI and reflection hit — on a
     /// software-RT GPU ~112 ms of a ~300 ms settled refine, nearly all of it the fixed cost of one

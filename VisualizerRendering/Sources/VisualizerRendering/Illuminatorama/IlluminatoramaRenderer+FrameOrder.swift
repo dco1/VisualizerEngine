@@ -35,3 +35,37 @@ extension IlluminatoramaRenderer {
         cb.addCompletedHandler { _ in if event.signaledValue < value { event.signaledValue = value } }
     }
 }
+
+// A FRAME IN SEVERAL COMMAND BUFFERS (Daydream DH-2125)
+// =====================================================
+extension IlluminatoramaRenderer {
+    /// End the frame's command buffer here and carry on in a new one. Nothing is committed yet: `commitFrame` sends all
+    /// the pieces in order once the whole frame is encoded, because passes further on still write buffers the GPU reads.
+    /// No encoder may be open.
+    func splitFrame(_ cb: inout MTLCommandBuffer) {
+        guard let next = commandQueue.makeFaultNamedCommandBuffer() else { return }
+        next.label = cb.label
+        // One at a time: a later piece may hold a pass that needs nothing from this one, would start beside it and then
+        // count as running until the whole frame is done. The handler signals too, for a piece the GPU aborted.
+        if gbs.framePartOrder.event == nil { gbs.framePartOrder.event = device.makeSharedEvent() }
+        if let event = gbs.framePartOrder.event {
+            gbs.framePartOrder.promised += 1
+            let value = gbs.framePartOrder.promised
+            cb.encodeSignalEvent(event, value: value)
+            cb.addCompletedHandler { _ in if event.signaledValue < value { event.signaledValue = value } }
+            next.encodeWaitForEvent(event, value: value)
+        }
+        gbs.frameParts.append(cb)
+        cb = next
+    }
+
+    /// GPU milliseconds of each command buffer of the last committed frame, in order (0 for one still running).
+    public var lastFrameJobMilliseconds: [Double] {
+        (gbs.lastFrameParts + [gbs.lastCommittedFrameCB].compactMap { $0 }).map { max(0, $0.gpuEndTime - $0.gpuStartTime) * 1000 }
+    }
+
+    /// Whether the GPU gave up on any piece of a finished frame. Pieces run in order, so they are done when `last` is.
+    nonisolated static func frameFailed(_ last: MTLCommandBuffer, parts: [MTLCommandBuffer]) -> Bool {
+        ([last] + parts).contains { $0.status == .error || $0.error != nil }
+    }
+}

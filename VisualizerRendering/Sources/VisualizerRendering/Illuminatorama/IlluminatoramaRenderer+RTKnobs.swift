@@ -31,6 +31,7 @@ extension IlluminatoramaRenderer {
     public var rtPathScreenNets: Bool { get { kRT.rtPathScreenNets } set { kRT.rtPathScreenNets = newValue } }   // DH-2119
     public var rtPathScreenNetsInCacheBuild: Bool { get { kRT.rtPathScreenNetsInCacheBuild } set { kRT.rtPathScreenNetsInCacheBuild = newValue } }
     public var rtPathWavefront: Bool { get { kRT.rtPathWavefront } set { kRT.rtPathWavefront = newValue } _modify { yield &kRT.rtPathWavefront } }
+    public var rtPathFrameBands: Int { get { kRT.rtPathFrameBands } set { kRT.rtPathFrameBands = newValue } _modify { yield &kRT.rtPathFrameBands } }
     public var rtPathWavefrontTilePaths: Int { get { kRT.rtPathWavefrontTilePaths } set { kRT.rtPathWavefrontTilePaths = newValue } _modify { yield &kRT.rtPathWavefrontTilePaths } }
     public var rtHitSunCascadeCull: Bool { get { kRT.rtHitSunCascadeCull } set { kRT.rtHitSunCascadeCull = newValue } _modify { yield &kRT.rtHitSunCascadeCull } }
     public var rtHitSunCascadeMargin: Float { get { kRT.rtHitSunCascadeMargin } set { kRT.rtHitSunCascadeMargin = newValue } _modify { yield &kRT.rtHitSunCascadeMargin } }

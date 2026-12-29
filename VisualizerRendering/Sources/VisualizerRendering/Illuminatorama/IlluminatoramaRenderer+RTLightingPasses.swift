@@ -9,7 +9,7 @@ extension IlluminatoramaRenderer {
 
     /// Instanced-RT lighting pass — traces the TLAS. Mirrors `encodeRTLightingPass`
     /// but with per-instance albedo/normal lookups. No-op unless a TLAS is live.
-    func encodeRTLightingTLASPass(_ cb: MTLCommandBuffer) {
+    func encodeRTLightingTLASPass(_ cb: inout MTLCommandBuffer) {
         guard rts.rtTLASActive, let basePipeline = rts.rtTLASPipeline, let tlas = rts.rtTLAS,
               let instData = rts.rtInstanceDataBuffer, let objN = rts.rtObjNormalBuffer else { return }
         // Curve primitives (#60 item 7): when the TLAS contains curve
@@ -288,7 +288,18 @@ extension IlluminatoramaRenderer {
                 if let t = traceFirst { pipeline = t.reader }
             }
         }
+        // DH-2125 — the path lane's frame is one to two seconds of GPU work, most of it here. In one piece the Mac
+        // cannot draw its own screen meanwhile, and macOS aborts the job when others are waiting; so the picture is lit
+        // in bands of rows, each its own command buffer. The live lane (and the AOV capture) stays one dispatch.
+        let group = threadgroupSize(for: pipeline, maxThreadsOverride: rtThreadgroupMax)
+        let groupRows = (height + group.height - 1) / group.height
+        let bands = pathOn && !aovs.aovActiveThisFrame ? max(1, min(rtPathFrameBands, groupRows)) : 1
+        for band in 0..<bands {
+        if bands > 1 { splitFrame(&cb) }
+        let firstRow = groupRows * band / bands, endRow = groupRows * (band + 1) / bands
         guard let enc = timedComputeEncoder(cb, "rtLightingTLAS") else { return }
+        var bandRow = UInt32(firstRow * group.height)
+        enc.setBytes(&bandRow, length: 4, index: 24)
         if let t = traceFirst { enc.setBuffer(t.hits, offset: 0, index: 29); enc.setBuffer(t.origins, offset: 0, index: 30) }
         if let w = wavefront { enc.setBuffer(w.pathL, offset: 0, index: 29); enc.setBuffer(w.origins, offset: 0, index: 30) }
         enc.setBuffer(rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, offset: 0, index: 21)
@@ -371,9 +382,11 @@ extension IlluminatoramaRenderer {
         // buffers (and the curve BLASes the pooled curve buffers) — all must be
         // resident for the intersector.
         rts.declareTraceResources(enc, curves: true)
-        dispatch(enc, pipeline: pipeline, width: width, height: height,
-                 maxThreadsOverride: rtThreadgroupMax)
+        enc.dispatchThreadgroups(MTLSize(width: (width + group.width - 1) / group.width, height: endRow - firstRow, depth: 1),
+                                 threadsPerThreadgroup: group)
         enc.endEncoding()
+        }
+        if bands > 1 { splitFrame(&cb) }
     }
 
     /// Hardware ray-traced sun lighting (soft shadows + 1-bounce GI) added into

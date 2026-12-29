@@ -164,7 +164,7 @@ extension IlluminatoramaRenderer {
         let writeIdx = acquireWriteTarget()
         pfx.tonemapWriteTarget = pfx.ldrPool[writeIdx]
 
-        guard let cb = commandQueue.makeFaultNamedCommandBuffer() else {
+        guard var cb = commandQueue.makeFaultNamedCommandBuffer() else {
             Self.log.error("makeCommandBuffer() returned nil")
             gbs.inFlightSemaphore.signal()  // release the slot acquired above
             return false
@@ -323,7 +323,7 @@ extension IlluminatoramaRenderer {
         // so the same chain reads it whichever one ran.
         rts.rcReadCell = 0; rts.pathLaneThisFrame = false   // DH-1837 — set by the path pass, read by the glass pass
         if rts.rtTLASActive && rtEnabled && rtOpaqueLightingEnabled {
-            encodeRTLightingTLASPass(cb)
+            encodeRTLightingTLASPass(&cb)
             encodeRTDiffuseDenoiseChain(cb)
             encodeRTSpecularDenoise(cb)   // DH-0539 — no-op unless the lever is on and the pass wrote `spec.raw`
         } else if !rts.rtTLASActive {
@@ -412,7 +412,7 @@ extension IlluminatoramaRenderer {
         // from a suspension instead of from `__psynch_cvwait` on the caller's thread.
         if blocking && !awaited {
             cb.waitUntilCompleted()
-            noteFrameOutcome(failed: cb.status == .error || cb.error != nil)   // DH-1291
+            noteFrameOutcome(failed: Self.frameFailed(cb, parts: gbs.lastFrameParts))   // DH-1291
             foldGPUShadowStats()   // DH-1684 — this frame's GPU cull census, before the caller reads it
             promoteCompletedBuffer()
         }

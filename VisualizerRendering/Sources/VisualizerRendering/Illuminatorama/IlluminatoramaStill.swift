@@ -126,6 +126,10 @@ public final class IlluminatoramaStillSession {
     /// DH-1291 — restarts taken after a failed frame, and the most a still may take before it settles for what it has.
     public private(set) var failedFrameRestarts = 0
     public static let maxFailedFrameRestarts = 3
+    /// DH-2125 — after a failed frame the still is lit in this many short GPU jobs instead of one of a second or two:
+    /// about a fifth slower, so only once the GPU has shown that somebody else needs it.
+    public static let pathBandsAfterFailure = 8
+    private let savedPathBands: Int
     private let t0 = DispatchTime.now().uptimeNanoseconds
     private var finished = false
 
@@ -155,6 +159,7 @@ public final class IlluminatoramaStillSession {
         savedSVGF = (IlluminatoramaSharedSettings.shared.svgfEnabled, renderer.svgfLevels)
         savedFilter = renderer.reconstructionFilter
         savedPathGI = renderer.rtPathTracedGI
+        savedPathBands = renderer.rtPathFrameBands
 
         if let s = o.outputSize, s.width != r.outputWidth || s.height != r.outputHeight {
             r.resize(width: s.width, height: s.height)
@@ -238,6 +243,7 @@ public final class IlluminatoramaStillSession {
     public func restartAfterFailedFrame() -> Bool {
         guard failedFrameRestarts < Self.maxFailedFrameRestarts else { return false }
         failedFrameRestarts += 1
+        r.rtPathFrameBands = max(r.rtPathFrameBands, Self.pathBandsAfterFailure)
         index = 0
         seeded = false
         r.resetAOAccumulation()
@@ -258,6 +264,7 @@ public final class IlluminatoramaStillSession {
         r.taaJitterPixels = savedJitter; r.taaHistoryBlend = savedBlend; r.ssaoTemporalBlend = savedAO
         r.autoExposureEnabled = savedExposure
         r.rtPathTracedGI = savedPathGI
+        r.rtPathFrameBands = savedPathBands
         r.rts.stillPathFrames = 0
         IlluminatoramaSharedSettings.shared.svgfEnabled = savedSVGF.shared
         r.svgfLevels = savedSVGF.levels

@@ -89,10 +89,14 @@ final class IlluminatoramaStillTests: XCTestCase {
         session.restartAccumulation()
         _ = session.next()
         XCTAssertTrue(r.rtPathTracedGI)
+        let bands = r.rtPathFrameBands
         _ = session.restartAfterFailedFrame()
+        XCTAssertEqual(r.rtPathFrameBands, IlluminatoramaStillSession.pathBandsAfterFailure,
+                       "after an aborted frame the still goes on in short GPU jobs (Daydream DH-2125)")
         _ = session.next()
         session.finish()   // mid warm-up: the dial still comes back
         XCTAssertTrue(r.rtPathTracedGI)
+        XCTAssertEqual(r.rtPathFrameBands, bands)
     }
 
     func testStillSettlesReadsBackAndRestoresTheRenderer() throws {

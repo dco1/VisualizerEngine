@@ -413,10 +413,8 @@ extension IlluminatoramaRenderer {
     /// DH-1977 — a cap for every dispatch that names none (`VIZ_ILLUMI_TG_MAX`, diagnostic; nil = the pipeline's own).
     nonisolated(unsafe) public static var defaultThreadgroupMax: Int? = getenv("VIZ_ILLUMI_TG_MAX").flatMap { Int(String(cString: $0)) }
 
-    func dispatch(_ enc: MTLComputeCommandEncoder,
-                          pipeline: MTLComputePipelineState,
-                          width: Int, height: Int,
-                          maxThreadsOverride: Int? = nil) {
+    /// The threadgroup `dispatch` runs `pipeline` in.
+    func threadgroupSize(for pipeline: MTLComputePipelineState, maxThreadsOverride: Int? = nil) -> MTLSize {
         let tgw = pipeline.threadExecutionWidth
         // Default = the full threadgroup (max occupancy by thread count). For
         // register-heavy kernels (RT) a SMALLER group can run faster — more
@@ -425,7 +423,15 @@ extension IlluminatoramaRenderer {
         let cap = pipeline.maxTotalThreadsPerThreadgroup
         let total = max(tgw, min(cap, maxThreadsOverride ?? Self.defaultThreadgroupMax ?? cap))
         let tgh = max(1, total / tgw)
-        let threadgroup = MTLSize(width: tgw, height: tgh, depth: 1)
+        return MTLSize(width: tgw, height: tgh, depth: 1)
+    }
+
+    func dispatch(_ enc: MTLComputeCommandEncoder,
+                          pipeline: MTLComputePipelineState,
+                          width: Int, height: Int,
+                          maxThreadsOverride: Int? = nil) {
+        let threadgroup = threadgroupSize(for: pipeline, maxThreadsOverride: maxThreadsOverride)
+        let tgw = threadgroup.width, tgh = threadgroup.height
         let groups = MTLSize(
             width:  (width  + tgw - 1) / tgw,
             height: (height + tgh - 1) / tgh,

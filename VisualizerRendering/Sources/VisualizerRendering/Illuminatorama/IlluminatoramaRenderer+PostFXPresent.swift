@@ -206,9 +206,11 @@ extension IlluminatoramaRenderer {
         // cannot decide to wait asynchronously after the fact.
         let completion: FrameCompletionSignal? = awaited ? FrameCompletionSignal() : nil
         gbs.pendingFrameCompletion = completion
+        let parts = gbs.frameParts   // DH-2125 — the earlier command buffers of a frame cut into several
+        gbs.lastFrameParts = parts; gbs.frameParts = []
         cb.addCompletedHandler { buf in
             meter.record(buf)
-            let gpuMs = (buf.gpuEndTime - buf.gpuStartTime) * 1000.0
+            let gpuMs = (buf.gpuEndTime - (parts.first?.gpuStartTime ?? buf.gpuStartTime)) * 1000.0
             pt.resolve(frameGpuMs: gpuMs)
             // Diagnostic (sandbox eats os_log): on a GPU fault, write the error +
             // status to a sidecar file so the headless harness can read WHY the
@@ -234,10 +236,11 @@ extension IlluminatoramaRenderer {
             // LAST, and after `markCompleted` above: an awaiter resumes into
             // `promoteCompletedBuffer()`, which can only find this frame once `writeIdx` is
             // published. Same ordering `waitUntilCompleted()` gives the blocking path.
-            completion?.signal(failed: buf.status == .error || buf.error != nil)   // DH-1291
+            completion?.signal(failed: Self.frameFailed(buf, parts: parts))   // DH-1291
         }
         gbs.lastCommittedFrameCB = cb
         promiseFrameEnd(cb)   // DH-2034
+        for p in parts { p.commit() }
         cb.commit()
     }
 }

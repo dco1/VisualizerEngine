@@ -409,6 +409,7 @@ constant bool kRTCurvesEnabled = is_function_constant_defined(kRTCurvesEnabledFC
 // the one it always was. Composes with `kRTCurvesEnabled` (four variants at most).
 constant bool kRTAOVEnabledFC [[function_constant(31)]];
 constant bool kRTAOVEnabled = is_function_constant_defined(kRTAOVEnabledFC) && kRTAOVEnabledFC;
+constant bool kRTBands = !kRTAOVEnabled;   // DH-2125 — a still's frame is lit in bands of rows (the AOV capture owns the slot)
 // Daydream DH-1879 — TRACE-FIRST. On an Apple7 GPU (no RT hardware) the intersector walks the BVH in
 // software, and how fast it walks is set by how many threads stay resident to hide its fetches. This
 // kernel's state compiles to 384 threads per threadgroup against 768–1024 for a lean trace, and a bench
@@ -2551,8 +2552,10 @@ kernel void illumi_rt_lighting_tlas(
     // …and how far every surface pixel's ray origin was snapped (`illumiSnapDistance`, DH-1890: 4 B a pixel,
     // not the point), so the snap probe runs once per pixel, in the lean kernel.
     const device float*                   preOrigin   [[buffer(30), function_constant(kRTPreOrigin)]],
-    uint2 gid [[thread_position_in_grid]])
+    constant uint&                        bandRow     [[buffer(24), function_constant(kRTBands)]],   // DH-2125
+    uint2 bandGid [[thread_position_in_grid]])
 {
+    const uint2 gid = kRTBands ? uint2(bandGid.x, bandGid.y + bandRow) : bandGid;
     if (u.abortRequested != 0u) return;
     if (gid.x >= u.width || gid.y >= u.height) return;
     float depth = gDepth.read(gid).r;

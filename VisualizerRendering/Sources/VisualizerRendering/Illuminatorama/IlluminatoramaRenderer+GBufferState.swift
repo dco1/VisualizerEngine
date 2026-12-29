@@ -145,6 +145,9 @@ final class GBufferState {
     /// `texelCard`, `cardRect`, `cardRequested`) wait on it first — see
     /// `awaitInFlightFrameBeforeCPUCacheWrite`.
     var lastCommittedFrameCB: MTLCommandBuffer?
+    /// DH-2125 — the finished pieces of the frame being encoded (`splitFrame`), and those of the last one committed.
+    var frameParts: [MTLCommandBuffer] = [], lastFrameParts: [MTLCommandBuffer] = []
+    var framePartOrder = IlluminatoramaRenderer.FrameOrder()
 
     /// **The awaited-frame handshake** — armed by `renderAwaited()`, consumed by
     /// `awaitCommittedFrame()`. See `renderAwaited()` for why a second completion path
