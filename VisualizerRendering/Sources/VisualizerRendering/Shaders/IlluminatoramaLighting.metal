@@ -2040,7 +2040,8 @@ kernel void illumi_lighting(
     // The cumulus deck between this point and the sun (DH-1462) — folded into the SAME visibility, so
     // every sun-driven term below dims together under a cloud.
     if (!kLightingSunPass && !sunBehind) visibility *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
-    if ((frameFlags & kFrameFlagSunThroughPanes) != 0u && visibility > 0.0)   // DH-2068
+    // DH-2068. Lit from sun maps (a live frame) only what stands in a room asks (DH-2115): on a street every sunlit leaf asked every window. With the sun in a pass of its own that pass asks; and the locals pass, which never reads the sun, must not carry this code: it cost 0.3 ms at 4K there.
+    if ((frameFlags & kFrameFlagSunThroughPanes) != 0u && !kLightingSunPass && !kLightingSplitLocals && visibility > 0.0 && (kLightingRTSunShadow || fragLayer != 0xFFFFFFFFu))
         visibility *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos + N * 2e-3, Ld);
     // Terms kept separate so the per-term split-render (frame.debugTerm) can
     // isolate any one of them; the normal path just sums them at the end.
@@ -2593,7 +2594,7 @@ kernel void illumi_lighting(
                                             gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h), 0u, nullptr }, sunSharp);
                 }
                 backVis *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
-                if ((frameFlags & kFrameFlagSunThroughPanes) != 0u && backVis > 0.0)   // DH-2110 — a curtain's sun came through the glass
+                if (kLightingRTSunShadow && (frameFlags & kFrameFlagSunThroughPanes) != 0u && backVis > 0.0)   // DH-2110 — a curtain's sun came through the glass (an export's: live, DH-2113's cloth was matched without, and the code slows every pixel)
                     backVis *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos - N * 2e-3, Ld);
             }
             float3 incident = frame.directionalLightColor * back * backVis;
@@ -3369,9 +3370,11 @@ kernel void illumi_lighting(
 kernel void illumi_sun_light(
     texture2d<half,  access::read>          gNormalRgh      [[texture(1)]],
     depth2d<float,   access::read>          gDepth          [[texture(3)]],
+    texture2d<uint,  access::read>          gLayer          [[texture(18)]],
     depth2d_array<float, access::sample>    shadowMap       [[texture(9)]],
     texture2d<float, access::write>         out             [[texture(30)]],
     constant FrameUniforms&                 frame           [[buffer(0)]],
+    const device AreaLight*                 areaLights      [[buffer(4)]],
     const device float*                     cloudShadow     [[buffer(11)]],
     const device float*                     farthest        [[buffer(17)]],   // DH-2024
     constant uint&                          farCells        [[buffer(18)]],
@@ -3411,6 +3414,9 @@ kernel void illumi_sun_light(
             lit *= saturate(1.0 - frame.contactShadowStrength * occ);
         }
         if (lit > 0.0) lit *= illumiCloudSunTransmittance(cloudShadow, worldPos, Ld);
+        // DH-2115 — less what the glass keeps, for what stands in a room.
+        if (lit > 0.0 && (frame.frameFlags & kFrameFlagSunThroughPanes) != 0u && gLayer.read(gid).r != 0xFFFFFFFFu)
+            lit *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos + N * 2e-3, Ld);
     }
     out.write(float4(lit, sharp, 0.0, 0.0), gid);
 }
