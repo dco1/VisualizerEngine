@@ -206,7 +206,7 @@ struct RTInstUniforms {
     // DH-1326 — log2 of a cache BUILD frame's tile stride. Was `pathFlags` bits 20–21, but DH-1961 took bit 21 for
     // `kPathFlagDiffSkyLeftOut`: every export's build read a stride of 4 and filled its cache from a quarter of the paths.
     uint  cacheBuildStrideLog;
-    uint  leafFacesViewer;   // DH-2050 — 1 ⇒ a leaf shades with the face the viewer sees
+    uint  leafFacesViewer;   // DH-2050 — bits: 1 a leaf shades with the face the viewer sees · 2 its traced reflection brings the sky · 4 its N·V is held to the blades' own · 8 widest gloss (as 1 alone)
     float reflNoiseTarget;   // DH-2072 — > 0 ⇒ noisy blocks trace up to `kReflAdaptiveMaxRays` reflection rays
     uint  pathPrimaryLobe;   // DH-2076 — 1 ⇒ a rough matte primary weighs each path by its own direction (`pathPrimaryEON`)
     uint  thinFarTraced;     // DH-2110 — 1 ⇒ a thin sheet's far face is traced as well (`thinSheetFarTraced`)
@@ -2582,7 +2582,7 @@ kernel void illumi_rt_lighting_tlas(
     // pass had no such floor and shipped visible edge jitter because of it. Lower this
     // and read `secondaryConeVisible` in IlluminatoramaSecondary.h first.
     float roughness = max(0.045, float(nrH.b));
-    if (u.leafFacesViewer == 1u) roughness = leafGlossRoughness(roughness, float(nrH.a));   // DH-2050
+    if (u.leafFacesViewer == 1u || (u.leafFacesViewer & 8u) != 0u) roughness = leafGlossRoughness(roughness, float(nrH.a));   // DH-2050
     float3 albedo = float3(amH.rgb);
     // DH-1301 — `albedoMetallic.a`: metalness, or (negative) a pure dielectric's diffuse roughness.
     float  metallicRT = illumiUnpackMetallic(amH.a);
@@ -2591,6 +2591,9 @@ kernel void illumi_rt_lighting_tlas(
     // DH-1014 — the layered weights (diffuse: × albedo × incoming; reflection: × radiance).
     float3 Vrt = normalize(u.cameraWorldPos - P);
     float  NdotVrt = saturate(dot(N, Vrt));
+    // DH-2128 — a tree leaf's normal is its clump's, so round a crown's edge whole sprays read as seen edge-on and mirrored
+    // the sky like frost. The blades themselves are spread about it: their reflectance is that of the average blade.
+    if ((u.leafFacesViewer & 4u) != 0u && float(nrH.a) > kLeafPhysicalTagMin && float(nrH.a) < 0.5) NdotVrt = max(NdotVrt, 0.5);
     // DH-1300 — the primary's layer parameters, by the same G-buffer slot the deferred pass reads.
     bool layeredSpecRT = (u.pathFlags & kPathFlagLayeredSpecular) != 0u;
     bool layeredCoatRT = (u.pathFlags & kPathFlagLayeredCoat) != 0u;   // DH-1309

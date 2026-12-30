@@ -117,9 +117,10 @@ extension IlluminatoramaRenderer {
     /// Daydream DH-2050 — a leaf shades with the face the viewer sees. The export's path lane by default; the live view
     /// waits on a taste call (it reads softer and paler). `VIZ_LEAF_FACES_VIEWER=1` everywhere, `=0` nowhere.
     var leafFacesViewerThisFrame: Bool { Self.leafFacesViewerLever ?? leafFarFaceTracedThisFrame }
-    /// DH-2091 — a leaf's traced reflection brings the whole sky it sees, at the blade's own gloss. For leaves lit by
-    /// their own plane; on a clump's leaned normal it frosts the crown (DH-2050).
-    static let leafSkyTraced = getenv("VIZ_LEAF_SKY").map { String(cString: $0) == "1" } ?? false
+    /// DH-2128 — a leaf's traced reflection brings the sky it sees, wide, with the reflectance of a blade seen at an average
+    /// angle: shaded hedges and crowns match Cycles' greyer green. `VIZ_LEAF_SKY=0` none · `1` at the blade's own gloss
+    /// and its raw angle (DH-2091; frosts a crown lit by its clumps' leaned normals) · `2` its own gloss, average angle.
+    static let leafSkyBits: UInt32 = getenv("VIZ_LEAF_SKY").map { ["0": 1, "1": 3, "2": 7][String(cString: $0)] ?? 15 } ?? 15
     static let leafFacesViewerLever = getenv("VIZ_LEAF_FACES_VIEWER").map { String(cString: $0) != "0" }
     static let leafFarFaceLever = getenv("VIZ_LEAF_FAR_TRACED").map { String(cString: $0) != "0" } ?? true
     /// DH-1326 instrument: force the cache build's tile stride (4 is what every export ran at while DH-1961's flag

@@ -119,7 +119,7 @@ extension IlluminatoramaRenderer {
         if u.radCacheCell > 0 { u.giRays = min(u.giRays, UInt32(max(1, rtPathRadianceCacheBuildRays))) }
         u.leafFarRatio = pathOn && leafFarFaceTracedThisFrame ? leafTransmittanceRatio : 0   // DH-2049
         u.thinFarTraced = pathOn && thinFarFaceTracedThisFrame ? 1 : 0   // DH-2110
-        u.leafFacesViewer = leafFacesViewerThisFrame ? (Self.leafSkyTraced ? 3 : 1) : 0   // DH-2050
+        u.leafFacesViewer = leafFacesViewerThisFrame ? Self.leafSkyBits : 0   // DH-2050
         u.pathPrimaryLobe = rtPathPrimaryRoughLobe ? 1 : 0     // DH-2076
         // DH-1326 — log2 of the build frame's tile stride (0 ⇒ every pixel).
         if u.radCacheCell > 0 {
