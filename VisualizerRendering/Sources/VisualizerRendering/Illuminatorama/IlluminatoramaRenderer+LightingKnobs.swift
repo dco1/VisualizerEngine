@@ -20,6 +20,7 @@ extension IlluminatoramaRenderer {
     public var ambientColor: SIMD3<Float> { get { kLighting.ambientColor } set { kLighting.ambientColor = newValue } _modify { yield &kLighting.ambientColor } }
     public var leafTransmission: Float { get { kLighting.leafTransmission } set { kLighting.leafTransmission = newValue } _modify { yield &kLighting.leafTransmission } }
     public var leafTransmittanceRatio: Float { get { kLighting.leafTransmittanceRatio } set { kLighting.leafTransmittanceRatio = newValue } _modify { yield &kLighting.leafTransmittanceRatio } }
+    public var leafCrowns: [IlluminatoramaLeafCrown] { get { kLighting.leafCrowns } set { kLighting.leafCrowns = newValue } _modify { yield &kLighting.leafCrowns } }
     public var plushSheen: Float { get { kLighting.plushSheen } set { kLighting.plushSheen = newValue } _modify { yield &kLighting.plushSheen } }
     public var plushTransmission: Float { get { kLighting.plushTransmission } set { kLighting.plushTransmission = newValue } _modify { yield &kLighting.plushTransmission } }
     public var shadeTransmission: Float { get { kLighting.shadeTransmission } set { kLighting.shadeTransmission = newValue } _modify { yield &kLighting.shadeTransmission } }

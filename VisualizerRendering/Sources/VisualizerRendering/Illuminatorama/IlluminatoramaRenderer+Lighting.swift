@@ -243,6 +243,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(interiorApertureBuffer, offset: 0, index: 7)
         // Daydream DH-1699 — each room's own bands (`interiorRoomBands`); always bound, its enable word 0 when unset.
         enc.setBuffer(lts.interiorRoomBandRing[lts.frameRingIndex], offset: 0, index: 13)
+        bindLeafCrowns(enc)   // DH-2134 — buffer 20 (the tile lists and the sun pass reuse 17-19)
         bindLiveGI(enc)   // DH-1567 — buffers 14, 15 (a dead stand-in when off)
         // S4.1 — the TLAS for ray-traced soft sun shadows. Bound exactly when the
         // pipeline bit is set (the accel argument only exists in that variant; if

@@ -1727,6 +1727,7 @@ kernel void illumi_lighting(
     // fragments. `liveGI.dimsEnabled.w` 0 ⇒ never read (the host binds a one-probe stand-in).
     constant LiveGIGrid&                    liveGI          [[buffer(14)]],
     const device LiveGIProbe*               liveGIProbes    [[buffer(15)]],
+    const device float4*                    leafCrowns      [[buffer(20)]],   // DH-2134 — `leafCrownOpenness`; [0].x 0 ⇒ none
     // The defocus shading-rate tile map (least |CoC| of each 16×16 tile's geometry) — exists only in
     // the coarse / skip variants (`kLightingShadingRate`), which the host binds it for.
     texture2d<float, access::read>          rateTiles       [[texture(24), function_constant(kLightingShadingRate)]],
@@ -2821,6 +2822,18 @@ kernel void illumi_lighting(
                 }
             }
         }
+        // DH-2134 — a leaf's sky past the rest of its crown, on both its faces. What the leaves in the way stop they
+        // send on once, in their own colour. An export traces this, and its list of crowns is empty.
+        float leafOpenN = 1.0, leafOpenB = 1.0;
+        if (any(float3(leafTau) > 0.0) && leafCrowns[0].x > 0.0) {
+            int own = -2;
+            float3 Nl = leafNormalToViewer(N, float(nrH.a), V);
+            float3 passed = 0.5 * (float3(albedo) + float3(leafTau));
+            leafOpenN = leafCrownOpenness(leafCrowns, own, worldPos, Nl);
+            leafOpenB = leafCrownOpenness(leafCrowns, own, worldPos, -Nl);
+            if (dot(Nl, N) < 0.0) { float t = leafOpenN; leafOpenN = leafOpenB; leafOpenB = t; }
+            irradianceSat *= leafOpenN + (1.0 - leafOpenN) * passed;
+        }
         giKD = kD;
         real3 diffuseIBL = real3(float3(kD) * irradianceSat * float3(albedo));
         // Signack S5 — the SKY behind a leaf, through it: τ × the outdoor irradiance along −N, with
@@ -2829,6 +2842,7 @@ kernel void illumi_lighting(
         // hemisphere only, so this is the one estimate of the far one in every lane.
         if (any(float3(leafTau) > 0.0)) {
             float3 skyBehind = float3(irradianceCube.sample(cubeSampler, -N).rgb);
+            skyBehind *= leafOpenB + (1.0 - leafOpenB) * 0.5 * (float3(albedo) + float3(leafTau));
             float3 leafSky = float3(leafTau) * skyBehind * (ao * interiorIBLKd * frame.iblIntensity);
             transmission += real3(leafSky);
             transmissionEnv += real3(leafSky);
@@ -2931,7 +2945,7 @@ kernel void illumi_lighting(
         // uniform blue/lavender specular stipple (DH-0646 / DH-0629 signal 2). A leaf's real
         // specular is the SUN (the direct term), not a broad sky reflection — so damp the
         // environment lobe hard on foliage. Byte-identical for every non-foliage pixel.
-        if (nrH.a < 0.5h) specularIBL *= 0.12;
+        if (nrH.a < 0.5h) specularIBL *= 0.12 * mix(1.0, leafOpenN, leafCrowns[0].w);
 
         // ── S1.3a — specular occlusion ───────────────────────────────────────
         // `ao` is a DIFFUSE visibility estimate: it answers "how much of the whole

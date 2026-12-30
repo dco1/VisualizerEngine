@@ -64,6 +64,8 @@ final class LightingKnobs {
     /// every legacy writer) keeps the #58 `leafTransmission` backlight. 0 (default) = off: every host
     /// that never sets it is unchanged. Deferred kernel only (the RT soup sun pass is legacy).
     var leafTransmittanceRatio: Float = 0
+    /// Daydream DH-2134 — the scene's tree crowns, for the sky a leaf sees past the others (`IlluminatoramaLeafCrown`).
+    var leafCrowns: [IlluminatoramaLeafCrown] = []
     /// Plush material strengths (Teddy Bear Press). `plushSheen` = fur retro-
     /// reflective edge sheen; `plushTransmission` = backlit thin-fabric SSS. Both
     /// 0 = OFF (default) → exact no-op for every scene. Only the plush-flagged

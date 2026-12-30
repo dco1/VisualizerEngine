@@ -83,6 +83,38 @@ static inline float3 leafSunTransmission(float3 N, float3 V, float3 Ld, float3 s
     return tau * (1.0f / M_PI_F) * sunColor * (back * visibility * shape);
 }
 
+/// Daydream DH-2134 — the share of the sky a leaf at `P` keeps over the hemisphere round `N`, past the other leaves of its
+/// own crown. A crown is an ellipsoid of leaves of one density, so light over a path s through it keeps e^(-density s):
+/// three directions 45 degrees off `N`, each to where it leaves the crown. `crowns[0].x` = how many (.y .z .w: `bindLeafCrowns`); crown i =
+/// [1 + 2i] centre, density (1/m) and [2 + 2i] radii (across, up). 1 outside every crown.
+static inline float leafCrownOpenness(const device float4* crowns, thread int& own, float3 P, float3 N) {
+    int n = int(crowns[0].x);
+    if (own == -2) {   // the crown it hangs in: the one it is deepest inside, a little past the edge included
+        own = -1; float best = crowns[0].z;
+        for (int i = 0; i < n; ++i) {
+            float3 q = (P - crowns[1 + 2 * i].xyz) / crowns[2 + 2 * i].xyx;
+            float d = dot(q, q);
+            if (d < best) { best = d; own = i; }
+        }
+    }
+    if (own < 0) return 1.0f;
+    float4 c = crowns[1 + 2 * own];
+    float3 inv = 1.0f / crowns[2 + 2 * own].xyx;
+    float3 q = (P - c.xyz) * inv;
+    float3 up = abs(N.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 T = normalize(cross(up, N)), B = cross(N, T);
+    float sum = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        float a = 2.0943951f * float(k) + 1.5707963f;
+        float3 w = (0.70710678f * (N + cos(a) * T + sin(a) * B)) * inv;
+        float A = dot(w, w), H = dot(q, w), C = dot(q, q) - 1.0f;
+        float disc = H * H - A * C;
+        float s = disc > 0.0f ? max((-H + sqrt(disc)) / A, 0.0f) - (C > 0.0f ? max((-H - sqrt(disc)) / A, 0.0f) : 0.0f) : 0.0f;
+        sum += exp(-c.w * s - crowns[0].y);
+    }
+    return sum * (1.0f / 3.0f);
+}
+
 /// Daydream DH-2050 — a leaf's shading normal, turned to the viewer: the face that is SEEN reflects, the other lets light
 /// through. The G-buffer flips a normal by which way its triangle is wound, but a tree's leaves carry one leaned out of
 /// the crown, free of the card's own plane, so that test turned about half of them AWAY (47 % of a courtyard's leaf
