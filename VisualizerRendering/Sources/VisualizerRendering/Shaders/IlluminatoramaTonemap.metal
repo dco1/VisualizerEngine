@@ -872,6 +872,11 @@ static inline float illumiHDRGain(float sceneY, float sdrY, float H) {
 // Undefined ⇒ every bit set ⇒ the shipped pass.
 constant uint kTonemapFeatFC [[function_constant(46)]];
 constant uint kTonemapFeat = is_function_constant_defined(kTonemapFeatFC) ? kTonemapFeatFC : 0xFFFFFFFFu;
+// Daydream DH-2149: the medium's noise read from a tile of normal numbers (IlluminatoramaRenderer+TonemapNoiseTile.swift).
+constant bool  kTonemapNoiseTileFC [[function_constant(47)]];
+constant bool  kTonemapNoiseTile = is_function_constant_defined(kTonemapNoiseTileFC) && kTonemapNoiseTileFC;
+constant uint  kNoiseTileSide = 512u;
+constant float kNoiseTileReach = 4.0;
 static inline bool tmf(uint bit) { return (kTonemapFeat & (1u << bit)) != 0u; }
 
 fragment float4 illumi_tonemap_fs(
@@ -896,6 +901,7 @@ fragment float4 illumi_tonemap_fs(
     // Half-res AO field for `DebugTerm.ssao` (16) — the same texture the lighting
     // pass multiplies its indirect terms by. Only read when debugTerm == 16.
     texture2d<half, access::sample> inAO     [[texture(9)]],
+    texture2d<half, access::read>   noiseTile [[texture(10), function_constant(kTonemapNoiseTile)]],
     constant FrameUniforms&         frame    [[buffer(0)]],
     // Phase 4.21 — auto-exposure read (see below).
     const device ExposureState&     expoState [[buffer(1)]]
@@ -1424,6 +1430,12 @@ fragment float4 illumi_tonemap_fs(
         if (g > 0.0) spf = floor(spf / max(frame.filmGrainSize, 1.0));
         uint2 sp = uint2(spf);
         uint  st = as_type<uint>(frame.time) ^ 0x5E4501u;
+        float4 gn;
+        if (kTonemapNoiseTile) {
+            uint h = st * 83492791u;
+            h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+            gn = float4(noiseTile.read((sp + uint2(h, h >> 12)) & (kNoiseTileSide - 1u))) * kNoiseTileReach;
+        } else {
         float u[4];
         for (uint c = 0; c < 4; ++c) {
             uint h = (sp.x * 73856093u) ^ (sp.y * 19349663u) ^ (st * 83492791u) ^ ((c + 7u) * 2654435761u);
@@ -1432,8 +1444,9 @@ fragment float4 illumi_tonemap_fs(
         }
         // Box–Muller: four uniforms → four standard normals.
         float r0 = sqrt(-2.0 * log(u[0])), r1 = sqrt(-2.0 * log(u[2]));
-        float4 gn = float4(r0 * cos(2.0 * M_PI_F * u[1]), r0 * sin(2.0 * M_PI_F * u[1]),
-                           r1 * cos(2.0 * M_PI_F * u[3]), r1 * sin(2.0 * M_PI_F * u[3]));
+        gn = float4(r0 * cos(2.0 * M_PI_F * u[1]), r0 * sin(2.0 * M_PI_F * u[1]),
+                    r1 * cos(2.0 * M_PI_F * u[3]), r1 * sin(2.0 * M_PI_F * u[3]));
+        }
         float3 electrons = max(exposedScene, 0.0) * ePerUnit;
         float  rn2 = frame.sensorNoise.z * frame.sensorNoise.z;
         float k = saturate(frame.sensorNoise.w);

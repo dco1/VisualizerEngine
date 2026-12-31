@@ -121,10 +121,13 @@ extension IlluminatoramaRenderer {
     func leanTonemapPipeline() -> MTLRenderPipelineState? {
         guard leanLightingEnabled, leanTonemapEnabled, let library = engine.library else { return nil }
         let mask = Self.leanTonemapMask(frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self))
-        if let p = gbs.leanTonemapPipelines[mask] { return p }
+        var tile = mask & 1 << 9 != 0 && Self.tonemapNoiseTileEnabled && tonemapNoiseTile() != nil      // DH-2149
+        let key = mask | (tile ? 1 << 31 : 0)
+        if let p = gbs.leanTonemapPipelines[key] { return p }
         let cv = MTLFunctionConstantValues()
         var m = mask
         cv.setConstantValue(&m, type: .uint, index: 46)
+        cv.setConstantValue(&tile, type: .bool, index: 47)
         let d = MTLRenderPipelineDescriptor()
         d.label = "Illuminatorama.tonemap.lean"
         d.vertexFunction = library.makeFunction(name: "illumi_tonemap_vs")
@@ -132,7 +135,7 @@ extension IlluminatoramaRenderer {
         d.fragmentFunction = fs
         d.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
         guard let p = try? device.makeRenderPipelineState(descriptor: d) else { return nil }
-        gbs.leanTonemapPipelines[mask] = p
+        gbs.leanTonemapPipelines[key] = p
         return p
     }
 }

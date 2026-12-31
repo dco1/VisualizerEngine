@@ -222,6 +222,7 @@ final class GBufferState {
     let surfaceVariants = IlluminatoramaSurfaceVariantCache()
     /// Lean tonemap variants by feature mask (IlluminatoramaRenderer+LeanLighting.swift).
     var leanTonemapPipelines: [UInt32: MTLRenderPipelineState] = [:]
+    var tonemapNoiseTile: MTLTexture?      // DH-2149
 
     /// One-entry memo of `lightingShadingRatePipelines` (flags as `currentLightingPipeline` packs them).
     var lastRatePipelines: (flags: UInt8, pair: (coarse: MTLComputePipelineState, skip: MTLComputePipelineState)?) = (0xFF, nil)

@@ -229,6 +229,7 @@ extension IlluminatoramaRenderer {
         // denoiser is on), so the debug view IS the shipped multiplier, not a
         // re-derivation. Always bound; only read when `debugTerm == 16`.
         enc.setFragmentTexture(aoSourceTexture, index: 9)
+        if let tile = gbs.tonemapNoiseTile { enc.setFragmentTexture(tile, index: 10) }      // DH-2149: the specialised pipeline's only
         enc.setFragmentBuffer(frameUniformBuffer, offset: 0, index: 0)
         // Phase 4.21 — exposure buffer at buffer(1). The fragment reads
         // `expoState.smoothedExposure` when `frame.autoExposureEnabled`
