@@ -43,11 +43,11 @@ static inline float sunDiscTurn(uint2 px) {
     return float(k) * (2.0 * M_PI_F / 16.0);
 }
 
-static inline float2 sunDiscPoint(uint i, uint n, float turn) {
-    float a = float(i) * 2.39996323 + turn;
-    float ring = fract(turn * (7.0 / (2.0 * M_PI_F)) + 1.0 / 32.0);       // each turn has its own radii too
-    return float2(cos(a), sin(a)) * sqrt((float(i) + ring) / float(n));
-}
+/// cos and sin of the golden angle: each tap's direction is the last one's, turned by it (Daydream DH-2142). A sine and a cosine
+/// a tap cost up to 0.1 ms of a 4K frame; a table of them costs 0.5, for the threads its registers take.
+constant float2 kSunGolden = float2(-0.737368878, 0.675490294);
+/// Each turn has its own radii too: tap i of n stands at sqrt((i + this) / n).
+static inline float sunDiscRing(float turn) { return fract(turn * (7.0 / (2.0 * M_PI_F)) + 1.0 / 32.0); }
 
 static inline float sampleCascadeDisc(depth2d_array<float, access::sample> shadowMap, sampler shadowSampler,
                                       depth2d<float, access::read> gDepth,
@@ -73,8 +73,11 @@ static inline float sampleCascadeDisc(depth2d_array<float, access::sample> shado
     slope *= min(1.0, kSunPlaneMaxSlope / max(length(slope), 1e-4)) * (depthPerMetre / texelsPerMetre);
 
     float closed = 0.0, inWay = 0.0, far = 0.0;
+    float  ring = sunDiscRing(disc.turn);
+    float2 p = float2(cos(disc.turn), sin(disc.turn));
     for (uint i = 0u; i < kSunSearchGathers; ++i) {
-        float2 o = sunDiscPoint(i, kSunSearchGathers, disc.turn) * R;
+        float2 o = p * (sqrt((float(i) + ring) / float(kSunSearchGathers)) * R);
+        p = float2(p.x * kSunGolden.x - p.y * kSunGolden.y, p.y * kSunGolden.x + p.x * kSunGolden.y);
         float4 d = (refZ + dot(slope, o)) - shadowMap.gather(shadowSampler, uv + o / size, cascade);
         float4 hit = float4(d > 0.0);
         closed += dot(hit, float4(1.0));
@@ -110,8 +113,10 @@ static inline float sampleCascadeDisc(depth2d_array<float, access::sample> shado
     // (Fewer where the search found no gap saves 0.3 ms at 4K and brings the mottle back in the faint spots.)
     uint  taps = r > 12.0 ? kSunFilterTapsWide : kSunFilterTaps;
     float lit = 0.0;
+    p = float2(cos(disc.turn), sin(disc.turn));
     for (uint i = 0u; i < taps; ++i) {
-        float2 o = sunDiscPoint(i, taps, disc.turn) * r;
+        float2 o = p * (sqrt((float(i) + ring) / float(taps)) * r);
+        p = float2(p.x * kSunGolden.x - p.y * kSunGolden.y, p.y * kSunGolden.x + p.x * kSunGolden.y);
         lit += dot(shadowMap.gather_compare(shadowSampler, uv + o / size, cascade, refZ + dot(slope, o)), float4(0.25));
     }
     return lit / float(taps);

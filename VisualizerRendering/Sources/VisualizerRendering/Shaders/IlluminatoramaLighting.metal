@@ -3680,7 +3680,7 @@ kernel void illumi_sun_farthest(
 /// leaving the sharp edges (`g`) as they are.
 kernel void illumi_sun_light_smooth(
     depth2d<float,   access::read>          gDepth          [[texture(3)]],
-    texture2d<float, access::read>          in              [[texture(29)]],
+    texture2d<float, access::sample>        in              [[texture(29)]],
     texture2d<float, access::write>         out             [[texture(30)]],
     constant FrameUniforms&                 frame           [[buffer(0)]],
     uint2                                   gid             [[thread_position_in_grid]]
@@ -3691,7 +3691,13 @@ kernel void illumi_sun_light_smooth(
     if (depth >= 0.99999) return;
     float2 here = in.read(gid).rg;
     float  own = here.r;
-    if (here.g < 1.0) {
+    // Where all sixteen hold the same light (open ground in the sun, every face turned from it) their average is that light: four reads
+    // find that out, for the 36 below (Daydream DH-2142).
+    constexpr sampler s4(coord::pixel, address::clamp_to_edge, filter::nearest);
+    float2 at = float2(gid);
+    bool even = here.g >= 1.0 || (all(in.gather(s4, at + float2(-1.0, -1.0)) == own) && all(in.gather(s4, at + float2(1.0, -1.0)) == own)
+                               && all(in.gather(s4, at + float2(-1.0, 1.0)) == own) && all(in.gather(s4, at + float2(1.0, 1.0)) == own));
+    if (!even) {
         // Device depth is linear across the screen on a plane, so its slope is the surface's.
         int2 p = int2(gid);
         float l = gDepth.read(uint2(max(p.x - 1, 0), p.y)), r = gDepth.read(uint2(min(p.x + 1, dims.x - 1), p.y));
