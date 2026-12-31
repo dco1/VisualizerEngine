@@ -36,7 +36,7 @@ struct IllumiSpatialAAParams {
     float thin;               // 1 = `thin` holds the share of each pixel a slatted thing covers (DH-2151)
     float exposure;           // the picture's exposure…
     float metered;            // …times what the meter found (`metered` = 1), DH-2154
-    float3 pad;
+    float gaps;               // 1 = the thin gaps of upright faces are averaged along their line (DH-2155)
 };
 
 // ── Stray hits (Daydream DH-2001, DH-2002) ──────────────────────────────────────────────────
@@ -45,7 +45,7 @@ struct IllumiSpatialAAParams {
 // shows in the G-buffer: the pixels on either side of it lie in one plane, near its own depth, and it faces another way.
 struct IllumiStrays {
     texture2d<half, access::read> normals;
-    depth2d<float, access::read>  depth;
+    depth2d<float, access::sample>  depth;
     int2 dims;
 
     half3 normal(int2 q) const { return half3(octDecode(float2(normals.read(uint2(clamp(q, int2(0), dims - 1))).rg))); }
@@ -90,7 +90,7 @@ struct IllumiStrays {
 struct IllumiThin {
     texture2d<half, access::sample> src;
     texture2d<half, access::read>   cover;
-    depth2d<float, access::read>    depth;
+    depth2d<float, access::sample>    depth;
     int2 dims;
 
     int2 inside(int2 q) const { return clamp(q, int2(0), dims - 1); }
@@ -133,7 +133,7 @@ struct IllumiThin {
 /// Whether one thing ends before another between this pixel and a neighbour. Device depth is straight across the screen on a plane, so
 /// it bends only at a step (3 mm for each metre off) and hardly on a curve. A step of a fifth of the way and more is an outline before
 /// the far wall or the sky, which stays as it was.
-static inline bool illumiAADepthSteps(depth2d<float, access::read> depth, int2 q, int2 dims) {
+static inline bool illumiAADepthSteps(depth2d<float, access::sample> depth, int2 q, int2 dims) {
     if (any(q < 1) || any(q >= dims - 1)) return false;
     float d = depth.read(uint2(q)), room = (1.0 - d) * 0.003;
     float v = depth.read(uint2(q + int2(0, 1))) + depth.read(uint2(q - int2(0, 1))) - 2.0 * d;
@@ -142,15 +142,77 @@ static inline bool illumiAADepthSteps(depth2d<float, access::read> depth, int2 q
     return bend > room && bend < room * 70.0;
 }
 
+// ── Gaps in an upright face (Daydream DH-2155) ──────────────────────────────────────────────
+// The gap between two cabinet doors is about a pixel tall and drops a row every few pixels: some meet its dark, some the rounded edge
+// beside it, some a door: dashes. In an upright face such lines run level or plumb, so the camera says which way they go across the
+// picture, and the mean along that way through the pixel is the share of the pixel each thing really has.
+struct IllumiGaps {
+    texture2d<half, access::sample> src;
+    texture2d<half, access::read>   normals;
+    depth2d<float, access::sample>    depth;
+    int2 dims;
+
+    half3 normal(int2 q) const { return half3(octDecode(float2(normals.read(uint2(clamp(q, int2(0), dims - 1))).rg))); }
+
+    half3 face(int2 a, int2 b) const { return max(0.5h * (src.read(uint2(a)).rgb + src.read(uint2(b)).rgb), 1e-3h); }
+    /// The depth at `q` and in the row under it.
+    float2 pair(int2 q) const {
+        constexpr sampler near(filter::nearest, address::clamp_to_edge, coord::normalized);
+        return depth.gather(near, float2(q + 1) / float2(dims)).wx;
+    }
+    /// Not a leaf or a blade.
+    bool hard(int2 q) const { return normals.read(uint2(q)).a >= 0.5h; }
+
+    bool mean(int2 q, sampler smp, float4x4 viewProjection, thread half3& out) const {
+        if (any(q < 4) || any(q >= dims - 4)) return false;
+        const int2 s = int2(0, 1);                                              // (a plumb line runs down the pixels already)
+        // One flat face above and below, and something between that is not on it. Depth first: it turns nearly all away.
+        // Two rows to a look.
+        float2 above = pair(q - 4 * s), below = pair(q + 3 * s);
+        float a = above.y, b = below.x, room = (1.0 - a) * 0.0015;
+        // Not a knob before its panel: the one side, followed on, meets the other.
+        if (abs(b - a - 6.0 * (a - above.x)) > 6.0 * room && abs(a - b - 6.0 * (b - below.y)) > 6.0 * room) return false;
+        float fall = (b - a) / 6.0;
+        float4 off = float4(pair(q - 2 * s), pair(q)) - a - fall * float4(1, 2, 3, 4);
+        bool gap = any(off > room && off < room * 100.0);
+        if (!gap) { float last = depth.read(uint2(q + 2 * s)) - a - fall * 5.0; gap = last > room && last < room * 100.0; }
+        if (!gap || !hard(q) || !hard(q - 3 * s) || !hard(q + 3 * s)) return false;
+        half3 n = normal(q - 3 * s);
+        if (abs(n.y) > 0.2h || dot(n, normal(q + 3 * s)) < 0.985h) return false;
+        float2 at = float2(q) + 0.5, size = float2(dims);
+        float2 ndc = at / size * float2(2, -2) + float2(-1, 1);
+        float4 c = viewProjection * float4(normalize(cross(float3(0, 1, 0), float3(n))), 0.0);
+        float2 along = (c.xy - ndc * c.w) * float2(size.x, -size.y);
+        float slope = abs(along.y) / max(abs(along.x), 1e-6);
+        if (slope > 0.5 || slope < 0.03) return false;                          // (or it runs along a row already)
+        along /= abs(along.x);
+        const int reach = clamp(int(ceil(1.0 / slope)), 2, 8);                  // to where it has dropped a row
+        half3 sum = 0.0h; float w = 0.0;
+        for (int side = -1; side <= 1; side += 2) {
+            for (int i = side < 0 ? 1 : 0; i <= reach; ++i) {
+                float2 p = at + along * float(side * i);
+                int2 e = int2(p) + 3 * s, f = int2(p) - 3 * s;
+                if (any(f < 0) || any(e >= dims) || dot(normal(e), n) < 0.985h || dot(normal(f), n) < 0.985h) break;         // the face ends
+                // As a share of the face beside it there, so that a shadow's edge or the wood's grain across the gap stays put.
+                sum += min(src.sample(smp, p / size, level(0)).rgb / face(e, f), 4.0h); w += 1.0;
+            }
+        }
+        if (w <= 0.0) return false;
+        out = sum / half(w) * face(q - 3 * s, q + 3 * s);
+        return true;
+    }
+};
+
 constant float kIllumiAAStep[12] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0 };
 
 kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
                             texture2d<half, access::write>  dst [[texture(1)]],
                             texture2d<half, access::read>   normals [[texture(2)]],
-                            depth2d<float, access::read>    depth   [[texture(3)]],
+                            depth2d<float, access::sample>    depth   [[texture(3)]],
                             texture2d<half, access::read>   thin    [[texture(4)]],
                             constant IllumiSpatialAAParams& p   [[buffer(0)]],
                             const device float& meter           [[buffer(1)]],
+                            constant float4x4& viewProjection   [[buffer(2)]],      // (the first thing in FrameUniforms)
                             uint2 gid [[thread_position_in_grid]])
 {
     uint W = dst.get_width(), H = dst.get_height();
@@ -187,6 +249,11 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
     float lo = min(lM, min(min(lD, lU), min(lL, lR)));
     float range = hi - lo;
     half4 centre = src.sample(s, uv, level(0));
+    if (p.gaps > 0.0 && range > max(0.006, hi * 0.035)) {
+        IllumiGaps gaps = { src, normals, depth, int2(W, H) };
+        half3 mean = 0.0h;
+        if (gaps.mean(int2(gid), s, viewProjection, mean)) { dst.write(half4(mean, centre.a), gid); return; }
+    }
     if (p.strays > 0.0 && range > max(0.006, hi * 0.035)) {
         IllumiStrays strays = { normals, depth, int2(W, H) };
         int2 q = int2(gid);
