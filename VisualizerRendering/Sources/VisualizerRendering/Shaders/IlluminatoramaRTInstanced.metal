@@ -3568,8 +3568,14 @@ kernel void illumi_rt_lighting_tlas(
         // DH-0539 — the reflection and the sky it replaces BOTH leave the HDR here and travel together, as one
         // signed delta, through the specular chain; the composite adds the cleaned delta back. Taking only the
         // sky out here would leave its hit-fraction noise in the picture.
-        outHDR.write(half4(max(prev.rgb - half3(diffSkyReplaced), half3(0.0h)), prev.a), gid);
-        rtSpecular.write(half4(half3((reflection - skySeenThrough) / reflFresS), half(max(reflDistAcc / reflDistN, 1e-3))), gid);
+        // Daydream DH-2168 — an export's ray that leaves the room brings its own sky (`kPathFlagReflSkyOnMiss`), so there is no
+        // such noise: the stand-in leaves here, pixel by pixel, and only the reflection is filtered. Filtered with it, the
+        // stand-in came out smoothed from a picture that held it sharp: outdoor sky, tens of times a room's light, was left
+        // as coloured speckle on polished stone.
+        const bool standInLeavesHere = (u.pathFlags & kPathFlagReflSkyOnMiss) != 0u;
+        const float3 standInHere = standInLeavesHere ? skySeenThrough : float3(0.0);
+        outHDR.write(half4(max(prev.rgb - half3(standInHere) - half3(diffSkyReplaced), half3(0.0h)), prev.a), gid);
+        rtSpecular.write(half4(half3((reflection - (skySeenThrough - standInHere)) / reflFresS), half(max(reflDistAcc / reflDistN, 1e-3))), gid);
         rtSpecularFres.write(half4(half3(reflFresS), 1.0h), gid);
     } else if (reflStride > 1u) {
         // DH-0952 — a strided frame carries S× the reflection delta (and the sky it replaces): clamp the SUM, not
