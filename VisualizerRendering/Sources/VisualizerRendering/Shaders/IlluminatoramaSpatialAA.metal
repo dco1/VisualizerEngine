@@ -15,10 +15,12 @@ using namespace metal;
 // tonemap's upscale, so it works on the pixels that actually step. Luma is a tone-compressed
 // sqrt(Y / (1 + Y)) so a window 50× the wall reads as an edge, not as the whole range; Y is the light as EXPOSED (`gain`, Daydream
 // DH-2154), or a room the camera opens up for would be judged by a scale its picture is not on.
-static inline float illumiAALuma(texture2d<half, access::sample> t, sampler s, float2 uv, float gain) {
-    float3 c = float3(t.sample(s, uv, level(0)).rgb);
-    float y = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0) * gain;
+static inline float illumiAASeen(half3 c, float gain) {
+    float y = max(dot(float3(c), float3(0.2126, 0.7152, 0.0722)), 0.0) * gain;
     return sqrt(y / (1.0 + y));
+}
+static inline float illumiAALuma(texture2d<half, access::sample> t, sampler s, float2 uv, float gain) {
+    return illumiAASeen(t.sample(s, uv, level(0)).rgb, gain);
 }
 
 // What lies between two pixels, halfway (Daydream DH-2154): the mean of the two AS SEEN. One look between them reads the mean of
@@ -240,15 +242,17 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
         }
     }
 
-    float lM = illumiAALuma(src, s, uv, gain);
-    float lD = illumiAALuma(src, s, uv + float2(0.0, -rcp.y), gain);
-    float lU = illumiAALuma(src, s, uv + float2(0.0,  rcp.y), gain);
-    float lL = illumiAALuma(src, s, uv + float2(-rcp.x, 0.0), gain);
-    float lR = illumiAALuma(src, s, uv + float2( rcp.x, 0.0), gain);
+    // (At pixels' middles there is nothing to filter: read, not sampled, 0.04 ms of a 4K Draft frame.)
+    const int2 here = int2(gid), last = int2(W, H) - 1;
+    half4 centre = src.read(gid);
+    float lM = illumiAASeen(centre.rgb, gain);
+    float lD = illumiAASeen(src.read(uint2(max(here - int2(0, 1), 0))).rgb, gain);
+    float lU = illumiAASeen(src.read(uint2(min(here + int2(0, 1), last))).rgb, gain);
+    float lL = illumiAASeen(src.read(uint2(max(here - int2(1, 0), 0))).rgb, gain);
+    float lR = illumiAASeen(src.read(uint2(min(here + int2(1, 0), last))).rgb, gain);
     float hi = max(lM, max(max(lD, lU), max(lL, lR)));
     float lo = min(lM, min(min(lD, lU), min(lL, lR)));
     float range = hi - lo;
-    half4 centre = src.sample(s, uv, level(0));
     if (p.gaps > 0.0 && range > max(0.006, hi * 0.035)) {
         IllumiGaps gaps = { src, normals, depth, int2(W, H) };
         half3 mean = 0.0h;
