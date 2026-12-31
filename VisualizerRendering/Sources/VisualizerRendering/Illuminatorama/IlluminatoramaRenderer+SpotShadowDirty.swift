@@ -273,3 +273,25 @@ extension IlluminatoramaRenderer {
         shd.pendingCasterChangeUnbounded = false
     }
 }
+
+extension IlluminatoramaRenderer {
+    /// Does this lamp's slice still hold the map this frame would draw into it? Asked ahead of the frame's GPU work, for the views a host
+    /// culls to (`shadowViewsThisFrame`), and again by the pass itself, so the two cannot disagree on the rule. The conditions are the ones
+    /// set out in `encodeSpotShadowPasses`. `lastMats`: the matrices the slices were last drawn with.
+    func spotSliceKept(_ slice: Int, lastMats: [simd_float4x4]) -> Bool {
+        guard spotShadowReuseEnabled, shd.spotShadowCasters.indices.contains(slice), slice < lastMats.count,
+              lastMats[slice] == shd.spotShadowCasters[slice].matrix else { return false }
+        let perSliceDirty = spotShadowPerSliceDirtyEnabled && !Self.staticSkipDisabled
+        let noPendingChange = !perSliceDirty || (shd.pendingCasterChange.isEmpty && !shd.pendingCasterChangeUnbounded)
+        if sceneStaticForShadows && noPendingChange { return true }
+        let shapeBounded = perSliceDirty ? !shd.pendingCasterChangeUnbounded : gbs.instanceShapeStableFrames >= 1
+        guard spotShadowGPUGeometryOptOutEnabled, shapeBounded else { return false }
+        let caster = shd.spotShadowCasters[slice]
+        guard caster.reuseBit || (fxs.gpuRepackTasks.isEmpty && onEncodeGPUInstances == nil),
+              !perSliceDirty || !casterChangeTouches(caster.matrix) else { return false }
+        switch caster.owner {
+        case .spot(let li): return !swayingGeometryCanEnter(spotLights[li])
+        case .area: return swayBounds(reaching: caster.matrix)?.isEmpty ?? false
+        }
+    }
+}

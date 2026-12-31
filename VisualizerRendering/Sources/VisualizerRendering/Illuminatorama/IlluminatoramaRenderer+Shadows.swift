@@ -582,7 +582,6 @@ extension IlluminatoramaRenderer {
         // already holds exactly that map, so `lastSpotShadowMats = mats` stays the atlas's truth.
         let lastMats = shd.lastSpotShadowMats
         func sliceHeld(_ slice: Int) -> Bool { slice < lastMats.count && lastMats[slice] == mats[slice] }
-        let wholeSceneStatic = reuseAllowed && sceneStaticForShadows && noPendingChange
         // DH-0631 / DH-0637 — per-slice reuse when the only things keeping the scene from "static"
         // are live GPU-fed geometry (the lawn) and/or swaying pendants. A slice still holds a valid
         // map from the last time it was rendered with this same matrix if (a) every CPU-visible
@@ -617,7 +616,7 @@ extension IlluminatoramaRenderer {
         // can have their draws written by one GPU dispatch before their render encoders open.
         var jobs: [(slice: Int, region: MTLScissorRect?)] = []
         for slice in 0..<count {
-            if wholeSceneStatic && sliceHeld(slice) {
+            if spotSliceKept(slice, lastMats: lastMats) {
                 staticSkipStats.spotShadowPassesSkipped += 1
                 verdicts[slice] = ""
                 continue
@@ -639,12 +638,6 @@ extension IlluminatoramaRenderer {
                 switch caster.owner {
                 case .spot(let li): swayOK = !swayingGeometryCanEnter(spotLights[li])
                 case .area:         swayOK = swayReach?.isEmpty ?? false
-                }
-                let changeOK = !perSliceDirty || !casterChangeTouches(caster.matrix)
-                if gpuOK && swayOK && changeOK {
-                    staticSkipStats.spotShadowPassesSkipped += 1
-                    verdicts[slice] = ""
-                    continue
                 }
                 if gpuOK && perSliceDirty, let swayReach {
                     let plan = spotSliceRegion(caster.matrix, swaying: swayOK ? [] : swayReach)

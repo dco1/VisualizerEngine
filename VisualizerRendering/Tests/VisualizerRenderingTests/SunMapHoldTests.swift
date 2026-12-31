@@ -120,8 +120,10 @@ final class SunMapHoldTests: XCTestCase {
         let views = r.shadowViewsThisFrame(), taken = r.takeSunCascadePlans()
         XCTAssertTrue(taken.contains { if case .region = $0 { return true }; return false }, "a tree 3 m round is a part of a map: \(r.sunCascadeLastVerdicts)")
         for c in 0..<3 {
-            guard case .region = taken[c] else { XCTAssertEqual(views[c].viewProjection, r.shd.cascadeVPs[c]); continue }
-            let v = views[c].viewProjection, clip = IlluminatoramaClipVolume(v)
+            let listed = views.first { $0.view == .cascade(c) }?.viewProjection
+            if taken[c] == .reuse { XCTAssertNil(listed, "map \(c) is kept: nothing is cut for it (DH-2139)"); continue }
+            guard case .region = taken[c] else { XCTAssertEqual(listed, r.shd.cascadeVPs[c]); continue }
+            let v = try XCTUnwrap(listed, "map \(c) is drawn again in part"), clip = IlluminatoramaClipVolume(v)
             var tree = IlluminatoramaCullBounds.empty, other = IlluminatoramaCullBounds.empty
             tree.formUnion(center: .zero, radius: 3); other.formUnion(center: SIMD3(0, 0, 14), radius: 3)
             XCTAssertFalse(clip.excludes(tree)); XCTAssertTrue(clip.excludes(other), "map \(c): its neighbour is left out")
