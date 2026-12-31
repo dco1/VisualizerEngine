@@ -137,6 +137,9 @@ public final class IlluminatoramaMesh {
     /// visibility buffer. The ray tracer still sees the whole card. Ignored when the renderer's
     /// `leafCutoutEnabled` is off.
     public var leafCutout: Bool = false
+    /// Slats or pickets with gaps that fall under a pixel at a distance (a fence): the live edge smoothing then draws its gaps by the
+    /// share of each pixel they fill (Daydream DH-2151, +ThinCoverage).
+    public var thinGaps: Bool = false
     /// The host's promise that this mesh, and every instance it draws, is a plain vertex-colour surface in the sense of
     /// `IlluminatoramaRenderer.plainSurfacesOnly` (Daydream DH-2014). A prepassed leaf mesh then runs the slim
     /// fragment. The engine checks the vertices' half itself (`verticesArePlain`).

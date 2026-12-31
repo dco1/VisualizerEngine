@@ -25,6 +25,8 @@ struct IllumiSpatialAAParams {
     float edgeThresholdMin;   // absolute floor, so dark noise is left alone
     float subpix;             // 0 = edges only, 1 = full sub-pixel softening
     float strays;             // 1 = faces thinner than a pixel are drawn at the share of their line that was hit (DH-2001)
+    float thin;               // 1 = `thin` holds the share of each pixel a slatted thing covers (DH-2151)
+    float3 pad;
 };
 
 // ── Stray hits (Daydream DH-2001, DH-2002) ──────────────────────────────────────────────────
@@ -72,12 +74,59 @@ struct IllumiStrays {
     }
 };
 
+// ── The gaps of a slatted thing (Daydream DH-2151) ──────────────────────────────────────────
+// `thin` (IlluminatoramaThinCoverage.metal) says what share of the pixel the slats cover; the picture holds one look, at a slat or
+// through a gap. The other half is taken from beside it, and where the gap was missed for a stretch, from the nearest look along it.
+struct IllumiThin {
+    texture2d<half, access::sample> src;
+    texture2d<half, access::read>   cover;
+    depth2d<float, access::read>    depth;
+    int2 dims;
+
+    int2 inside(int2 q) const { return clamp(q, int2(0), dims - 1); }
+    /// Whether the look at `q` met the slats, whose nearness is `near`.
+    bool met(int2 q, float near) const { return 1.0 - depth.read(uint2(inside(q))) > near * 0.985; }
+    half3 colour(int2 q) const { return src.read(uint2(inside(q))).rgb; }
+
+    /// The pixel mixed by its share; false = nothing to mix it with.
+    bool mixed(int2 q, half2 c, thread half3& out) const {
+        float near = float(c.g) / float(c.r);
+        bool slat = met(q, near);
+        const int2 beside[4] = { int2(0, 1), int2(0, -1), int2(1, 0), int2(-1, 0) };
+        half3 sum = 0.0h; half n = 0.0h;
+        for (int k = 0; k < 4; ++k) {
+            if (met(q + beside[k], near) == slat) continue;
+            sum += colour(q + beside[k]); n += 1.0h;
+        }
+        for (int axis = 0; axis < 2 && n == 0.0h && slat; ++axis) {
+            int2 along = axis == 0 ? int2(1, 0) : int2(0, 1), across = along.yx;
+            for (int side = -1; side <= 1; side += 2) {
+                for (int i = 1; i <= 24; ++i) {
+                    int2 at = q + along * side * i;
+                    bool found = false;
+                    for (int k = -1; k <= 1 && !found; ++k) {
+                        int2 a = inside(at + across * k);
+                        half r = cover.read(uint2(a)).r;
+                        if (r > 0.0h && r < 0.99h && !met(a, near)) { half w = 1.0h / half(i); sum += colour(a) * w; n += w; found = true; }
+                    }
+                    if (found) break;
+                }
+            }
+        }
+        if (n == 0.0h) return false;
+        half3 other = sum / n, own = colour(q);
+        out = slat ? mix(other, own, c.r) : mix(own, other, c.r);
+        return true;
+    }
+};
+
 constant float kIllumiAAStep[12] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0 };
 
 kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
                             texture2d<half, access::write>  dst [[texture(1)]],
                             texture2d<half, access::read>   normals [[texture(2)]],
                             depth2d<float, access::read>    depth   [[texture(3)]],
+                            texture2d<half, access::read>   thin    [[texture(4)]],
                             constant IllumiSpatialAAParams& p   [[buffer(0)]],
                             uint2 gid [[thread_position_in_grid]])
 {
@@ -86,6 +135,24 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     float2 rcp = 1.0 / float2(W, H);
     float2 uv = (float2(gid) + 0.5) * rcp;
+
+    if (p.thin > 0.0) {
+        half2 c = thin.read(gid).rg;
+        if (c.r > 0.0h) {
+            IllumiThin t = { src, thin, depth, int2(W, H) };
+            half4 own = src.read(gid); half3 mixed = 0.0h;
+            if (c.r < 0.99h) {
+                if (t.mixed(int2(gid), c, mixed)) { own.rgb = mixed; dst.write(own, gid); return; }
+            } else {
+                // Beside a gap the edge is that pixel's to soften.
+                const int2 beside[4] = { int2(0, 1), int2(0, -1), int2(1, 0), int2(-1, 0) };
+                for (int k = 0; k < 4; ++k) {
+                    half r = thin.read(uint2(t.inside(int2(gid) + beside[k]))).r;
+                    if (r > 0.0h && r < 0.99h) { dst.write(own, gid); return; }
+                }
+            }
+        }
+    }
 
     float lM = illumiAALuma(src, s, uv);
     float lD = illumiAALuma(src, s, uv + float2(0.0, -rcp.y));

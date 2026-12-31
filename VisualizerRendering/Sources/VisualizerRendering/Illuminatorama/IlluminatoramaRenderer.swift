@@ -1442,6 +1442,7 @@ public final class IlluminatoramaRenderer {
     lazy var localToneMapPass = IlluminatoramaLocalToneMapPass(engine: engine)
     lazy var autoWhiteBalancePass = IlluminatoramaAutoWhiteBalancePass(engine: engine)
     lazy var spatialAAPass = IlluminatoramaSpatialAA(engine: engine)
+    let thinCoverage = IlluminatoramaThinCoverage()   // Daydream DH-2151
     lazy var hdrDump = IlluminatoramaHDRDump()
 
 
