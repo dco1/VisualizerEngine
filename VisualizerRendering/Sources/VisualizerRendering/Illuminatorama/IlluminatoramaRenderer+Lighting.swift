@@ -293,6 +293,7 @@ extension IlluminatoramaRenderer {
                     enc.setTexture(local, index: 27)
                     if apertureGrid { bindApertureGrid(enc) }
                     if let tiled {
+                        if let windows = gbs.tiledLighting.windows { dispatchTiles(enc, windows, list: Self.mirrorTileList) }   // DH-2138
                         for (list, pipeline) in zip(Self.baseTileLists, tiled.base) { dispatchTiles(enc, pipeline, list: list) }
                     } else {
                         dispatch(enc, pipeline: split.base, width: width, height: height, maxThreadsOverride: Self.lightingThreadgroupMax)

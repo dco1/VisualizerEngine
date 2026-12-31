@@ -3,10 +3,13 @@ import Metal
 
 /// Tile-listed split lighting's pipelines and buffers (`IlluminatoramaRenderer+TiledLighting.swift`).
 struct IlluminatoramaTiledLighting {
-    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on lists 5, 7, 8; `base` on lists 1...4 (full, room, outdoors, garden) and 6 (room with any material).
+    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on lists 5, 7, 8; `base` on lists 1...4 (full, room, outdoors, garden) 6 (room with any material).
     typealias Pipelines = (locals: MTLComputePipelineState, bulbs: [MTLComputePipelineState], base: [MTLComputePipelineState])
     var key: String?
     var pipelines: Pipelines?
+    /// The windows in a room's smooth surfaces, and what they are written to (DH-2138).
+    var windows: MTLComputePipelineState?
+    var windowsTexture: MTLTexture?
     /// The lists, back to back, `capacity` tiles each.
     var lists: MTLBuffer?
     var capacity = 0
@@ -42,12 +45,14 @@ extension IlluminatoramaRenderer {
         return (0..<Self.tileListCount).map { Int(p[$0 * 3]) }
     }
 
-    static let tileListCount = 9
+    static let tileListCount = 10
     /// The list each `bulbs` kernel runs on, and what its tiles cannot contain: rectangular lights (`kLFArea`), a surface within
     /// 10 opening radii of a lamp (bit 21), within 20 (bit 22).
     static let bulbTileForms: [(list: Int, clear: UInt32)] = [(5, 1 << 2), (7, 1 << 2 | 1 << 21), (8, 1 << 2 | 3 << 21)]
     /// The list each entry of `baseTileForms` runs on.
     static let baseTileLists = [1, 2, 3, 4, 6]
+    /// The tiles `illumi_window_mirror` runs on, beside their base list (DH-2138).
+    static let mirrorTileList = 9
     /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in `baseTileLists` order:
     /// full, room, outdoors, garden, room with any material. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces;
     /// bit 14: surfaces outside every room (their grid lookup was compiled into every wall: 0.4 ms of a 4K kitchen).
@@ -86,12 +91,17 @@ extension IlluminatoramaRenderer {
         let fillDropped: UInt32 = 262144 | 4194304   // kFrameFlagNoInteriorFill | kFrameFlagSheenTraced
         let roomClear: UInt32 = lean.x & fillDropped == fillDropped ? 1 << 15 : 0
         let base = Self.baseTileForms.map { variant(basePart, clear: $0.clear | ($0.clear & 1 << 14 != 0 ? roomClear : 0), noSky: $0.noSky) }.compactMap { $0 }
+        let (key, cv) = Self.lightingFeatureConstants(ibl: iblEnabled, shadow: shadowsEnabled, dfg: dfgLUTEnabled, rtSunShadow: rtSun, lean: lean)
+        let windows = blockingLightingCompile || rtSun
+            ? engine.pipelineCache.pipelineState(name: "illumi_window_mirror", device: device, constants: cv, variantKey: key)
+            : engine.pipelineCache.pipelineStateAsync(name: "illumi_window_mirror", device: device, constants: cv, variantKey: key)
         let group = Self.lightTileSize * Self.lightTileSize
-        guard let locals, bulbs.count == Self.bulbTileForms.count, base.count == Self.baseTileForms.count, ([locals] + bulbs + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
+        guard let locals, let windows, windows.maxTotalThreadsPerThreadgroup >= group, bulbs.count == Self.bulbTileForms.count, base.count == Self.baseTileForms.count, ([locals] + bulbs + base).allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= group }) else {
             gbs.tiledLighting.key = nil; gbs.tiledLighting.pipelines = nil
             return nil
         }
         gbs.tiledLighting.key = frameKey
+        gbs.tiledLighting.windows = windows
         gbs.tiledLighting.pipelines = (locals, bulbs, base)
         return gbs.tiledLighting.pipelines
     }
@@ -99,7 +109,7 @@ extension IlluminatoramaRenderer {
     /// Sort this frame's tiles into the lists, in the lighting encoder (its bindings are the ones the kernel reads),
     /// and clear the lamps' sum where no lamp reaches.
     func encodeLightingTileLists(_ enc: MTLComputeCommandEncoder, lampSum: MTLTexture) -> Bool {
-        guard let pipe = engine.pipelineCache.pipelineState(name: "illumi_light_tile_lists", device: device) else { return false }
+        guard let pipe = engine.pipelineCache.pipelineState(name: "illumi_light_tile_lists", device: device), let windows = windowMirrorTexture() else { return false }
         let size = Self.lightTileSize
         let tilesWide = (gbs.hdrTexture.width + size - 1) / size, tilesHigh = (gbs.hdrTexture.height + size - 1) / size
         let tiles = tilesWide * tilesHigh, word = MemoryLayout<UInt32>.stride
@@ -120,10 +130,22 @@ extension IlluminatoramaRenderer {
         gbs.tiledLighting.argsThisFrame = args
         enc.setComputePipelineState(pipe)
         enc.setTexture(lampSum, index: 4)
+        enc.setTexture(windows, index: 11)   // and there it stays: `illumi_window_mirror` writes it, the base kernels read it
         enc.setBuffer(lists, offset: 0, index: 17)
         enc.setBuffer(args, offset: 0, index: 18)
         dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh, maxThreadsOverride: Self.lightTileThreadgroupMax)
         return true
+    }
+
+    /// `illumi_window_mirror`'s output, sized to the HDR target.
+    private func windowMirrorTexture() -> MTLTexture? {
+        let w = gbs.hdrTexture.width, h = gbs.hdrTexture.height
+        if let t = gbs.tiledLighting.windowsTexture, t.width == w, t.height == h { return t }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite]; d.storageMode = .private
+        gbs.tiledLighting.windowsTexture = device.makeTexture(descriptor: d)
+        gbs.tiledLighting.windowsTexture?.label = "Illuminatorama.lighting.windowMirror"
+        return gbs.tiledLighting.windowsTexture
     }
 
     /// Run `pipeline` over one list, a threadgroup per tile.

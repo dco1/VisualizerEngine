@@ -215,6 +215,8 @@ kernel void illumi_light_tiles(
 //   list 5  bulbs     — lamps, none of them rectangular: their code alone cost 0.55 ms where nothing ran it (DH-2027)
 //   list 7  bulbs    — as 5, every surface 10 or more opening radii from the lamps that reach it
 //   list 8  bulbs    — as 5, 20 or more: what samples a lamp's opening up close is compiled out (DH-2032)
+//   list 9  mirrors   — an indoor surface smooth enough to show a window, or coated, is in the tile: `illumi_window_mirror` runs on
+//                       these beside the base kernel; elsewhere this kernel writes its answer itself: 0 (DH-2138)
 //   list 6  room, any — nothing but indoor pixels, some of them grained, cloth, leaf or lamp shade
 // `args`: each list's indirect dispatch (the host resets it to 0, 1, 1). `lists`: each list's tiles, x | y << 16.
 kernel void illumi_light_tile_lists(
@@ -226,6 +228,7 @@ kernel void illumi_light_tile_lists(
     texture2d<half, access::sample> gEmission  [[texture(2)]],
     texture2d<half, access::write>  lampSum    [[texture(4)]],
     texture2d<uint, access::sample> gLayer     [[texture(18)]],
+    texture2d<half, access::write>  windows    [[texture(11)]],
     uint2                           tile       [[thread_position_in_grid]])
 {
     uint w = gNormalRgh.get_width(), h = gNormalRgh.get_height();
@@ -256,7 +259,7 @@ kernel void illumi_light_tile_lists(
     // Four texels a call, as `illumi_light_tiles` scans its depth.
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
     float2 invSize = 1.0 / float2(w, h);
-    bool untagged = true, orLeaf = true, coated = false, sheen = false, indoors = false, onlyIndoors = frame.interiorMask != 0u;
+    bool untagged = true, orLeaf = true, coated = false, sheen = false, mirrors = false, indoors = false, onlyIndoors = frame.interiorMask != 0u;
     for (uint y = p0.y; y < p1.y; y += 2u) {
         for (uint x = p0.x; x < p1.x; x += 2u) {
             float2 uv = (float2(x, y) + 1.0) * invSize;
@@ -271,9 +274,17 @@ kernel void illumi_light_tile_lists(
                 uint4 l = gLayer.gather(s, uv);
                 bool4 inRoom = l != 0xFFFFFFFFu && (l & frame.interiorMask) != 0u;
                 indoors = indoors || any(inRoom);
+                if (!mirrors && any(inRoom))
+                    mirrors = any(inRoom && tag >= 0.5h && (em > 0.03h || gNormalRgh.gather(s, uv, int2(0), component::z) < 0.6h));
                 onlyIndoors = onlyIndoors && all(inRoom);
             }
         }
+    }
+    if (mirrors) {
+        lists[9u * capacity + atomic_fetch_add_explicit(&args[9u * 3u], 1u, memory_order_relaxed)] = packed;
+    } else if (indoors) {
+        for (uint y = p0.y; y < p1.y; ++y)
+            for (uint x = p0.x; x < p1.x; ++x) windows.write(half4(0.0h), uint2(x, y));
     }
     uint list = 1u;
     if (onlyIndoors)                                      list = !sheen && untagged ? 2u : 6u;

@@ -1825,6 +1825,7 @@ kernel void illumi_lighting(
     constant AOVUniforms&                   aovU            [[buffer(10), function_constant(kLightingAOVEnabled)]],
     // DH-1985 — the `locals` pass's sum of the tiled lights, read by the `base` pass (split lighting).
     texture2d<half,  access::read>          localLightsIn   [[texture(27), function_constant(kLightingSplitBase)]],
+    texture2d<half,  access::read>          windowsIn       [[texture(11), function_constant(kLightingTiled)]],   // DH-2138
     texture3d<half,  access::sample>        apertureGrid    [[texture(28), function_constant(kLightingApertureGrid)]],
     texture2d<float, access::read>          sunLightIn      [[texture(30), function_constant(kLightingSunPass)]],
     constant ApertureGridParams&            apertureGridP   [[buffer(16), function_constant(kLightingApertureGrid)]],
@@ -3016,7 +3017,15 @@ kernel void illumi_lighting(
             specBandW = max(specBandW, real(gridSpecW));
             // DH-2138 — and the windows themselves, which the grid only blurs. One lookup a pixel: a coat's where there is
             // one (the sharper), else the surface's own. A rough face keeps the blur: it IS that.
-            if (leafCrowns[1].z > 0.0 && gridSpecW > 0.0 && !(nrH.a < 0.5h)) {
+            // On tile lists a kernel of its own has looked them up (`illumi_window_mirror`): that code compiled in here cost
+            // every indoor pixel, 1.9 to 2.6 ms of a 4K frame, whether it ran or not.
+            if (kLightingTiled) {
+                if (gridSpecW > 0.0 && !(nrH.a < 0.5h)) {
+                    const real4 win = real4(windowsIn.read(gid));      // a = the share of the room they take the place of
+                    if (le.coatOn && giCoat.a > 0.0) giCoat.rgb = giCoat.rgb * (1.0 - real(gridSpecW) * win.a) + win.rgb * real(gridSpecW);
+                    else specEnv = specEnv * (1.0 - gridSpecW * float(win.a)) + float3(win.rgb) * (gridSpecW / max(frame.iblIntensity, 1e-4));
+                }
+            } else if (leafCrowns[1].z > 0.0 && gridSpecW > 0.0 && !(nrH.a < 0.5h)) {
                 const bool inCoat = le.coatOn && giCoat.a > 0.0;
                 const float winR = inCoat ? float(le.coatRoughness) : float(roughness);
                 // What a bare dielectric seen face on sends back of a window is lost in its own colour.
@@ -3556,6 +3565,89 @@ kernel void illumi_sun_light(
             lit *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos + N * 2e-3, Ld);
     }
     out.write(float4(lit, sharp, 0.0, 0.0), gid);
+}
+
+// ── The windows in a room's smooth surfaces, as a kernel of their own (Daydream DH-2138) ────────────
+// `windowReflection` for each pixel of the tiles that hold such a surface, and how much of it that surface shows; term
+// for term what `illumi_lighting` works out for itself off the tile lists. rgb = the windows' radiance, a = the share of the
+// room's own reflection they take the place of; both still to be scaled by the grid's share, which only that kernel knows.
+kernel void illumi_window_mirror(
+    texture2d<half,  access::read>          gAlbedoMet      [[texture(0)]],
+    texture2d<half,  access::read>          gNormalRgh      [[texture(1)]],
+    texture2d<half,  access::read>          gEmission       [[texture(2)]],
+    depth2d<float,   access::read>          gDepth          [[texture(3)]],
+    texturecube<half, access::sample>       irradianceCube  [[texture(7)]],
+    texturecube<half, access::sample>       prefilteredCube [[texture(8)]],
+    texture2d<half,  access::sample>        dfgLUT          [[texture(10)]],
+    texture2d<half,  access::write>         out             [[texture(11)]],
+    texture2d<uint,  access::read>          gLayer          [[texture(18)]],
+    texture2d<half,  access::read>          gMaterial       [[texture(21)]],
+    texture2d<uint,  access::read>          gMaterialLayer  [[texture(26)]],
+    constant FrameUniforms&                 frame           [[buffer(0)]],
+    const device float4*                    layerInstances  [[buffer(2)]],
+    const device AreaLight*                 areaLights      [[buffer(4)]],
+    constant LiveGIGrid&                    liveGI          [[buffer(14)]],
+    const device LiveGIProbe*               liveGIProbes    [[buffer(15)]],
+    const device uint*                      tileList        [[buffer(17)]],
+    constant float4*                        leafCrowns      [[buffer(20)]],
+    uint2                                   tileSlot        [[threadgroup_position_in_grid]],
+    uint2                                   inTile          [[thread_position_in_threadgroup]]
+) {
+    uint t = tileList[tileSlot.x], w = gNormalRgh.get_width(), h = gNormalRgh.get_height();
+    uint2 gid = uint2(t & 0xFFFFu, t >> 16u) * kLightTileSize + inTile;
+    if (gid.x >= w || gid.y >= h) return;
+    half4 result = half4(0.0h);
+    const float depth = gDepth.read(gid);
+    const half4 nrH = gNormalRgh.read(gid);
+    const uint layer = gLayer.read(gid).r;
+    if (leafCrowns[1].z > 0.0 && depth < 0.99999 && nrH.a >= 0.5h && layer != 0xFFFFFFFFu && (layer & frame.interiorMask) != 0u) {
+        const uint frameFlags = frame.frameFlags & kLightingFlagMask;
+        const half4 amH = gAlbedoMet.read(gid), emH = gEmission.read(gid);
+        const float roughness = max(0.045, float(nrH.b));
+        const float3 N = octDecode(float2(nrH.rg));
+        float2 ndc = (float2(gid) + 0.5) / float2(w, h) * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+        const float3 P = worldPosFromDepth(ndc, depth, frame.invViewProjection);
+        const float3 V = frame.diagramParams.w > 0.5 ? normalize(frame.invView[2].xyz) : normalize(frame.cameraWorldPos - P);
+        // The surface's layers, as `illumi_lighting` reads them.
+        MaterialLayers ml = illumiMaterialLayersNone();
+        const bool layeredCoat = kLightingDFGLUTEnabled && (frameFlags & kFrameFlagLayeredCoat) != 0u;
+        if ((frameFlags & (kFrameFlagLayeredSpecular | kFrameFlagThinFilm | kFrameFlagTranslucency)) != 0u || layeredCoat)
+            ml = illumiMaterialLayersAt(layerInstances, illumiMaterialLayerSlot(gMaterialLayer.read(gid).r), 0xFFFFFFFFu);
+        if ((frameFlags & kFrameFlagLayeredSpecular) == 0u) ml.spec = false;
+        float ccW = 0.0, ccR = 0.08;
+        if (layeredCoat) {
+            ccW = emH.a > 0.001h ? float(emH.a) : float(ml.coat);
+            ccR = ml.any ? float(ml.coatRoughness) : 0.08;
+            if (!ml.any && frame.extendedGBuffer != 0.0) { float r = float(gMaterial.read(gid).a); if (r > 0.0) ccR = r; }
+            ccR = max(ccR, 0.02);
+        }
+        const bool inCoat = ccW > 0.001 && liveGI.params.w > 0.5;
+        const float winR = inCoat ? ccR : roughness;
+        float shine = 0.0;
+        if (winR < 0.6) {
+            float NdotV = saturate(dot(N, V));
+            if (inCoat) {
+                if ((frameFlags & kFrameFlagNormalFootprint) != 0u) NdotV = footprintReflectionNdotV(gNormalRgh, gDepth, gid, w, h, depth, N, V);
+                constexpr sampler lutSampler(filter::linear, address::clamp_to_edge);
+                shine = saturate(ccW) * saturate(layeredEnvSpecular(float3(illumiCoatF0(ml)), float2(dfgLUT.sample(lutSampler, float2(NdotV, ccR)).xy)).x);
+            } else {
+                LayeredEnergy le = layeredOff();
+                le.dielectricF0 = real3(ccW > 0.001 ? illumiDielectricF0UnderCoat(ml, ccW) : illumiDielectricF0(ml));
+                const float3 F0 = layeredBaseF0(le, float3(amH.rgb), illumiUnpackMetallic(amH.a));
+                shine = max(F0.x, max(F0.y, F0.z)) + pow(1.0 - NdotV, 5.0);
+            }
+        }
+        const float k = (1.0 - smoothstep(0.4f, 0.6f, winR)) * smoothstep(0.03f, 0.045f, shine);
+        if (k > 0.0) {
+            const float4 win = windowReflection(areaLights, frame.areaLightCount, layer, P, N, reflect(-V, N), winR,
+                                                winR * (float(max(frame.iblPrefilteredMipCount, 1u)) - 1.0), leafCrowns, frame, gDepth, gid,
+                                                frame.directionalLightColor, normalize(frame.directionalLightDir), liveGIProbes, liveGI,
+                                                prefilteredCube, irradianceCube);
+            result = half4(half3(win.rgb * k), half((1.0 - win.a) * k));
+        }
+    }
+    out.write(result, gid);
 }
 
 /// The farthest caster in each `kSunFarCell`² cell of one cascade (Daydream DH-2024): the greatest depth stored there.
