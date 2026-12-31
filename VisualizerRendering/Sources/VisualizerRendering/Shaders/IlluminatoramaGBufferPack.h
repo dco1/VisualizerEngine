@@ -107,7 +107,10 @@ static inline __attribute__((always_inline)) GBufferOut illumiGBufferPack(
     // specular highlight (the wet-canopy cue) while staying well short of
     // plastic. Gated by the foliage flag (w < 0.5 ⇒ foliage) → exact no-op for
     // every non-foliage surface and every scene that ships vertex alpha 1.
-    float matRough = (foliageFlag < 0.5h) ? min(roughness, 0.46) : roughness;
+    // Not a leaf of the physical model: its host gives each plant a roughness, and the cap put the same gloss on all of them. Seen toward
+    // the sun every flat card facing it turned white, a crown dusted with snow (Daydream DH-2145).
+    const bool ownGloss = foliageFlag > half(kLeafPhysicalTagMin) && frame.leafTransmittanceRatio > 0.0f;
+    float matRough = (foliageFlag < 0.5h && !ownGloss) ? min(roughness, 0.46) : roughness;
     // Phase 7c — grain anisotropy, and the reason it had never done anything on this
     // path. The deferred lighting pass reads `(w - 1)` as the anisotropy amount when
     // `w > 1.001h` (IlluminatoramaLighting.metal), and the superquadric impostor path
