@@ -3,7 +3,7 @@ import Metal
 
 /// Tile-listed split lighting's pipelines and buffers (`IlluminatoramaRenderer+TiledLighting.swift`).
 struct IlluminatoramaTiledLighting {
-    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on lists 5, 7, 8; `base` on lists 1...4 (full, room, outdoors, garden) 6 (room with any material).
+    /// `locals` runs on list 0 and `bulbs` (no rectangular light in it) on lists 5, 7, 8; `base` on `baseTileLists`: 1...4 (full, room, outdoors, garden), 6 and 10 (room, yard with any material).
     typealias Pipelines = (locals: MTLComputePipelineState, bulbs: [MTLComputePipelineState], base: [MTLComputePipelineState])
     var key: String?
     var pipelines: Pipelines?
@@ -45,21 +45,21 @@ extension IlluminatoramaRenderer {
         return (0..<Self.tileListCount).map { Int(p[$0 * 3]) }
     }
 
-    static let tileListCount = 10
+    static let tileListCount = 11
     /// The list each `bulbs` kernel runs on, and what its tiles cannot contain: rectangular lights (`kLFArea`), a surface within
     /// 10 opening radii of a lamp (bit 21), within 20 (bit 22).
     static let bulbTileForms: [(list: Int, clear: UInt32)] = [(5, 1 << 2), (7, 1 << 2 | 1 << 21), (8, 1 << 2 | 3 << 21)]
     /// The list each entry of `baseTileForms` runs on.
-    static let baseTileLists = [1, 2, 3, 4, 6]
+    static let baseTileLists = [1, 2, 3, 4, 6, 10]
     /// The tiles `illumi_window_mirror` runs on, beside their base list (DH-2138).
     static let mirrorTileList = 9
     /// What each base list's tiles cannot contain (feature bits, IlluminatoramaLighting.metal `kLF…`), in `baseTileLists` order:
-    /// full, room, outdoors, garden, room with any material. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces;
+    /// full, room, outdoors, garden, room with any material, yard with any material. Bits 10, 11, 12: leaves, plush, lamp shades; bit 5: indoor surfaces;
     /// bit 14: surfaces outside every room (their grid lookup was compiled into every wall: 0.4 ms of a 4K kitchen).
     static let baseTileForms: [(clear: UInt32, noSky: Bool)] = {
         let special = IlluminatoramaLeanMaterials.all.subtracting(.coat).rawValue | 1 << 11 | 1 << 12
         let leaf: UInt32 = 1 << 10, indoor: UInt32 = 1 << 5, openAir: UInt32 = 1 << 14, coat = IlluminatoramaLeanMaterials.coat.rawValue
-        return [(0, false), (special | leaf | openAir, true), (special | leaf | indoor, true), (special | coat | indoor, false), (openAir, true)]
+        return [(0, false), (special | leaf | openAir, true), (special | leaf | indoor, true), (special | coat | indoor, false), (openAir, true), (indoor, false)]
     }()
 
     /// The kernels, or nil: off, or one is still compiling (split lighting covers the whole frame meanwhile).

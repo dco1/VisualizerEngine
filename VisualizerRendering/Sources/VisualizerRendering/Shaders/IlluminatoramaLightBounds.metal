@@ -218,6 +218,7 @@ kernel void illumi_light_tiles(
 //   list 9  mirrors   — an indoor surface smooth enough to show a window, or coated, is in the tile: `illumi_window_mirror` runs on
 //                       these beside the base kernel; elsewhere this kernel writes its answer itself: 0 (DH-2138)
 //   list 6  room, any — nothing but indoor pixels, some of them grained, cloth, leaf or lamp shade
+//   list 10 yard, any — no indoor pixel, whatever else: leaves before a varnished fence or deck were list 1's, with a room's code (DH-2141)
 // `args`: each list's indirect dispatch (the host resets it to 0, 1, 1). `lists`: each list's tiles, x | y << 16.
 kernel void illumi_light_tile_lists(
     constant FrameUniforms&         frame      [[buffer(0)]],
@@ -290,5 +291,6 @@ kernel void illumi_light_tile_lists(
     if (onlyIndoors)                                      list = !sheen && untagged ? 2u : 6u;
     else if (!sheen && untagged && !indoors)              list = 3u;
     else if (!sheen && orLeaf && !coated && !indoors)     list = 4u;
+    else if (!indoors)                                    list = 10u;
     lists[list * capacity + atomic_fetch_add_explicit(&args[list * 3u], 1u, memory_order_relaxed)] = packed;
 }
