@@ -52,6 +52,8 @@ public struct IlluminatoramaYardWall: Equatable, Sendable {
 extension IlluminatoramaRenderer {
     /// `VIZ_YARD_MIRROR=0`: floors out of doors mirror the open sky past the house, as before (DH-2136).
     nonisolated(unsafe) public static var yardMirrored = getenv("VIZ_YARD_MIRROR").map { atoi($0) != 0 } ?? true
+    /// `VIZ_WINDOW_MIRROR=0`: glossy surfaces indoors reflect their room as a blur, without its windows, as before (DH-2138).
+    nonisolated(unsafe) public static var windowsMirrored = getenv("VIZ_WINDOW_MIRROR").map { atoi($0) != 0 } ?? true
     static var maxYardWalls: Int { 48 }
     /// The most crowns one frame carries: `setBytes`' 4 KB, with the walls.
     public static var maxLeafCrowns: Int { 64 }
@@ -90,6 +92,7 @@ extension IlluminatoramaRenderer {
                 }
             }
         }
+        rows[1].z = Self.windowsMirrored ? 1 : 0   // read only where the live view's grid lights a room
         enc.setBytes(rows, length: rows.count * MemoryLayout<SIMD4<Float>>.stride, index: 20)
     }
 }

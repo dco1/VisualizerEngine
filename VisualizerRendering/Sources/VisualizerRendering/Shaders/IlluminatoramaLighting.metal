@@ -1482,6 +1482,93 @@ __attribute__((noinline)) static float illumiContactShadow(
     return illumiContactShadowInline(gDepth, frame, viewPos, LviewN, dims, originPx, lengthWS, steps, thickness, ndotl);
 }
 
+/// Daydream DH-2138 — what of the way from `P` to a window at `P + R · reach` something ON SCREEN stands in, 0…1: a tub
+/// between a floor and the window behind it. Ten depth reads, closer together near the surface; no memory, no noise.
+__attribute__((noinline)) static float reflectionBlocked(depth2d<float, access::read> gDepth, constant FrameUniforms& frame,
+                                                         float3 P, float3 N, float3 R, float reach, uint2 dims, uint2 originPx) {
+    const float kDeep = 0.9;        // how deep a thing is taken to be behind the face seen, metres
+    const uint steps = 10u;
+    float3 v0 = (frame.view * float4(P, 1.0)).xyz, d = (frame.view * float4(R, 0.0)).xyz, n = (frame.view * float4(N, 0.0)).xyz;
+    float blocked = 0.0;
+    for (uint i = 1u; i <= steps; ++i) {
+        float u = float(i) / float(steps + 1u), s = reach * u * u;
+        float3 v = v0 + d * s;
+        float4 clip = frame.projection * float4(v, 1.0);
+        if (clip.w <= 1e-4) break;
+        float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+        if (any(uv < 0.0) || any(uv >= 1.0)) break;
+        uint2 px = min(uint2(uv * float2(dims)), dims - 1u);
+        if (all(px == originPx)) continue;
+        float z = gDepth.read(px);
+        if (z >= 0.99999) continue;
+        float2 c = (float2(px) + 0.5) / float2(dims);
+        float4 q = frame.invProjection * float4(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, z, 1.0);
+        float3 seen = q.xyz / q.w;
+        float behind = seen.z - v.z, above = dot(seen - v0, n);
+        blocked = max(blocked, smoothstep(0.02, 0.08, behind) * (1.0 - smoothstep(kDeep * 0.7, kDeep, behind)) * smoothstep(0.01, 0.05, above));
+    }
+    return blocked;
+}
+
+/// The share of a lobe of half width `s` round `x` that falls within ±`h` (one axis, a box lobe): 1 well inside, and
+/// h / s where the lobe is the wider of the two.
+static inline float lobeWithin(float x, float h, float s) {
+    return saturate((x + h) / (2.0 * s) + 0.5) - saturate((x - h) / (2.0 * s) + 0.5);
+}
+
+/// Daydream DH-2138 — the WINDOWS of a surface's own room in its reflection, which the live view's light grid only holds
+/// as a blur: the sky and the yard along `R`, through each opening's rectangle. rgb = their radiance by the share of the
+/// lobe they fill, a = the share left for the room. No ray is cast: what stands in front of a window is not seen.
+__attribute__((noinline)) static float4 windowReflection(const device AreaLight* areaLights, uint count, uint fragLayer, float3 P, float3 N, float3 R,
+                               float roughness, float lod, constant float4* crowns, constant FrameUniforms& frame,
+                               depth2d<float, access::read> gDepth, uint2 gid,
+                               float3 sunColor, float3 Ld, const device LiveGIProbe* probes, LiveGIGrid grid,
+                               texturecube<half> prefilteredCube, texturecube<half> irradianceCube) {
+    constexpr sampler s(filter::linear, mip_filter::linear);
+    const float spread = 0.01 + 1.3 * roughness * roughness;
+    float filled = 0.0, through = 0.0;
+    float3 Pw = P;
+    for (uint i = 0; i < count; ++i) {
+        const device AreaLight& al = areaLights[i];
+        if (al.isAperture <= 0.5 || (al.layerMask & fragLayer) == 0u) continue;
+        float3 ex = al.ex, ey = al.ey, n = cross(ex, ey), d = float3(al.center) - P;
+        float toward = dot(R, n), off = dot(d, n);
+        if (toward >= 0.0 || off >= 0.0) continue;     // the reflection leaves by it, from the room's side
+        float t = off / toward;
+        float3 at = R * t - d;
+        float hx = length(ex), hy = length(ey), soft = max(t * spread, 0.004);
+        float c = lobeWithin(dot(at, ex) / hx, hx, soft) * lobeWithin(dot(at, ey) / hy, hy, soft);
+        if (c <= 0.0) continue;
+        if (c > filled) Pw = P + R * t;
+        filled += c;
+        through += c * (1.0 - saturate(al.apertureOpacity));
+    }
+    if (filled <= 0.002) return float4(0.0, 0.0, 0.0, 1.0);
+    if (filled > 1.0) { through /= filled; filled = 1.0; }
+    const float clear = 1.0 - reflectionBlocked(gDepth, frame, P, N, R, distance(P, Pw), uint2(gDepth.get_width(), gDepth.get_height()), gid);
+    if (clear <= 0.0) return float4(0.0, 0.0, 0.0, 1.0);
+    filled *= clear; through *= clear;
+    const float iblIntensity = frame.iblIntensity;
+    // The sky from the cube, kept clear of its lawn; the ground from the grid's open-air points outside that window, which
+    // hold the deck or the paving that lies there. (The cube's ground is grass whatever the yard is made of.)
+    const float below = saturate(0.5 - R.y / (2.0 * spread + 0.1));
+    float3 up = normalize(float3(R.x, max(R.y, 0.05 + spread), R.z));
+    float3 out = float3(prefilteredCube.sample(s, up, level(lod)).rgb) * iblIntensity;
+    if (below > 0.0) {
+        float4 ground, unused = liveGISampleOutdoorPair(probes, grid, Pw + R * 0.5, float3(0.0, 1.0, 0.0), R, R, &ground);
+        float3 fallback = float3(prefilteredCube.sample(s, R, level(lod)).rgb) * iblIntensity;
+        out = mix(out, mix(fallback, ground.rgb, unused.a), below);
+    }
+    if (crowns[1].x + crowns[0].x > 0.0) {
+        float4 yard = yardReflection(crowns, Pw, R, spread);
+        float3 facing = normalize(float3(-R.x, 0.15, -R.z));
+        // Leaves send back a little plain sky from their gloss beside their own colour.
+        out = out * yard.a + (yard.rgb * 0.8 + 0.02 * (1.0 - yard.a)) * (float3(irradianceCube.sample(s, facing).rgb) * iblIntensity
+                                         + sunColor * (0.3183 * 0.5 * saturate(dot(facing, Ld))));
+    }
+    return float4(out * through, 1.0 - filled);
+}
+
 // ── DEFOCUS-AWARE SHADING RATE (opt-in, `lightingDefocusShadingMinCoC`, VZ-0197) ─────────────
 //
 // Where the lens will spread every pixel over a disc ≥ `frame.lightingCoarseMinCoC` px in radius
@@ -2927,6 +3014,22 @@ kernel void illumi_lighting(
             if (liveGI.params.w > 0.5) giCoat = real4(float4(giR.rgb, gridSpecW));
             specEnv = mix(specEnv, giR.rgb / max(frame.iblIntensity, 1e-4), gridSpecW);
             specBandW = max(specBandW, real(gridSpecW));
+            // DH-2138 — and the windows themselves, which the grid only blurs. One lookup a pixel: a coat's where there is
+            // one (the sharper), else the surface's own. A rough face keeps the blur: it IS that.
+            if (leafCrowns[1].z > 0.0 && gridSpecW > 0.0 && !(nrH.a < 0.5h)) {
+                const bool inCoat = le.coatOn && giCoat.a > 0.0;
+                const float winR = inCoat ? float(le.coatRoughness) : float(roughness);
+                // What a bare dielectric seen face on sends back of a window is lost in its own colour.
+                const float shine = inCoat ? float(le.coatWeight * le.coatEnvAlbedo) : max(float(F0.x), max(float(F0.y), float(F0.z))) + float(pow(1.0 - saturate(float(dot(N, V))), 5.0));
+                const float winK = gridSpecW * (1.0 - smoothstep(0.4f, 0.6f, winR)) * smoothstep(0.03f, 0.045f, shine);
+                if (winK > 0.0) {
+                    float4 win = windowReflection(areaLights, frame.areaLightCount, fragLayer, worldPos, N, R, winR, winR * (mipCount - 1.0),
+                                                  leafCrowns, frame, gDepth, gid, frame.directionalLightColor, Ld, liveGIProbes, liveGI,
+                                                  prefilteredCube, irradianceCube);
+                    if (inCoat) giCoat.rgb = mix(giCoat.rgb, giCoat.rgb * real(win.a) + real3(win.rgb), real(winK));
+                    else specEnv = mix(specEnv, specEnv * win.a + win.rgb / max(frame.iblIntensity, 1e-4), winK);
+                }
+            }
         }
         float3 specularIBL;
         if (kLightingDFGLUTEnabled) {  // function_constant(2)
