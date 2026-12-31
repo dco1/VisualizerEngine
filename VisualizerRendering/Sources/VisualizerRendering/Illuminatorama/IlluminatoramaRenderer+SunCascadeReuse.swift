@@ -129,13 +129,30 @@ extension IlluminatoramaRenderer {
         case reuse
         /// Re-rasterise only this texel rectangle (cleared to the far plane first).
         case region(MTLScissorRect)
+        /// Copy the map to its new place and rasterise only these rectangles (DH-2143).
+        case slide(SunMapSlide, [MTLScissorRect])
         case full
+
+        /// The rectangles it draws; empty = the whole map.
+        var rects: [MTLScissorRect] {
+            switch self {
+            case .region(let r): return [r]
+            case .slide(_, let r): return r
+            case .reuse, .full: return []
+            }
+        }
+
+        private static func same(_ x: MTLScissorRect, _ y: MTLScissorRect) -> Bool {
+            x.x == y.x && x.y == y.y && x.width == y.width && x.height == y.height
+        }
 
         static func == (a: CascadePlan, b: CascadePlan) -> Bool {
             switch (a, b) {
             case (.reuse, .reuse), (.full, .full): return true
             case (.region(let x), .region(let y)):
-                return x.x == y.x && x.y == y.y && x.width == y.width && x.height == y.height
+                return same(x, y)
+            case (.slide(let s, let x), .slide(let t, let y)):
+                return s == t && x.count == y.count && zip(x, y).allSatisfy(same)
             default: return false
             }
         }
@@ -184,12 +201,26 @@ extension IlluminatoramaRenderer {
         for c in 0..<count {
             let vp = shd.cascadeVPs[c]
             guard let last = shd.lastCascadeVPs[c] else { verdicts[c] = "state"; continue }
-            guard last == vp else { verdicts[c] = "matrix"; continue }
+            let slide = shd.cascadeSlides[c].flatMap { $0.from == last ? $0 : nil }
+            guard last == vp || slide != nil else { verdicts[c] = "matrix"; continue }
             let clip = IlluminatoramaClipVolume(vp)
             let detail = shd.cascadeDetailChange[c]
             if shd.cascadeChange.unbounded || detail.unbounded { verdicts[c] = "caster-unbounded"; continue }
             guard let live else { verdicts[c] = "gpu"; continue }
             let dirty = (shd.cascadeChange.bounds + detail.bounds + live).filter { !clip.excludes($0) }
+            if let slide, last != vp {
+                guard shd.shadowRegionClearPipeline != nil else { verdicts[c] = "matrix"; continue }
+                var rects = slide.strips(size.0)
+                if !dirty.isEmpty {
+                    guard sunCascadeRegionEnabled, let r = Self.texelRect(of: dirty, vp: vp, width: size.0, height: size.1) else { verdicts[c] = "caster"; continue }
+                    rects.append(r)
+                }
+                let share = Double(rects.reduce(0) { $0 + $1.width * $1.height }) / Double(max(1, size.0 * size.1))
+                guard share <= Self.cascadeRegionMaxFraction else { verdicts[c] = "slide-wide"; continue }
+                plans[c] = .slide(slide, rects)
+                verdicts[c] = String(format: "slide %.1f%%", share * 100)
+                continue
+            }
             if dirty.isEmpty { plans[c] = .reuse; continue }
             guard sunCascadeRegionEnabled, shd.shadowRegionClearPipeline != nil,
                   let rect = Self.texelRect(of: dirty, vp: vp, width: size.0, height: size.1) else {
@@ -273,13 +304,6 @@ extension IlluminatoramaRenderer {
         m.columns.1 = SIMD4(0, 1 / hy, 0, 0)
         m.columns.3 = SIMD4(-cx / hx, -cy / hy, 0, 1)
         return m * vp
-    }
-
-    /// Clear `r` of the bound slice to the far plane: the region pass loads the slice, so only the
-    /// rectangle is redrawn and everything outside it keeps last frame's depth.
-    func encodeCascadeRegionClear(_ enc: MTLRenderCommandEncoder, _ r: MTLScissorRect) {
-        encodeShadowRegionClear(enc, r)
-        staticSkipStats.sunCascadePassesPartial += 1
     }
 
     /// Clear `r` of the bound depth slice to the far plane and leave the scissor on `r` — the start

@@ -42,21 +42,23 @@ extension IlluminatoramaRenderer {
         // DH-1668 — a cascade whose matrix held and that no changed caster reaches keeps its map;
         // one a change DOES reach re-rasterises only the rectangle the change projects to
         // (+SunCascadeReuse.swift). Skipping the pass skips its `.clear` too, so the slice keeps it.
-        let plans = takeSunCascadePlans()
+        var plans = takeSunCascadePlans()
+        if shadowsEnabled {   // DH-2143 — a map that cannot be copied after all is drawn whole
+            for c in 0..<active { if case .slide(let s, _) = plans[c], !encodeSunMapSlide(cb, cascade: c, s) { plans[c] = .full } }
+        }
         // DH-1684 — every cascade this frame rasterises gets its draws written by one GPU dispatch
         // first (+GPUShadowDraws.swift); the loop below then draws only what that path leaves it.
-        var gpuView: [Int: Int] = [:]
+        var gpuView: [Int: Int] = [:]   // each cascade's first view; one a rectangle where it draws only parts
         var gpuBatch: GPUShadowBatch?
         if shadowsEnabled {
             var specs: [GPUShadowViewSpec] = []
             for cascade in 0..<active {
                 if case .reuse = plans[cascade] { continue }
-                var region: MTLScissorRect?
-                if case .region(let r) = plans[cascade] { region = r }
-                let vp = shd.cascadeVPs[cascade]
-                let cullVP = region.map { Self.scissorFrustum(vp, $0, size: shd.shadowMap.width) } ?? vp
+                let vp = shd.cascadeVPs[cascade], rects = plans[cascade].rects
                 gpuView[cascade] = specs.count
-                specs.append(GPUShadowViewSpec(vp: vp, cullVP: visibilityCullingEnabled ? cullVP : nil, sun: true))
+                for cullVP in rects.isEmpty ? [vp] : rects.map({ Self.scissorFrustum(vp, $0, size: shd.shadowMap.width) }) {
+                    specs.append(GPUShadowViewSpec(vp: vp, cullVP: visibilityCullingEnabled ? cullVP : nil, sun: true))
+                }
             }
             gpuBatch = encodeGPUShadowViews(cb, specs, spot: false)
         }
@@ -68,14 +70,16 @@ extension IlluminatoramaRenderer {
                 staticSkipStats.sunCascadePassesSkipped += 1
                 continue
             }
-            var region: MTLScissorRect?
-            if case .region(let r) = plan { region = r }
+            var slid = false
+            if case .slide = plan { slid = true }
+            let regions: [MTLScissorRect?] = plan.rects.isEmpty ? [nil] : plan.rects
+            if plan == .full { shd.cascadeDrawnWhole[cascade] = shd.cascadeTurnClock }
             noteCascadeRendered(cascade, nil)   // re-armed once it is drawn
             gbs.sunFarthest.stale |= 1 << UInt32(cascade)   // DH-2024
             let pass = MTLRenderPassDescriptor()
             pass.depthAttachment.texture = shd.shadowMap
             pass.depthAttachment.slice = cascade
-            pass.depthAttachment.loadAction = region == nil ? .clear : .load
+            pass.depthAttachment.loadAction = regions[0] == nil ? .clear : .load
             pass.depthAttachment.storeAction = .store
             pass.depthAttachment.clearDepth = 1.0
 
@@ -84,7 +88,11 @@ extension IlluminatoramaRenderer {
             // Disabled → the clear above already made this a fully-lit slice; no draws.
             guard shadowsEnabled, cascade < active else { enc.endEncoding(); continue }
             noteCascadeRendered(cascade, shd.cascadeVPs[cascade])
-            if let region { encodeCascadeRegionClear(enc, region) } else { staticSkipStats.sunCascadePassesRendered += 1 }
+            if slid { staticSkipStats.sunCascadePassesSlid += 1 } else if regions[0] != nil { staticSkipStats.sunCascadePassesPartial += 1 }
+            else { staticSkipStats.sunCascadePassesRendered += 1 }
+            for (part, region) in regions.enumerated() {
+            let view: IlluminatoramaShadowView = slid ? .cascadePart(cascade, part) : .cascade(cascade)
+            if let region { encodeShadowRegionClear(enc, region) }
             enc.setRenderPipelineState(shd.shadowPipeline)
             var stage = ShadowStage.full   // DH-1487 — the fragment-less pipeline is bound
             enc.setDepthStencilState(gbs.depthState)
@@ -127,15 +135,16 @@ extension IlluminatoramaRenderer {
                 enc.setVertexBuffer(inst.buffer, offset: inst.offset, index: 2)
                 bindShadowCaster(mesh, enc, stage: &stage,   // DH-1487 — near cascades only
                                  cutoutAllowed: cascade < leafCutoutShadowCascades)
-                enc.drawMesh(mesh, instanceCount: group.count, pass: .shadow, view: .cascade(cascade))
+                enc.drawMesh(mesh, instanceCount: group.count, pass: .shadow, view: view)
             }
             if let gpuBatch, let vi = gpuView[cascade] {
                 // Depth-only: the map is the per-texel minimum whatever the order, so the CPU-drawn
                 // groups go first and the GPU-written commands after them.
                 for gi in gpuBatch.fallback { drawGroup(gi) }
-                executeGPUShadowView(enc, gpuBatch, view: vi, cull: &cull)
+                executeGPUShadowView(enc, gpuBatch, view: vi + part, cull: &cull)
             } else {
                 for gi in gbs.meshGroups.indices { drawGroup(gi) }
+            }
             }
             enc.endEncoding()
         }
@@ -233,6 +242,8 @@ extension IlluminatoramaRenderer {
             // one frame of camera motion stays inside.
             let margin = c == 0 ? sunNearCascadeTurnMargin : sunCascadeTurnMargin
             let drift = center - (shd.lastSliceCenters[c] ?? center)   // where the slice is heading
+            var place: SunMapPlace?
+            shd.cascadeSlides[c] = nil
             shd.lastSliceCenters[c] = center
             let takesTurns = turns > 1 && (c >= 1 || margin > 0) && !taaEnabled
             if takesTurns {
@@ -269,6 +280,10 @@ extension IlluminatoramaRenderer {
                 }
                 let needed = radius
                 radius = ceil(radius * (1 + margin) * 16) / 16
+                let slides = c > 0 && sunMapsSlide(turns: turns)
+                // A sixteenth either way is the rounding, not the view: the map keeps the texels it has.
+                let before = shd.heldCascadeFits[c].flatMap { $0.toLight == toLight && $0.mapWidth == shd.shadowMap.width ? $0 : nil }
+                if slides, let was = before?.radius, was >= radius, was <= radius + 2.0 / 16 { radius = was }
                 // DH-2037 — fitted ahead of a moving view, with the slice at the trailing edge: the same margin lasts
                 // twice as long. Never further than the margin, so the map covers this frame's slice whole.
                 let speed = simd_length(drift)
@@ -277,6 +292,15 @@ extension IlluminatoramaRenderer {
                     let lead = slice?.lead(axes.map(drift), radius: radius, guardTexels: Self.sunMapGuardTexels, mapWidth: shd.shadowMap.width)
                     if let lead, lead.travel > 1.9 * (radius - needed) { center = axes.world(lead.center) }
                     else { center += drift / speed * (radius - needed) * 0.9 }
+                }
+                if slides {
+                    let axes = SunLightAxes(toLight: toLight)
+                    let to = sunMapPlace(axes.map(center), radius: radius, drift: axes.map(drift), after: before?.place)
+                    place = to
+                    if let from = before?.place, from.radius == to.radius, from.top == to.top, let vp = before?.vp,
+                       shd.cascadeTurnClock - shd.cascadeDrawnWhole[c] < Self.sunMapWholeFrames {
+                        shd.cascadeSlides[c] = SunMapSlide(from: vp, dx: to.x - from.x, dy: to.y - from.y)
+                    }
                 }
             }
 
@@ -341,7 +365,7 @@ extension IlluminatoramaRenderer {
             // the jitter's world-space magnitude from cascade 0's (finest) texel once, then convert
             // that SAME world shift into each cascade's own NDC units — every cascade moves
             // together, so the blend stays seamless.
-            var cascadeVP = lightProj * lightView
+            var cascadeVP = place?.matrix(SunLightAxes(toLight: toLight), mapWidth: shd.shadowMap.width) ?? lightProj * lightView
             if taaEnabled {
                 if c == 0 { jitterTexelWorld0 = 2 * radius / Float(shd.shadowMap.width) }
                 let jh2 = Self.halton(pfx.taaFrameIndex &+ 1, base: 2) - 0.5
@@ -354,7 +378,7 @@ extension IlluminatoramaRenderer {
             }
             shd.cascadeVPs[c] = cascadeVP
             shd.heldCascadeFits[c] = takesTurns
-                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width, drawn: shd.cascadeTurnClock, eye: camera.position)
+                ? ShadowState.HeldCascadeFit(vp: cascadeVP, center: center, radius: radius, toLight: toLight, mapWidth: shd.shadowMap.width, drawn: shd.cascadeTurnClock, eye: camera.position, place: place)
                 : nil
             shd.cascadeRoom[c] = nil
         }
@@ -978,8 +1002,13 @@ final class ShadowState {
         /// The clock when it was drawn, and the room it had left the frame before last (`cascadeDeadline`).
         var drawn: Int; var lastRoom: Float = -1
         /// Where the camera stood (`turnsOnTheSpot`).
-        var eye = SIMD3<Float>.zero }
+        var eye = SIMD3<Float>.zero
+        /// Its place on the grid the maps slide over (`sunMapsSlide`).
+        var place: SunMapPlace? }
     var heldCascadeFits: [HeldCascadeFit?] = Array(repeating: nil, count: 3)
+    /// DH-2143 (+SunCascadeSlide.swift): where this frame's map came from, if from the one before; the clock when each was last drawn whole.
+    var cascadeSlides: [SunMapSlide?] = [nil, nil, nil], cascadeDrawnWhole = [0, 0, 0]
+    var slideScratch: MTLTexture?
     var cascadeTurnClock = 0
     /// Where the camera stood last frame (`turnsOnTheSpot`).
     var lastCascadeEye: SIMD3<Float>?

@@ -10,6 +10,11 @@ public enum IlluminatoramaShadowView: Hashable, Sendable {
     case spot(Int)
     /// Point-light cube face slice (cube × 6 + face).
     case point(Int)
+    /// One of the strips a slid sun cascade draws (cascade, strip; DH-2143).
+    case cascadePart(Int, Int)
+
+    /// The view a mesh with no record for this one is asked for next: a strip is drawn as its cascade is.
+    var whole: IlluminatoramaShadowView? { if case .cascadePart(let c, _) = self { return .cascade(c) }; return nil }
 }
 
 extension IlluminatoramaRenderer {
@@ -32,6 +37,8 @@ extension IlluminatoramaRenderer {
                 if Self.keptShadowMapsNeedNoViews, plans?[c] == .reuse { continue }
                 if case .region(let r)? = plans?[c], size > 0 {
                     out.append((.cascade(c), Self.scissorFrustum(shd.cascadeVPs[c], r, size: size)))
+                } else if case .slide(_, let rects)? = plans?[c], size > 0 {
+                    for (i, r) in rects.enumerated() { out.append((.cascadePart(c, i), Self.scissorFrustum(shd.cascadeVPs[c], r, size: size))) }
                 } else { out.append((.cascade(c), shd.cascadeVPs[c])) }
             }
         }

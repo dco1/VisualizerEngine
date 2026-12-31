@@ -112,6 +112,9 @@ public final class GrassTileField {
     /// Sun cascades from this one outward draw NO blades (3 = every cascade draws them, as shipped).
     /// A look lever: 1 keeps blade shadows in the nearest cascade only, 0 drops them (DH-1772).
     public var shadowCascadeLimit = 3 { didSet { if shadowCascadeLimit != oldValue { applyShadowCascadeLimit() } } }
+    /// true: a `step` waits for the host to encode it into the frame that draws it (`encodePending`). In a command buffer of its own it
+    /// ran as soon as the frame BEFORE was done with the blades, in the middle of that frame's lighting (Daydream DH-2146).
+    public var joinsFrame = false
     /// Generates actually encoded (a skipped step does not count).
     public private(set) var generateCount = 0
     private let resetPipeline: MTLComputePipelineState
@@ -264,16 +267,32 @@ public final class GrassTileField {
             return
         }
         let onlyCamera = lastStep.map { $0.count > 6 && Array($0[3 ... 5]) == Array(asked[3 ... 5]) } ?? false
-        encodeGenerate(camera: camera, time: time, windScale: windScale)
+        encodeGenerate(camera: camera, time: time, windScale: windScale, joins: joinsFrame)
         if onlyCamera, Self.sunMapsHoldThroughCameraSteps, let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, true) }
         lastStep = asked
     }
 
-    private func encodeGenerate(camera: SIMD3<Float>, time: Float, windScale: Float = 1, viewCull: Bool = true) {
-        guard let cb = engine.commandQueue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder() else { return }
-        cb.label = "GrassTiles.generate"
-        enc.label = "GrassTiles.generate"
+    private var alone: MTLEvent?, turns: UInt64 = 0
+    /// What a `step` asked for while `joinsFrame` is on, until a frame encodes it.
+    private var pending: (frame: (uniforms: MTLBuffer, blocks: MTLBuffer), list: GrassTileBlocks)?
+
+    /// Encode the blades the last `step` asked for into the frame that draws them, ahead of its passes (`joinsFrame`).
+    ///
+    /// It waits for everything encoded before it, so it runs alone. Whenever this pass overlapped other GPU work, the leaf cut of its own
+    /// frame or the lighting of the frame before, every later pass of the frame ran 2–8 % slower on an M1 Max: 0.7 ms of a 3840 x 2160
+    /// frame, for the same picture. Not the order of the blades or of the leaves (both held fixed, no change). Passes that compute lose
+    /// most and passes that read memory least, which looks like a lower clock; the chip does not report one.
+    public func encodePending(_ cb: MTLCommandBuffer) {
+        guard !isTornDown, let p = pending else { return }
+        if alone == nil { alone = engine.device.makeEvent() }
+        if let alone { turns += 1; cb.encodeSignalEvent(alone, value: turns); cb.encodeWaitForEvent(alone, value: turns) }
+        let descriptor = renderer?.passTimerDescriptor("grass.generate")
+        guard let enc = descriptor.flatMap({ cb.makeComputeCommandEncoder(descriptor: $0) }) ?? cb.makeComputeCommandEncoder() else { return }
+        pending = nil
+        encode(p.frame, p.list, enc)
+    }
+
+    private func encodeGenerate(camera: SIMD3<Float>, time: Float, windScale: Float = 1, viewCull: Bool = true, joins: Bool = false) {
         lastStep = nil          // whoever generates outside `step` leaves other blades in the buffers
         if let kind = meshHandle?.kind { renderer?.setGPUMeshStill(kind, false) }
         generateCount += 1
@@ -306,6 +325,22 @@ public final class GrassTileField {
             guard let base = src.baseAddress, src.count <= frame.blocks.length else { return }
             frame.blocks.contents().copyMemory(from: base, byteCount: src.count)
         }
+        if joins { pending = (frame, list); return }
+        pending = nil
+        guard let cb = engine.commandQueue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return }
+        cb.label = "GrassTiles.generate"
+        encode(frame, list, enc)
+        cb.addCompletedHandler { [weak self] buf in
+            guard let self else { return }
+            self.timingLock.lock()
+            self._lastGenerateGPUMs = (buf.gpuEndTime - buf.gpuStartTime) * 1000
+            self.timingLock.unlock()
+        }
+        cb.commit()
+    }
+
+    private func encode(_ frame: (uniforms: MTLBuffer, blocks: MTLBuffer), _ list: GrassTileBlocks, _ enc: MTLComputeCommandEncoder) {
+        enc.label = "GrassTiles.generate"
         enc.setComputePipelineState(resetPipeline)
         enc.setBuffer(counterBuffer, offset: 0, index: 0)
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
@@ -321,7 +356,7 @@ public final class GrassTileField {
         for (r, range) in list.ranges.enumerated() where range.count > 0 {
             var dispatch = SIMD4<UInt32>(UInt32(r), UInt32(range.offset), UInt32(range.count), 0)
             enc.setBytes(&dispatch, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 4)
-            let threads = range.count * cells * p.rings[r].bladesPerCell
+            let threads = range.count * cells * params.rings[r].bladesPerCell
             enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: min(threads, pipeline.maxTotalThreadsPerThreadgroup),
                                                                height: 1, depth: 1))
@@ -334,13 +369,6 @@ public final class GrassTileField {
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
         enc.endEncoding()
-        cb.addCompletedHandler { [weak self] buf in
-            guard let self else { return }
-            self.timingLock.lock()
-            self._lastGenerateGPUMs = (buf.gpuEndTime - buf.gpuStartTime) * 1000
-            self.timingLock.unlock()
-        }
-        cb.commit()
     }
 
     /// Four inward-facing planes through the camera bounding its view cone, widened ~20 % so a

@@ -230,6 +230,8 @@ public final class IlluminatoramaRenderer {
         /// DH-1668 — cascades re-rasterised only in the rectangle a change reached (not counted in
         /// `sunCascadePassesRendered`, which counts whole-slice re-renders).
         public var sunCascadePassesPartial = 0
+        /// Maps slid to a new place, only the strips that came into view drawn (DH-2143).
+        public var sunCascadePassesSlid = 0
         /// Daydream DH-1674 — spot/area slices re-rasterised only in the rectangle a change reached
         /// (not counted in `spotShadowPassesRendered`, which counts whole-slice re-renders).
         public var spotShadowPassesPartial = 0

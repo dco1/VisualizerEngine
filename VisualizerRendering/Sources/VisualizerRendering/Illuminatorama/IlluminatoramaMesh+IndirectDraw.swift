@@ -32,7 +32,7 @@ extension MTLRenderCommandEncoder {
                              withSoft: Bool = true) {
         guard !mesh.tracedOnly else { return }
         if let args = mesh.indirectDrawBuffer {
-            let perView = view.flatMap { mesh.shadowViewDrawOffsets.isEmpty ? nil : mesh.shadowViewDrawOffsets[$0] }
+            let perView = view.flatMap { mesh.shadowViewDrawOffsets.isEmpty ? nil : mesh.shadowViewDrawOffsets[$0] ?? $0.whole.flatMap { mesh.shadowViewDrawOffsets[$0] } }
             let offset = pass == .shadow ? (perView ?? mesh.shadowIndirectDrawOffset ?? mesh.indirectDrawOffset)
                                          : mesh.indirectDrawOffset
             drawIndexedPrimitives(type: .triangle, indexType: mesh.indexType,
@@ -118,6 +118,6 @@ public struct IlluminatoramaIndirectRecord: Sendable, Equatable {
     /// The byte offset a pass draws this record from — the same choice the mesh makes for its own.
     func offset(pass: IlluminatoramaDrawPass, view: IlluminatoramaShadowView?) -> Int {
         guard pass == .shadow else { return primary }
-        return view.flatMap { shadowViews[$0] } ?? shadow ?? primary
+        return view.flatMap { shadowViews[$0] ?? $0.whole.flatMap { shadowViews[$0] } } ?? shadow ?? primary
     }
 }

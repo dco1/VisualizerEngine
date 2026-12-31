@@ -66,6 +66,9 @@ final class ShadowKnobs {
     /// While the camera turns on the spot, keep a sun map while the view itself is inside it, not only the ball round it (DH-2039,
     /// +SunCascadeTurns.swift). `VIZ_ILLUMI_SUN_MAP_BALL=1` starts it off.
     var sunCascadeHoldsWholeView = ProcessInfo.processInfo.environment["VIZ_ILLUMI_SUN_MAP_BALL"] != "1"
+    /// A map that runs out of room under a moving camera is slid by whole texels and only the strips that came into view are drawn
+    /// (DH-2143, +SunCascadeSlide.swift). `VIZ_ILLUMI_NO_SUN_MAP_SLIDE=1` starts it off.
+    var sunCascadeSlides = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_SUN_MAP_SLIDE"] != "1"
     /// Never redraw two kept maps on one frame while one can go early (DH-2039, +SunCascadeTurns.swift).
     var sunCascadeTurnSpreads = true
     var sunCascadeTexelSnapEnabled: Bool = ProcessInfo.processInfo.environment["VIZ_ILLUMI_NO_CASCADE_SNAP"] != "1"
