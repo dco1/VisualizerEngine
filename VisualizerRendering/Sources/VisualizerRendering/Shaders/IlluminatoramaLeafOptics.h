@@ -86,20 +86,20 @@ static inline float3 leafSunTransmission(float3 N, float3 V, float3 Ld, float3 s
 /// Daydream DH-2134 — the share of the sky a leaf at `P` keeps over the hemisphere round `N`, past the other leaves of its
 /// own crown. A crown is an ellipsoid of leaves of one density, so light over a path s through it keeps e^(-density s):
 /// three directions 45 degrees off `N`, each to where it leaves the crown. `crowns[0].x` = how many (.y .z .w: `bindLeafCrowns`); crown i =
-/// [1 + 2i] centre, density (1/m) and [2 + 2i] radii (across, up). 1 outside every crown.
-static inline float leafCrownOpenness(const device float4* crowns, thread int& own, float3 P, float3 N) {
+/// [2 + 2i] centre, density (1/m) and [3 + 2i] radii (across, up), colour. 1 outside every crown.
+static inline float leafCrownOpenness(constant float4* crowns, thread int& own, float3 P, float3 N) {
     int n = int(crowns[0].x);
     if (own == -2) {   // the crown it hangs in: the one it is deepest inside, a little past the edge included
         own = -1; float best = crowns[0].z;
         for (int i = 0; i < n; ++i) {
-            float3 q = (P - crowns[1 + 2 * i].xyz) / crowns[2 + 2 * i].xyx;
+            float3 q = (P - crowns[2 + 2 * i].xyz) / crowns[3 + 2 * i].xyx;
             float d = dot(q, q);
             if (d < best) { best = d; own = i; }
         }
     }
     if (own < 0) return 1.0f;
-    float4 c = crowns[1 + 2 * own];
-    float3 inv = 1.0f / crowns[2 + 2 * own].xyx;
+    float4 c = crowns[2 + 2 * own];
+    float3 inv = 1.0f / crowns[3 + 2 * own].xyx;
     float3 q = (P - c.xyz) * inv;
     float3 up = abs(N.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0);
     float3 T = normalize(cross(up, N)), B = cross(N, T);
@@ -113,6 +113,42 @@ static inline float leafCrownOpenness(const device float4* crowns, thread int& o
         sum += exp(-c.w * s - crowns[0].y);
     }
     return sum * (1.0f / 3.0f);
+}
+
+/// Daydream DH-2136 — what a reflection out of doors meets past the house: the tree crowns above, and the yard's upright
+/// walls (fences, hedges) behind them in `crowns` ([1].x = how many; wall i = ends (x, z, x, z) and foot, top, share it
+/// covers, colour). rgb = their colour by the share of the lobe that meets them, a = the share that still reaches the
+/// sky. `spread` = the lobe's half width (tangent). Lit evenly by the caller; nothing here casts a ray at a triangle.
+static inline float4 yardReflection(constant float4* crowns, float3 P, float3 R, float spread) {
+    float open = 1.0f;
+    float3 met = float3(0.0f);
+    int n = int(crowns[0].x), walls = int(crowns[1].x);
+    constant float4* w = crowns + 2 + 2 * n;
+    for (int i = 0; i < walls; ++i) {   // walls first: the low angles are theirs, and they stand before the trees' crowns
+        float4 e = w[2 * i], s = w[2 * i + 1];
+        float2 d = e.zw - e.xy, a = e.xy - P.xz;
+        float k = R.x * d.y - R.z * d.x;
+        if (abs(k) < 1e-5f) continue;
+        float t = (a.x * d.y - a.y * d.x) / k, u = (a.x * R.z - a.y * R.x) / k;
+        if (t <= 0.05f) continue;
+        float soft = max(t * spread, 0.02f), len = length(d), along = u * len, y = P.y + t * R.y;
+        float c = smoothstep(-soft, soft, along) * smoothstep(-soft, soft, len - along) * smoothstep(-soft, soft, s.y - y)
+                * smoothstep(-soft, soft, y - s.x + 2.0f * soft) * s.z;
+        met += unpack_unorm4x8_to_float(as_type<uint>(s.w)).rgb * (open * c);
+        open *= 1.0f - c;
+        if (open < 0.02f) return float4(met, 0.0f);
+    }
+    for (int i = 0; i < n; ++i) {
+        float4 c = crowns[2 + 2 * i], r = crowns[3 + 2 * i];
+        float3 inv = 1.0f / r.xyx, q = (P - c.xyz) * inv, v = R * inv;
+        float A = dot(v, v), H = dot(q, v), disc = H * H - A * (dot(q, q) - 1.0f);
+        if (disc <= 0.0f) continue;
+        float root = sqrt(disc), s = max((-H + root) / A, 0.0f) - max((-H - root) / A, 0.0f);
+        float k = 1.0f - exp(-c.w * s);
+        met += unpack_unorm4x8_to_float(as_type<uint>(r.z)).rgb * (open * k);
+        open *= 1.0f - k;
+    }
+    return float4(met, open);
 }
 
 /// Daydream DH-2050 — a leaf's shading normal, turned to the viewer: the face that is SEEN reflects, the other lets light

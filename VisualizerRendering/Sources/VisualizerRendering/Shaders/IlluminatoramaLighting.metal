@@ -1727,7 +1727,7 @@ kernel void illumi_lighting(
     // fragments. `liveGI.dimsEnabled.w` 0 ⇒ never read (the host binds a one-probe stand-in).
     constant LiveGIGrid&                    liveGI          [[buffer(14)]],
     const device LiveGIProbe*               liveGIProbes    [[buffer(15)]],
-    const device float4*                    leafCrowns      [[buffer(20)]],   // DH-2134 — `leafCrownOpenness`; [0].x 0 ⇒ none
+    constant float4*                        leafCrowns      [[buffer(20)]],   // DH-2134 — `leafCrownOpenness`; [0].x 0 ⇒ none
     // The defocus shading-rate tile map (least |CoC| of each 16×16 tile's geometry) — exists only in
     // the coarse / skip variants (`kLightingShadingRate`), which the host binds it for.
     texture2d<float, access::read>          rateTiles       [[texture(24), function_constant(kLightingShadingRate)]],
@@ -2821,6 +2821,21 @@ kernel void illumi_lighting(
                     giMetR = real3(met.rgb * giOpenW);
                 }
             }
+        }
+        // DH-2136 — past the house, a polished floor out of doors mirrors the fence and the trees, not the horizon behind
+        // them: a deck seen at a low angle was laid over with violet sky. They are lit here by the sky on the side seen.
+        // A rough face scatters its light up and over the yard (paving kept the sky in the exports), so it fades out there.
+        float yardSmooth = lf(kLFCoat) && emH.a > 0.001h ? 1.0 : 1.0 - smoothstep(0.4, 0.7, float(roughness));
+        yardSmooth *= 1.0 - smoothstep(0.5, 0.7, dot(N, V));   // seen from above the reflection is faint
+        if (yardSmooth > 0.0 && !interiorFrag && leafCrowns[1].x + leafCrowns[1].y > 0.0 && !(nrH.a < 0.5h)) {   // foliage mirrors nothing
+            float3 Ry = reflect(-V, N);
+            float4 yard = yardReflection(leafCrowns, worldPos, Ry, 0.05 + 0.5 * roughness * roughness);
+            yard = mix(float4(0.0, 0.0, 0.0, 1.0), yard, yardSmooth);
+            float3 facing = normalize(float3(-Ry.x, 0.15, -Ry.z));
+            float3 lit = float3(irradianceCube.sample(cubeSampler, facing).rgb) * frame.iblIntensity
+                       + frame.directionalLightColor * (0.3183 * 0.5 * saturate(dot(facing, Ld)));
+            giMetR += real3(yard.rgb * lit * float3(giOpenR));
+            giOpenR *= real(yard.a);
         }
         // DH-2134 — a leaf's sky past the rest of its crown, on both its faces. What the leaves in the way stop they
         // send on once, in their own colour. An export traces this, and its list of crowns is empty.

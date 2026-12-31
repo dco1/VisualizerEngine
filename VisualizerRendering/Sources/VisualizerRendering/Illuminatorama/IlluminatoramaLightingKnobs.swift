@@ -66,6 +66,8 @@ final class LightingKnobs {
     var leafTransmittanceRatio: Float = 0
     /// Daydream DH-2134 — the scene's tree crowns, for the sky a leaf sees past the others (`IlluminatoramaLeafCrown`).
     var leafCrowns: [IlluminatoramaLeafCrown] = []
+    /// Daydream DH-2136 — the yard's fences and hedges, for what a polished floor out of doors mirrors.
+    var yardWalls: [IlluminatoramaYardWall] = []
     /// Plush material strengths (Teddy Bear Press). `plushSheen` = fur retro-
     /// reflective edge sheen; `plushTransmission` = backlit thin-fabric SSS. Both
     /// 0 = OFF (default) → exact no-op for every scene. Only the plush-flagged

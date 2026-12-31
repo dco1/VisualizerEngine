@@ -11,6 +11,8 @@ public struct IlluminatoramaLeafCrown: Equatable, Sendable {
     public var radii: SIMD2<Float>
     /// Leaf area met per metre of path (1/m): half the crown's one-sided leaf area over its volume.
     public var density: Float
+    /// Its leaves' mean colour (linear), for what a floor mirrors (DH-2136).
+    public var color = SIMD3<Float>(0.06, 0.11, 0.03)
 
     public init(center: SIMD3<Float>, radii: SIMD2<Float>, density: Float) {
         self.center = center; self.radii = radii; self.density = density
@@ -33,8 +35,25 @@ public struct IlluminatoramaLeafCrown: Equatable, Sendable {
     }
 }
 
+/// Daydream DH-2136 — an upright wall of the yard (a fence, a hedge) as a reflection out of doors meets it.
+public struct IlluminatoramaYardWall: Equatable, Sendable {
+    /// Its two ends in plan (x, z).
+    public var from: SIMD2<Float>, to: SIMD2<Float>
+    public var foot: Float, top: Float
+    /// The share of its face that is solid (1 = no gaps).
+    public var cover: Float
+    public var color: SIMD3<Float>
+
+    public init(from: SIMD2<Float>, to: SIMD2<Float>, foot: Float, top: Float, cover: Float, color: SIMD3<Float>) {
+        self.from = from; self.to = to; self.foot = foot; self.top = top; self.cover = cover; self.color = color
+    }
+}
+
 extension IlluminatoramaRenderer {
-    /// The most crowns one frame carries: `setBytes`' 4 KB.
+    /// `VIZ_YARD_MIRROR=0`: floors out of doors mirror the open sky past the house, as before (DH-2136).
+    nonisolated(unsafe) public static var yardMirrored = getenv("VIZ_YARD_MIRROR").map { atoi($0) != 0 } ?? true
+    static var maxYardWalls: Int { 48 }
+    /// The most crowns one frame carries: `setBytes`' 4 KB, with the walls.
     public static var maxLeafCrowns: Int { 64 }
     /// A real crown's leaves stand in clumps with gaps between them, so light gets through more often than through the
     /// same leaves spread evenly. `VIZ_LEAF_CROWN_CLUMP` for a trial, 0 = every leaf sees the whole sky, as before.
@@ -42,8 +61,12 @@ extension IlluminatoramaRenderer {
         getenv("VIZ_LEAF_CROWN_CLUMP").flatMap { Float(String(cString: $0)) } ?? 0.6
 
     func bindLeafCrowns(_ enc: MTLComputeCommandEncoder) {
-        var rows = [SIMD4<Float>(repeating: 0)]
-        if !leafFarFaceTracedThisFrame, Self.leafCrownClumping > 0 {
+        func packed(_ c: SIMD3<Float>) -> Float {
+            let b = simd_clamp(c * 255 + 0.5, SIMD3(repeating: 0), SIMD3(repeating: 255))
+            return Float(bitPattern: UInt32(b.x) | UInt32(b.y) << 8 | UInt32(b.z) << 16)
+        }
+        var rows = [SIMD4<Float>](repeating: .zero, count: 2)
+        if !leafFarFaceTracedThisFrame, Self.leafCrownClumping > 0 {   // a trace meets the yard itself
             let eye = camera.position
             let near = leafCrowns.count <= Self.maxLeafCrowns ? leafCrowns : Array(leafCrowns.sorted {
                 simd_distance_squared($0.center, eye) / ($0.radii.x * $0.radii.x) < simd_distance_squared($1.center, eye) / ($1.radii.x * $1.radii.x)
@@ -56,7 +79,15 @@ extension IlluminatoramaRenderer {
             rows[0] = SIMD4(Float(near.count), 0.7, 1.44, 0.5)
             for c in near {
                 rows.append(SIMD4(c.center, min(c.density * thin * Self.leafCrownClumping, 1.3 / c.radii.x)))
-                rows.append(SIMD4(c.radii.x * grow, c.radii.y * grow, 0, 0))
+                rows.append(SIMD4(c.radii.x * grow, c.radii.y * grow, packed(c.color), 0))
+            }
+            if Self.yardMirrored {
+                let walls = yardWalls.prefix(Self.maxYardWalls)
+                rows[1] = SIMD4(Float(walls.count), rows[0].x, 0, 0)   // .y > 0 with .x: floors mirror the yard
+                for w in walls {
+                    rows.append(SIMD4(w.from.x, w.from.y, w.to.x, w.to.y))
+                    rows.append(SIMD4(w.foot, w.top, w.cover, packed(w.color)))
+                }
             }
         }
         enc.setBytes(rows, length: rows.count * MemoryLayout<SIMD4<Float>>.stride, index: 20)
