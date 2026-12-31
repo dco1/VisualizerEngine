@@ -130,6 +130,18 @@ struct IllumiThin {
     }
 };
 
+/// Whether one thing ends before another between this pixel and a neighbour. Device depth is straight across the screen on a plane, so
+/// it bends only at a step (3 mm for each metre off) and hardly on a curve. A step of a fifth of the way and more is an outline before
+/// the far wall or the sky, which stays as it was.
+static inline bool illumiAADepthSteps(depth2d<float, access::read> depth, int2 q, int2 dims) {
+    if (any(q < 1) || any(q >= dims - 1)) return false;
+    float d = depth.read(uint2(q)), room = (1.0 - d) * 0.003;
+    float v = depth.read(uint2(q + int2(0, 1))) + depth.read(uint2(q - int2(0, 1))) - 2.0 * d;
+    float h = depth.read(uint2(q + int2(1, 0))) + depth.read(uint2(q - int2(1, 0))) - 2.0 * d;
+    float bend = max(abs(v), abs(h));
+    return bend > room && bend < room * 70.0;
+}
+
 constant float kIllumiAAStep[12] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0 };
 
 kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
@@ -204,7 +216,20 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
             }
         }
     }
-    if (range < max(p.edgeThresholdMin, hi * p.edgeThreshold)) { dst.write(centre, gid); return; }
+    const float limit = max(p.edgeThresholdMin, hi * p.edgeThreshold);
+    const bool faint = range < limit;
+    // Too faint to walk along, but where the depth steps too it is one thing's lip before another: a rounded one, thinner than a pixel,
+    // is met by some pixels and missed by the next, and reads as dashes (Daydream DH-2159). There the pixel is the mean of itself and
+    // those beside it. A thin line somewhat stronger, brighter or darker than what lies on both its sides, is no staircase either.
+    if (p.strays > 0.0 && range >= max(0.006, hi * 0.02)
+        && (faint || (range < 2.0 * limit && ((lM - lD) * (lM - lU) > 0.0 || (lM - lL) * (lM - lR) > 0.0)))
+        && normals.read(gid).a >= 0.5h && illumiAADepthSteps(depth, int2(gid), int2(W, H))) {
+        half3 beside = src.sample(s, uv + float2(0.0, rcp.y), level(0)).rgb + src.sample(s, uv - float2(0.0, rcp.y), level(0)).rgb
+                     + src.sample(s, uv + float2(rcp.x, 0.0), level(0)).rgb + src.sample(s, uv - float2(rcp.x, 0.0), level(0)).rgb;
+        centre.rgb = 0.2h * (centre.rgb + beside);                              // (all within `range`: nothing bright gets in)
+        dst.write(centre, gid); return;
+    }
+    if (faint) { dst.write(centre, gid); return; }
 
     float lDL = illumiAALuma(src, s, uv + float2(-rcp.x, -rcp.y), gain);
     float lUR = illumiAALuma(src, s, uv + float2( rcp.x,  rcp.y), gain);
