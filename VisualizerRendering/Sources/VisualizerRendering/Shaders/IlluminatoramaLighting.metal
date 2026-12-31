@@ -1729,6 +1729,33 @@ static inline float illumiAtlasPCF3(depth2d_array<float, access::sample> atlas, 
           + atlas.sample_compare(s, b, slice, ref) * wb.x * wb.y) * (1.0 / 9.0);
 }
 
+/// The normal the sun is asked about, where it only grazes. Down a quilt's stitched seam or along a cushion's edge the surface turns from
+/// the sun and back inside a pixel: each pixel answered for the one slope at its centre, and the seam came out as a row of dark dots. So
+/// where the slopes round the pixel reach either side of the sun's edge, it answers for their mean: that of max(0, x) over [c - w, c + w].
+/// `facing` is the slope beside it that faces the sun most, for the shadow to be looked up by: a grazing slope's lookup is pushed so far off
+/// the surface that it leaves the shadow the surface stands in (a shaded wall's tile edges shone).
+static inline float3 sunGrazingNormal(texture2d<half, access::read> gNormalRgh, uint2 gid, uint2 dims, float3 N, float3 Ld, thread float3& facing) {
+    facing = N;
+    float c = dot(N, Ld);
+    if (abs(c) > 0.2) return N;
+    int2 last = int2(dims) - 1;
+    float w = 0.0, most = c;
+    for (int axis = 0; axis < 2; ++axis) {
+        float least = 2.0;
+        for (int side = -1; side <= 1; side += 2) {
+            int2 q = int2(gid);
+            q[axis] += side;
+            float3 n = octDecode(float2(gNormalRgh.read(uint2(clamp(q, int2(0), last))).rg));
+            float  s = dot(n, Ld);
+            least = min(least, abs(s - c));          // the nearer in slope of the two: at an outline the other is something else
+            if (s > most) { most = s; facing = n; }
+        }
+        w += 0.5 * least;
+    }
+    if (abs(c) >= w) { facing = N; return N; }
+    return normalize(N + Ld * ((c + w) * (c + w) / (4.0 * w) - c));
+}
+
 kernel void illumi_lighting(
     texture2d<half,  access::read>          gAlbedoMet      [[texture(0)]],
     texture2d<half,  access::read>          gNormalRgh      [[texture(1)]],
@@ -2088,7 +2115,10 @@ kernel void illumi_lighting(
                                     compare_func::less_equal,
                                     address::clamp_to_edge);
     float3 Ld = normalize(frame.directionalLightDir);
-    real NdotL_sun = saturate(dot(N, Ld));
+    float3 Nsun = N;
+    float3 sunFacing;
+    if (kLightingSunPass && nrH.a >= 1.0h) Nsun = sunGrazingNormal(gNormalRgh, gid, uint2(w, h), N, Ld, sunFacing);   // Daydream DH-2157 (an export averages samples)
+    real NdotL_sun = saturate(dot(Nsun, Ld));
     // S4.1 — the RT variant REPLACES the cascade-map visibility with traced cone
     // rays (still gated on kLightingShadowEnabled, whose "shadows off ⇒ 1.0"
     // contract `sunVisibility` owns). Both flags are function constants, so the
@@ -2170,7 +2200,7 @@ kernel void illumi_lighting(
     // sheen `brdf` pushed into `clothSheen` has to be shadowed by hand to match. Every other
     // call site folds its attenuation into `lightColor`, so this is the only one that does.
     float3 directSunSheen = float3(0.0);
-    float3 directSun = brdf(N, V, Ld, float3(albedo), metallic, roughness,
+    float3 directSun = brdf(Nsun, V, Ld, float3(albedo), metallic, roughness,
                             frame.directionalLightColor, aniso, grainT,
                             sheenStrength, &directSunSheen, sheenRoughness, le,
                             // DH-1306 — the unclipped lobe sees the sun's disc (its angular radius,
@@ -3544,6 +3574,8 @@ kernel void illumi_sun_light(
         float3 across = V - N * dot(V, N);
         N = length(across) > 1e-3 ? normalize(across) : N;
     }
+    float3 facing = N;
+    if (nrH.a >= 1.0h && dot(sunGrazingNormal(gNormalRgh, gid, dims, N, Ld, facing), Ld) > 0.0) N = facing;
     float NdotL = saturate(dot(N, Ld));
     float  lit = 0.0, sharp = 0.0;
     bool   fixedFilter = false;
