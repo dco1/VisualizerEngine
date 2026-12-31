@@ -3004,7 +3004,7 @@ kernel void illumi_lighting(
             // DH-1977 — one walk of the eight probes for both lobes: the diffuse answer (toward N) is kept for
             // the live-GI block below, which used to walk the same cell again.
             float4 giN;
-            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, fragLayer, &giN);
+            float4 giR = liveGISampleTowardPair(liveGIProbes, liveGI, worldPos, N, R, N, V, fragLayer, &giN);
             if (liveGI.dimsEnabled.w > 1u) {   // DH-2114 — the sun patches close by, which the grid leaves out
                 float3 nearR, nearN = liveGINearSun(liveGIProbes, liveGI, worldPos, N, R, fragLayer, nearR);
                 giN.rgb += nearN; giR.rgb += nearR;

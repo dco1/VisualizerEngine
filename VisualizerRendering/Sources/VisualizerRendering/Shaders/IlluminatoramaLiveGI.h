@@ -124,17 +124,25 @@ static inline float4 liveGISampleToward(const device LiveGIProbe* probes, LiveGI
 /// kernel wants the grid toward the normal (diffuse) and toward the reflection vector (specular) at the same
 /// point, and the cell, the weights and the probes read are the same for both. Returns the answer toward
 /// `D1`; `*toward2` gets the one toward `D2`. Each is, term for term, what `liveGISampleToward` returns.
+///
+/// Where the points round `P` cannot answer in full, the same is asked a cell nearer the eye (`V`): that air is clear, or `P` would not
+/// be seen. The row nearest a wall is refused where it stands in the wall or the open, and the last hand's breadth of floor and tile
+/// beside it then had no answer, and shone with the open sky (Daydream DH-2156).
 static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, LiveGIGrid g,
-                                            float3 P, float3 N, float3 D1, float3 D2, uint layerBits,
+                                            float3 P, float3 N, float3 D1, float3 D2, float3 V, uint layerBits,
                                             thread float4 *toward2)
 {
     float3 q = (P - g.originSpacing.xyz) / g.originSpacing.w + N * kLiveGILevelBand;
-    float3 f = floor(q);
-    half3 t = half3(q - f), n = half3(N);
-    int3 base = int3(f), dims = int3(g.dimsEnabled.xyz);
+    half3 n = half3(N);
+    int3 dims = int3(g.dimsEnabled.xyz);
     // Which facings the two directions lean toward, and how much, is the same at every probe.
     uint3 k1 = select(uint3(1u, 3u, 5u), uint3(0u, 2u, 4u), D1 >= 0.0), k2 = select(uint3(1u, 3u, 5u), uint3(0u, 2u, 4u), D2 >= 0.0);
     half3 s1 = half3(D1 * D1), s2 = half3(D2 * D2);
+    float4 got1 = 0.0, got2 = 0.0;
+    for (uint ask = 0u; ask < 2u; ++ask) {
+    float3 f = floor(q);
+    half3 t = half3(q - f);
+    int3 base = int3(f);
     half3 sum1 = half3(0.0h), sum2 = half3(0.0h);
     half wSum = 0.0h, support = 0.0h, unanswerable = 0.0h;
     for (uint i = 0u; i < 8u; ++i) {
@@ -158,10 +166,17 @@ static inline float4 liveGISampleTowardPair(const device LiveGIProbe* probes, Li
         wSum += wf;
         support += w * accept;
     }
-    if (wSum <= 1e-5h) { *toward2 = float4(0.0); return float4(0.0); }
-    float a = saturate(float(support) / max(1.0 - float(unanswerable), 1e-3) * 5.0);
-    *toward2 = float4(float3(sum2) / float(wSum), a);
-    return float4(float3(sum1) / float(wSum), a);
+    if (wSum > 1e-5h) {
+        float a = (1.0 - got1.a) * saturate(float(support) / max(1.0 - float(unanswerable), 1e-3) * 5.0);
+        got1 += float4(float3(sum1) / float(wSum), 1.0) * a;
+        got2 += float4(float3(sum2) / float(wSum), 1.0) * a;
+    }
+    if (got1.a > 0.99) break;
+    q += V;
+    }
+    float whole = 1.0 / max(got1.a, 1e-5);
+    *toward2 = float4(got2.rgb * whole, got1.a);
+    return float4(got1.rgb * whole, got1.a);
 }
 
 /// Out of doors only every other point of the lattice is solved (a metre apart): the sky a house leaves open changes
