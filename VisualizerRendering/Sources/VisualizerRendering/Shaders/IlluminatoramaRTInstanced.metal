@@ -3398,14 +3398,33 @@ kernel void illumi_rt_lighting_tlas(
                 const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? kReflSharpGathers : 1u;
                 const uint extraRay = i / lobes < baseRays ? 0u : i / lobes - baseRays + 1u;   // DH-2072 — its own stream here too
                 cacheIrr = float3(0.0);
+                // DH-2166 — a thin sheet (leaf, petal, curtain) also passes on what falls on its FAR face; lit on the near one
+                // alone, a crown with the sun behind it mirrored half as bright as it is. The gathers take the two faces
+                // in turn, frame by frame: a second gather's code slowed every export by 13 %, leaves in sight or not.
+                const float sheetT = (u.pathFlags & kPathFlagThinTransmission) != 0u
+                    ? thinSheetRatioFromLane(sec.insts[h.instanceID].nrm2.w) : 0.0;
+                float3 farIrr = float3(0.0);
                 for (uint g = 0u; g < gathers; ++g) {
-                    cacheIrr += illumiPathTraceIncoming(isect, accel, h.P, h.N, hitBits,
+                    const bool farG = sheetT > 0.0 && ((u.giProgressiveIndex + g + i / lobes + pcgHash(gid.x ^ gid.y * 0x9E3779B9u)) & 1u) != 0u;
+                    const float3 Ng2 = farG ? -h.N : h.N;
+                    const float3 Lg = illumiPathTraceIncoming(isect, accel, h.P, Ng2, hitBits,
                                                         (u.giProgressiveIndex * baseRays * lobes + (extraRay == 0u ? i : i % lobes)) * gathers + g,
                                                         gid + uint2(7919u, 3571u) + extraRay * uint2(1013u, 6197u), u, sec, secFull, skyEquirect, irrCube,
                                                         albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr, 0u)
-                              + secondaryAreaLightFill(isect, accel, h.P, h.N, hitBits, secFull, sec, seed, true);
+                              + secondaryAreaLightFill(isect, accel, h.P, Ng2, hitBits, secFull, sec, seed, true);
+                    if (farG) farIrr += 2.0 * Lg; else cacheIrr += sheetT > 0.0 ? 2.0 * Lg : Lg;
                 }
                 cacheIrr /= float(gathers);
+                if (sheetT > 0.0) {
+                    isect.accept_any_intersection(false);
+                    farIrr /= float(gathers);
+                    const float3 As = saturate(secondaryAlbedo(h, secFull, sec, albedoAtlas));
+                    const float nlf = -dot(h.N, Ld);
+                    if (nlf > 0.0)
+                        farIrr += (1.0 / M_PI_F) * u.sunColor * nlf * secondarySunVisibility(isect, accel, h.P, -h.N, Ld, secFull, seed)
+                                * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld);
+                    acc += rw * min(thinSheetTransmittance(As, sheetT), max(1.0 - As, 0.0)) * farIrr;
+                }
                 if (mirrorPicture && !ablReflShade) {
                     float3 A = secondaryAlbedo(h, secFull, sec, albedoAtlas);
                     if (pHit.diffuseRoughnessOn > 0.5) A *= secondaryEONRatio(A, h.instanceID, h.muO, insts);
