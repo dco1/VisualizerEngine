@@ -3705,6 +3705,9 @@ kernel void illumi_sun_light_smooth(
         float l = gDepth.read(uint2(max(p.x - 1, 0), p.y)), r = gDepth.read(uint2(min(p.x + 1, dims.x - 1), p.y));
         float u = gDepth.read(uint2(p.x, max(p.y - 1, 0))), d = gDepth.read(uint2(p.x, min(p.y + 1, dims.y - 1)));
         float2 slope = float2(abs(r - depth) < abs(depth - l) ? r - depth : depth - l, abs(d - depth) < abs(depth - u) ? d - depth : depth - u);
+        // A wall seen through a gap in leaves has only leaves beside it: the jump to them is no slope (a plane within a degree of edge-on
+        // moves 3 % nearer a pixel), and taken for one it let their sunlight onto the wall as white dots (Daydream DH-2152).
+        slope = select(slope, float2(0.0), abs(slope) > (1.0 - depth) * 0.03);
         float  tolerance = (1.0 - depth) * 0.004 + (abs(slope.x) + abs(slope.y)) * 0.5;
         // Whether the edge is sharp is each pixel's guess from its own few taps, and in a wide one some guess wrong: those kept their
         // own light and stood in it as rows of dots (DH-2144). So the pixels of the surface that see an edge at all vote.
