@@ -3546,11 +3546,12 @@ kernel void illumi_sun_light(
     }
     float NdotL = saturate(dot(N, Ld));
     float  lit = 0.0, sharp = 0.0;
+    bool   fixedFilter = false;
     if (NdotL > 0.0 || nrH.a < 1.0h || isHair) {
         constexpr sampler shadowSampler(filter::linear, compare_func::less_equal, address::clamp_to_edge);
         // Leaves and blades keep the fixed filter: they have no plane to follow.
         SunDisc disc = { NdotL > 0.0 && nrH.a >= 0.5h ? frame.cascadeSplitsView.w : 0.0, sunDiscTurn(gid), gid, dims, farCells, farthest };
-        if (disc.angle <= 0.0) sharp = 1.0;
+        fixedFilter = disc.angle <= 0.0;
         lit = sunVisibility(shadowMap, shadowSampler, frame, worldPos, N, NdotL, gDepth, disc, sharp);
         if (lf(kLFContact) && frame.contactShadowStrength > 0.0 && lit > 0.0) {
             float3 viewPos = (frame.view * float4(worldPos, 1.0)).xyz;
@@ -3564,7 +3565,8 @@ kernel void illumi_sun_light(
         if (lit > 0.0 && (frame.frameFlags & kFrameFlagSunThroughPanes) != 0u && gLayer.read(gid).r != 0xFFFFFFFFu)
             lit *= illumiSunThroughPanes(areaLights, frame.areaLightCount, worldPos + N * 2e-3, Ld);
     }
-    out.write(float4(lit, sharp, 0.0, 0.0), gid);
+    // 1 = the fixed filter's own (leaves, blades), which the averaging leaves alone; an edge the disc found sharp stops short of it (DH-2144).
+    out.write(float4(lit, fixedFilter ? 1.0 : min(sharp, 0.99), 0.0, 0.0), gid);
 }
 
 // ── The windows in a room's smooth surfaces, as a kernel of their own (Daydream DH-2138) ────────────
@@ -3696,7 +3698,7 @@ kernel void illumi_sun_light_smooth(
     constexpr sampler s4(coord::pixel, address::clamp_to_edge, filter::nearest);
     float2 at = float2(gid);
     bool even = here.g >= 1.0 || (all(in.gather(s4, at + float2(-1.0, -1.0)) == own) && all(in.gather(s4, at + float2(1.0, -1.0)) == own)
-                               && all(in.gather(s4, at + float2(-1.0, 1.0)) == own) && all(in.gather(s4, at + float2(1.0, 1.0)) == own));
+             && all(in.gather(s4, at + float2(-1.0, 1.0)) == own) && all(in.gather(s4, at + float2(1.0, 1.0)) == own));
     if (!even) {
         // Device depth is linear across the screen on a plane, so its slope is the surface's.
         int2 p = int2(gid);
@@ -3704,16 +3706,23 @@ kernel void illumi_sun_light_smooth(
         float u = gDepth.read(uint2(p.x, max(p.y - 1, 0))), d = gDepth.read(uint2(p.x, min(p.y + 1, dims.y - 1)));
         float2 slope = float2(abs(r - depth) < abs(depth - l) ? r - depth : depth - l, abs(d - depth) < abs(depth - u) ? d - depth : depth - u);
         float  tolerance = (1.0 - depth) * 0.004 + (abs(slope.x) + abs(slope.y)) * 0.5;
-        float  sum = 0.0, weight = 0.0;
+        // Whether the edge is sharp is each pixel's guess from its own few taps, and in a wide one some guess wrong: those kept their
+        // own light and stood in it as rows of dots (DH-2144). So the pixels of the surface that see an edge at all vote.
+        float  sum = 0.0, weight = 0.0, all16 = 0.0, count = 0.0, sharp = 0.0, votes = 0.0;
         for (int y = -2; y < 2; ++y)
             for (int x = -2; x < 2; ++x) {
                 int2 q = p + int2(x, y);
                 if (any(q < 0) || any(q >= dims)) continue;
                 float2 s = in.read(uint2(q)).rg;
-                float k = (1.0 - s.g) * float(abs(gDepth.read(uint2(q)) - depth - dot(slope, float2(x, y))) < tolerance);
+                float on = float(abs(gDepth.read(uint2(q)) - depth - dot(slope, float2(x, y))) < tolerance && s.g < 1.0);
+                float k = (1.0 - s.g) * on, v = on * float(s.r > 0.0 && s.r < 1.0);
                 sum += s.r * k; weight += k;
+                all16 += s.r * on; count += on;
+                sharp += s.g * v; votes += v;
             }
+        const float wide = votes > 0.0 ? 1.0 - smoothstep(0.5, 0.8, sharp / votes) : 0.0;
         if (weight > 0.0) own = mix(sum / weight, here.r, here.g);
+        if (count > 0.0) own = mix(own, all16 / count, wide);
     }
     out.write(float4(own), gid);
 }

@@ -106,8 +106,10 @@ static inline float sampleCascadeDisc(depth2d_array<float, access::sample> shado
     // How wide the edge is on the screen. One of a few pixels is drawn as it is; averaging a tile would only blur it.
     float r = inWay > 0.0 ? min(widen * far / inWay, kSunPenumbraMaxTexels) : 0.0;
     float away = max(-(frame.view * float4(receiver, 1.0)).z, 0.05);
-    float pixels = r / texelsPerMetre * frame.projection[1][1] * 0.5 * float(disc.dims.y) / away;
-    sharp = max(sharp, 1.0 - smoothstep(2.0, 4.0, r > 2.5 ? pixels : 0.0));
+    // (A filter narrower than the map's own 2.5 texels is drawn that wide, and in a far map that is many pixels: called sharp there, every
+    // other pixel of an edge kept its own few taps and the edge came out in rows of dots, DH-2144.)
+    float pixels = max(r, 2.5) / texelsPerMetre * frame.projection[1][1] * 0.5 * float(disc.dims.y) / away;
+    sharp = max(sharp, 1.0 - smoothstep(2.0, 4.0, pixels));
     if (r <= 2.5) return sampleCascade(shadowMap, shadowSampler, worldPos, vp, cascade, bias, pcfRadius);
     // Past 12 texels the taps stand far enough apart to print themselves behind a pinhole between leaves: more of them.
     // (Fewer where the search found no gap saves 0.3 ms at 4K and brings the mottle back in the faint spots.)
