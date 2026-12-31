@@ -3322,7 +3322,10 @@ kernel void illumi_rt_lighting_tlas(
             // Daydream DH-2020 — the sun's own highlight on what the ray hit: neither the cache's cells (matte light only)
             // nor the matte shading below carries it.
             if (tracedHit && (u.reflSampling & 16u) != 0u && pHit.sunShadowProven == 0u) {
-                const float aFloor = max(u.pathGlossyLampMinRoughness * u.pathGlossyLampMinRoughness, rRough * rRough);
+                // DH-2164 — never blurred past the REFLECTING lobe's own width: a glint that wide is found by its rays often
+                // enough. The lamp floor (0.25) that stood here spread a painted fascia's glint 200 times too thin, and
+                // the lacquered table mirroring it lost its highlight.
+                const float aFloor = rRough * rRough;
                 const float3 glint = reflHitSunGloss(h, -dir, secondaryAlbedo(h, secFull, sec, albedoAtlas), u, sec, dfgLUT, aFloor);
                 if (any(glint > 0.0))
                     acc += rw * glint * secondarySunVisibility(isect, accel, h.P, h.N, Ld, pHit, seed)
