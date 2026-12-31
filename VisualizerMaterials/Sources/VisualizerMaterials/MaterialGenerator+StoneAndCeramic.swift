@@ -75,12 +75,11 @@ extension MaterialGenerator {
     /// lavatory basin. Distinct from BOTH siblings: `ceramicTile` is a tiled floor/wall
     /// surface WITH a grout grid, and `stoneware` is a SATIN matte tableware glaze. This is
     /// a seamless, continuous, high-gloss glazed body — no grout, a much stronger clearcoat
-    /// and a lower roughness than stoneware — with a VERY subtle large-scale glaze value
-    /// mottle + a fine orange-peel micro-relief so a large tub or bowl doesn't read as a
-    /// dead-flat plastic sheet (the flat-white → plastic tell). Roughness varies spatially
-    /// (orange-peel band) so it clears TextureAudit's flat-roughness tell; the glaze mottle
-    /// carries enough macro contrast to clear the flat-colour tell. Tone/gloss come from the
-    /// three TASTE DIALS above.
+    /// and a lower roughness than stoneware — with a fine orange-peel micro-relief and a gloss
+    /// that varies across it, so a large tub or bowl doesn't read as a plastic sheet. Its WHITE is
+    /// even (`colorIsEven`): a fired glaze is, and the clouds of tone it carried until Daydream
+    /// DH-2153, several percent deep and a hand wide, made a clean tub look dirty. Tone/gloss come
+    /// from the three TASTE DIALS above.
     public static func ceramic(size: Int = MaterialGenerator.bakeSize, seed: UInt64 = 197,
                                body: Vec3 = MaterialGenerator.ceramicAlbedo) -> MaterialChannels {
         // `.ceramic`, not `.tile` — see `stoneware`. Both families are COHERENT for anti-tiling,
@@ -91,23 +90,20 @@ extension MaterialGenerator {
             for x in 0..<size {
                 let u = (Double(x) + 0.5) / Double(size)
                 let v = (Double(y) + 0.5) / Double(size)
-                // Two-scale glaze value mottle: a broad firing drift + a medium unevenness.
-                // Kept faint (the surface is a clean bright white) but enough tonal spread to
-                // clear the flat-colour tell — a real fired glaze is never perfectly uniform.
+                // A broad drift of the glaze's thickness: it shows in the gloss, and hardly in the white.
                 let broad  = Noise.fbmTiled(u, v, baseCells: 3, octaves: 3, seed: sh) - 0.5
-                let medium = Noise.fbmTiled(u, v, baseCells: 7, octaves: 2, seed: sh ^ 0x22) - 0.5
-                let mottle = 1.0 + 0.20 * broad + 0.12 * medium
-                ch.albedo[ch.idx(x, y)] = clampBand(body * mottle)
+                ch.albedo[ch.idx(x, y)] = clampBand(body * (1.0 + 0.02 * broad))
                 // Glossy glaze roughness, varied by a coarse glaze-thickness drift + a fine
                 // orange-peel band so the surface isn't a mirror-flat plane (clears the
                 // flat-roughness tell) while still reading as a wet glaze. Glaze pools glossier
-                // where the value mottle is darker/thicker (roughness dips with the broad term).
+                // where it is thicker (roughness dips with the broad term).
                 let peel = (Noise.fbmTiled(u, v, baseCells: 22, octaves: 3, seed: sh ^ 0x53) - 0.5) * 0.10
                 ch.roughness[ch.idx(x, y)] = clamp01(ceramicRoughness + peel - 0.10 * broad)
                 ch.height[ch.idx(x, y)] = clamp01(0.5
                     + (Noise.fbmTiled(u, v, baseCells: 8, octaves: 2, seed: sh ^ 0x77) - 0.5) * 0.05)
             }
         }
+        ch.colorIsEven = true
         ch.clearcoat = ceramicClearcoat            // strong glaze clearcoat — the wet glossy sheen
         ch.deriveNormals(strength: 2)
         addMicroDetail(&ch, seed: sh ^ 0xD9, baseCells: 100, strength: 0.30,   // fine glaze orange-peel

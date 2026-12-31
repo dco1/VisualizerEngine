@@ -89,6 +89,9 @@ public struct MaterialChannels: Equatable, Sendable {
     /// **DH-1339 — this material's detail band carries real thread / fibre / pebble-grain relief** (`addFibreDetail`), so a host may switch its
     /// micro-occlusion on at upholstery scale without the pepper the generic fBm band makes. Set by `addFibreDetail` only.
     public var fibreDetail: Bool = false
+    /// The surface is one even colour, and its life is in its gloss and relief: a bath's white glaze. `TextureAudit` then does not ask
+    /// for tone it could only get by painting clouds on, which read as dirt (Daydream DH-2153). A flat roughness still fails.
+    public var colorIsEven: Bool = false
 
     /// **S2.5 half 2 — the coherent categories' de-repeat metadata.** Pattern cells per
     /// macro UV tile, per axis — e.g. a stack-bond 4×4 tile grid is `(4, 4)`; a 4-plank

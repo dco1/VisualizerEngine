@@ -56,6 +56,8 @@ public struct TextureAudit: Equatable, Sendable {
     /// SURFACE tells, not universal ones — see `flatnessIsCorrect`. Defaulted so every existing
     /// construction site keeps compiling.
     public var category: MaterialCategory = .paint
+    /// The recipe declares one even colour (`MaterialChannels.colorIsEven`).
+    public var colorIsEven = false
 
     // Thresholds — the bar each tell must clear. Tuned against the shipped library.
     public static let roughnessFloor = 0.012   // below → effectively flat
@@ -111,7 +113,7 @@ public struct TextureAudit: Equatable, Sendable {
     /// roughness is exactly the injection-moulded-plastic tell, and that guard is the
     /// whole reason this is a separate property from `flatnessIsCorrect`.
     public var flatColorIsCorrect: Bool {
-        flatnessIsCorrect || category == .paint || category == .metal
+        flatnessIsCorrect || colorIsEven || category == .paint || category == .metal
     }
 
     /// **The families for which the colour's structure MUST drive the finish's structure**
@@ -227,7 +229,7 @@ public struct TextureAudit: Equatable, Sendable {
                             expectsGrain: expectsGrain, grainCoherence: coherence,
                             missingGrain: missingGrain, lobesInRange: lobesInRange,
                             lumaMean: lumaMean, albedoRoughnessCorr: corr,
-                            category: ch.category)
+                            category: ch.category, colorIsEven: ch.colorIsEven)
     }
 
     /// The high-frequency residual of a square toroidal field: `field − upsample(box-decimate
