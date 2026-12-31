@@ -13,11 +13,19 @@ using namespace metal;
 //
 // It runs on the scene-referred HDR at the INTERNAL resolution, before exposure, bloom and the
 // tonemap's upscale, so it works on the pixels that actually step. Luma is a tone-compressed
-// sqrt(Y / (1 + Y)) so a window 50× the wall reads as an edge, not as the whole range.
-static inline float illumiAALuma(texture2d<half, access::sample> t, sampler s, float2 uv) {
+// sqrt(Y / (1 + Y)) so a window 50× the wall reads as an edge, not as the whole range; Y is the light as EXPOSED (`gain`, Daydream
+// DH-2154), or a room the camera opens up for would be judged by a scale its picture is not on.
+static inline float illumiAALuma(texture2d<half, access::sample> t, sampler s, float2 uv, float gain) {
     float3 c = float3(t.sample(s, uv, level(0)).rgb);
-    float y = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    float y = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0) * gain;
     return sqrt(y / (1.0 + y));
+}
+
+// What lies between two pixels, halfway (Daydream DH-2154): the mean of the two AS SEEN. One look between them reads the mean of
+// their LIGHT, and beside a window frame that is the sky's, thirty times the frame's: the walk along the edge took it for the edge's
+// end at the first step, and the frame's outline kept its teeth.
+static inline float illumiAABetween(texture2d<half, access::sample> t, sampler s, float2 uv, float2 across, float gain) {
+    return 0.5 * (illumiAALuma(t, s, uv - across, gain) + illumiAALuma(t, s, uv + across, gain));
 }
 
 struct IllumiSpatialAAParams {
@@ -26,6 +34,8 @@ struct IllumiSpatialAAParams {
     float subpix;             // 0 = edges only, 1 = full sub-pixel softening
     float strays;             // 1 = faces thinner than a pixel are drawn at the share of their line that was hit (DH-2001)
     float thin;               // 1 = `thin` holds the share of each pixel a slatted thing covers (DH-2151)
+    float exposure;           // the picture's exposure…
+    float metered;            // …times what the meter found (`metered` = 1), DH-2154
     float3 pad;
 };
 
@@ -128,12 +138,14 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
                             depth2d<float, access::read>    depth   [[texture(3)]],
                             texture2d<half, access::read>   thin    [[texture(4)]],
                             constant IllumiSpatialAAParams& p   [[buffer(0)]],
+                            const device float& meter           [[buffer(1)]],
                             uint2 gid [[thread_position_in_grid]])
 {
     uint W = dst.get_width(), H = dst.get_height();
     if (gid.x >= W || gid.y >= H) return;
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     float2 rcp = 1.0 / float2(W, H);
+    float gain = p.exposure * (p.metered > 0.0 ? meter : 1.0);
     float2 uv = (float2(gid) + 0.5) * rcp;
 
     if (p.thin > 0.0) {
@@ -154,11 +166,11 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
         }
     }
 
-    float lM = illumiAALuma(src, s, uv);
-    float lD = illumiAALuma(src, s, uv + float2(0.0, -rcp.y));
-    float lU = illumiAALuma(src, s, uv + float2(0.0,  rcp.y));
-    float lL = illumiAALuma(src, s, uv + float2(-rcp.x, 0.0));
-    float lR = illumiAALuma(src, s, uv + float2( rcp.x, 0.0));
+    float lM = illumiAALuma(src, s, uv, gain);
+    float lD = illumiAALuma(src, s, uv + float2(0.0, -rcp.y), gain);
+    float lU = illumiAALuma(src, s, uv + float2(0.0,  rcp.y), gain);
+    float lL = illumiAALuma(src, s, uv + float2(-rcp.x, 0.0), gain);
+    float lR = illumiAALuma(src, s, uv + float2( rcp.x, 0.0), gain);
     float hi = max(lM, max(max(lD, lU), max(lL, lR)));
     float lo = min(lM, min(min(lD, lU), min(lL, lR)));
     float range = hi - lo;
@@ -194,10 +206,10 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
     }
     if (range < max(p.edgeThresholdMin, hi * p.edgeThreshold)) { dst.write(centre, gid); return; }
 
-    float lDL = illumiAALuma(src, s, uv + float2(-rcp.x, -rcp.y));
-    float lUR = illumiAALuma(src, s, uv + float2( rcp.x,  rcp.y));
-    float lUL = illumiAALuma(src, s, uv + float2(-rcp.x,  rcp.y));
-    float lDR = illumiAALuma(src, s, uv + float2( rcp.x, -rcp.y));
+    float lDL = illumiAALuma(src, s, uv + float2(-rcp.x, -rcp.y), gain);
+    float lUR = illumiAALuma(src, s, uv + float2( rcp.x,  rcp.y), gain);
+    float lUL = illumiAALuma(src, s, uv + float2(-rcp.x,  rcp.y), gain);
+    float lDR = illumiAALuma(src, s, uv + float2( rcp.x, -rcp.y), gain);
 
     float lDU = lD + lU, lLR = lL + lR;
     float lLc = lDL + lUL, lDc = lDL + lDR, lRc = lDR + lUR, lUc = lUR + lUL;
@@ -216,16 +228,17 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
     float2 cur = uv;
     if (horiz) cur.y += stepLen * 0.5; else cur.x += stepLen * 0.5;
     float2 off = horiz ? float2(rcp.x, 0.0) : float2(0.0, rcp.y);
+    float2 across = horiz ? float2(0.0, 0.5 * rcp.y) : float2(0.5 * rcp.x, 0.0);
     float2 uv1 = cur - off, uv2 = cur + off;
-    float e1 = illumiAALuma(src, s, uv1) - lAvg;
-    float e2 = illumiAALuma(src, s, uv2) - lAvg;
+    float e1 = illumiAABetween(src, s, uv1, across, gain) - lAvg;
+    float e2 = illumiAABetween(src, s, uv2, across, gain) - lAvg;
     bool r1 = abs(e1) >= gScaled, r2 = abs(e2) >= gScaled;
     if (!r1) uv1 -= off;
     if (!r2) uv2 += off;
     if (!(r1 && r2)) {
         for (int i = 2; i < 12; ++i) {
-            if (!r1) e1 = illumiAALuma(src, s, uv1) - lAvg;
-            if (!r2) e2 = illumiAALuma(src, s, uv2) - lAvg;
+            if (!r1) e1 = illumiAABetween(src, s, uv1, across, gain) - lAvg;
+            if (!r2) e2 = illumiAABetween(src, s, uv2, across, gain) - lAvg;
             r1 = abs(e1) >= gScaled; r2 = abs(e2) >= gScaled;
             if (!r1) uv1 -= off * kIllumiAAStep[i];
             if (!r2) uv2 += off * kIllumiAAStep[i];
@@ -248,7 +261,10 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
     finalOff = max(finalOff, sp2 * sp2 * p.subpix);
 
     float2 fuv = uv;
-    if (horiz) fuv.y += finalOff * stepLen; else fuv.x += finalOff * stepLen;
-    half4 c = src.sample(s, fuv, level(0));
-    dst.write(half4(c.rgb, centre.a), gid);
+    if (horiz) fuv.y += stepLen; else fuv.x += stepLen;
+    // Mixed by what is seen, too: a tenth of the sky's light is still white.
+    half3 other = src.sample(s, fuv, level(0)).rgb;
+    const half3 lum = half3(0.2126h, 0.7152h, 0.0722h);
+    float wOwn = (1.0 - finalOff) / (1.0 + gain * float(max(dot(centre.rgb, lum), 0.0h))), wOther = finalOff / (1.0 + gain * float(max(dot(other, lum), 0.0h)));
+    dst.write(half4((centre.rgb * half(wOwn) + other * half(wOther)) / half(wOwn + wOther), centre.a), gid);
 }

@@ -812,7 +812,11 @@ static inline float3 illumiReconstructGather(texture2d<half, access::sample> inH
 /// clamped to the 2 × 2 texels the pixel sits between (the anti-ringing clamp of FSR's EASU and of
 /// every TAA history fetch), so Catmull–Rom's negative lobes sharpen an edge without printing a dark
 /// halo beside a window 50× brighter than the wall.
-static inline float3 illumiCatmullRomUpscale(texture2d<half, access::sample> t, sampler sm, float2 uv) {
+///
+/// The taps are mixed on the scale they are SEEN on (`gain` = the exposure; Daydream DH-2154): mixed as light, the softened pixel at a
+/// window frame's edge went white beside the sky, and the edge had its steps back. The middle tap is the same four texels the clamp
+/// reads, so it is mixed from those.
+static inline float3 illumiCatmullRomUpscale(texture2d<half, access::sample> t, sampler sm, float2 uv, float gain) {
     float2 size = float2(t.get_width(), t.get_height());
     float2 p  = uv * size;
     float2 t1 = floor(p - 0.5) + 0.5;
@@ -824,18 +828,21 @@ static inline float3 illumiCatmullRomUpscale(texture2d<half, access::sample> t, 
     float2 w12 = w1 + w2;
     float2 c0  = (t1 - 1.0) / size;
     float2 c3  = (t1 + 2.0) / size;
-    float2 c12 = (t1 + w2 / w12) / size;
-    float3 acc = float3(t.sample(sm, float2(c12.x, c0.y)).rgb)  * (w12.x * w0.y)
-               + float3(t.sample(sm, float2(c0.x,  c12.y)).rgb) * (w0.x  * w12.y)
-               + float3(t.sample(sm, c12).rgb)                  * (w12.x * w12.y)
-               + float3(t.sample(sm, float2(c3.x,  c12.y)).rgb) * (w3.x  * w12.y)
-               + float3(t.sample(sm, float2(c12.x, c3.y)).rgb)  * (w12.x * w3.y);
-    float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    float3 v = acc / max(wsum, 1e-4);
+    float2 m12 = w2 / w12, c12 = (t1 + m12) / size;
     int2 i0 = clamp(int2(t1 - 0.5), int2(0), int2(size) - 1);
     int2 i1 = min(i0 + 1, int2(size) - 1);
     float3 a = float3(t.read(uint2(i0.x, i0.y)).rgb), b = float3(t.read(uint2(i1.x, i0.y)).rgb);
     float3 d = float3(t.read(uint2(i0.x, i1.y)).rgb), e = float3(t.read(uint2(i1.x, i1.y)).rgb);
+    const float3 lum = float3(0.2126, 0.7152, 0.0722) * gain;
+    float2 n12 = 1.0 - m12;
+    float4 mid = w12.x * w12.y * float4(n12.x * n12.y, m12.x * n12.y, n12.x * m12.y, m12.x * m12.y);
+    mid /= 1.0 + float4(dot(a, lum), dot(b, lum), dot(d, lum), dot(e, lum));
+    float3 n = float3(t.sample(sm, float2(c12.x, c0.y)).rgb), w = float3(t.sample(sm, float2(c0.x, c12.y)).rgb);
+    float3 o = float3(t.sample(sm, float2(c3.x, c12.y)).rgb), u = float3(t.sample(sm, float2(c12.x, c3.y)).rgb);
+    float4 far = float4(w12.x * w0.y, w0.x * w12.y, w3.x * w12.y, w12.x * w3.y);
+    far /= 1.0 + float4(dot(n, lum), dot(w, lum), dot(o, lum), dot(u, lum));
+    float3 v = (a * mid.x + b * mid.y + d * mid.z + e * mid.w + n * far.x + w * far.y + o * far.z + u * far.w)
+             / max(dot(mid, 1.0) + dot(far, 1.0), 1e-6);
     return max(clamp(v, min(min(a, b), min(d, e)), max(max(a, b), max(d, e))), float3(0.0));
 }
 
@@ -1067,7 +1074,8 @@ fragment float4 illumi_tonemap_fs(
             // its lateral shift makes to red and blue (three fetches), so all three channels keep the
             // cubic's sharpness — shifting them with plain bilinear fetches would leave red and blue
             // softer than green and fringe every edge.
-            hdr = illumiCatmullRomUpscale(inHDR, downSampler, in.uv);
+            hdr = illumiCatmullRomUpscale(inHDR, downSampler, in.uv,
+                                          frame.exposure * (frame.autoExposureEnabled != 0u ? expoState.smoothedExposure : 1.0));
             if (tmf(3u) && (frame.chromaticAberration > 0.0)) {
                 float2 caOff = (in.uv - 0.5) * (frame.chromaticAberration * 0.03);
                 float3 here = float3(inHDR.sample(downSampler, in.uv).rgb);

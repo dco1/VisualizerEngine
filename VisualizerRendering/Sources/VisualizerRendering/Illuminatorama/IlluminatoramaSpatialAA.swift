@@ -22,6 +22,9 @@ final class IlluminatoramaSpatialAA {
         var strays: Float = 0
         /// 1 = `thin` holds the share of each pixel a slatted thing covers (Daydream DH-2151).
         var thin: Float = 0
+        /// The picture's exposure, and whether the meter's own is on top of it: edges are smoothed on the scale they are seen on (DH-2154).
+        var exposure: Float = 1
+        var metered: Float = 0
         var pad = SIMD3<Float>()
     }
 
@@ -51,7 +54,8 @@ final class IlluminatoramaSpatialAA {
     /// Anti-alias `source` (rgba16Float HDR) into this pass's own target and return it, or nil (nothing
     /// encoded) when off. `appliedOutput` mirrors the return value for the rest of the frame.
     @discardableResult
-    func encode(_ cb: MTLCommandBuffer, source: MTLTexture, normals: MTLTexture, depth: MTLTexture, thin: MTLTexture? = nil, active: Bool,
+    func encode(_ cb: MTLCommandBuffer, source: MTLTexture, normals: MTLTexture, depth: MTLTexture, thin: MTLTexture? = nil,
+                exposure: Float = 1, meter: MTLBuffer? = nil, active: Bool,
                 makeEncoder: (String) -> MTLComputeCommandEncoder?) -> MTLTexture? {
         appliedOutput = nil
         guard enabled, active, let pipeline, let out = target(like: source),
@@ -66,7 +70,11 @@ final class IlluminatoramaSpatialAA {
         var p = params
         p.strays = IlluminatoramaRenderer.strayHitsFaded ? 1 : 0
         p.thin = thin == nil ? 0 : 1
+        p.exposure = exposure
+        p.metered = meter == nil ? 0 : 1
         enc.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        if let meter { enc.setBuffer(meter, offset: 4, index: 1) }   // ExposureState.smoothedExposure
+        else { var one: Float = 1; enc.setBytes(&one, length: 4, index: 1) }
         let tw = pipeline.threadExecutionWidth, th = max(1, pipeline.maxTotalThreadsPerThreadgroup / tw)
         enc.dispatchThreads(MTLSize(width: out.width, height: out.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
@@ -102,7 +110,8 @@ extension IlluminatoramaRenderer {
     /// exposure meter, DOF, the selection outline, bloom and the tonemap.
     func encodeSpatialAA(_ cb: MTLCommandBuffer) {
         let thin = encodeThinCoverage(cb)
-        spatialAAPass.encode(cb, source: displaySourceBeforeAA, normals: gbs.gbufferNormalRgh, depth: gbs.depthTexture, thin: thin, active: !taaEnabled,
+        spatialAAPass.encode(cb, source: displaySourceBeforeAA, normals: gbs.gbufferNormalRgh, depth: gbs.depthTexture, thin: thin,
+                             exposure: exposure, meter: autoExposureEnabled ? pfx.exposureBuffer : nil, active: !taaEnabled,
                              makeEncoder: { self.timedComputeEncoder(cb, $0) })
     }
 }
