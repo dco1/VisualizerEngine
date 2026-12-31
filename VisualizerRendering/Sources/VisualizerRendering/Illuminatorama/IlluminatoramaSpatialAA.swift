@@ -16,7 +16,11 @@ import Metal
 /// supersample).
 @MainActor
 final class IlluminatoramaSpatialAA {
-    struct Params { var edgeThreshold: Float; var edgeThresholdMin: Float; var subpix: Float; var pad: Float = 0 }
+    struct Params {
+        var edgeThreshold: Float; var edgeThresholdMin: Float; var subpix: Float
+        /// 1 = a face thinner than a pixel is drawn at the share of its line that was hit (Daydream DH-2001).
+        var strays: Float = 0
+    }
 
     static let kernelName = "illumiSpatialAA"
     /// FXAA's "quality" defaults, sub-pixel term at ½: the 0.75 default visibly softens fine texture
@@ -44,7 +48,7 @@ final class IlluminatoramaSpatialAA {
     /// Anti-alias `source` (rgba16Float HDR) into this pass's own target and return it, or nil (nothing
     /// encoded) when off. `appliedOutput` mirrors the return value for the rest of the frame.
     @discardableResult
-    func encode(_ cb: MTLCommandBuffer, source: MTLTexture, active: Bool,
+    func encode(_ cb: MTLCommandBuffer, source: MTLTexture, normals: MTLTexture, depth: MTLTexture, active: Bool,
                 makeEncoder: (String) -> MTLComputeCommandEncoder?) -> MTLTexture? {
         appliedOutput = nil
         guard enabled, active, let pipeline, let out = target(like: source),
@@ -53,7 +57,10 @@ final class IlluminatoramaSpatialAA {
         enc.setComputePipelineState(pipeline)
         enc.setTexture(source, index: 0)
         enc.setTexture(out, index: 1)
+        enc.setTexture(normals, index: 2)
+        enc.setTexture(depth, index: 3)
         var p = params
+        p.strays = IlluminatoramaRenderer.strayHitsFaded ? 1 : 0
         enc.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
         let tw = pipeline.threadExecutionWidth, th = max(1, pipeline.maxTotalThreadsPerThreadgroup / tw)
         enc.dispatchThreads(MTLSize(width: out.width, height: out.height, depth: 1),
@@ -76,6 +83,9 @@ final class IlluminatoramaSpatialAA {
 }
 
 extension IlluminatoramaRenderer {
+    /// Fade the stray hits of faces thinner than a pixel, with `spatialAntiAliasing` (Daydream DH-2001). Off: `VIZ_ILLUMI_NO_STRAY_FADE=1`.
+    nonisolated(unsafe) public static var strayHitsFaded = getenv("VIZ_ILLUMI_NO_STRAY_FADE") == nil
+
     /// **Spatial (FXAA-class) anti-aliasing of the internal-resolution HDR** for hosts that render
     /// without a temporal history. Ignored while TAA is on. Default off — byte-identical frames.
     public var spatialAntiAliasing: Bool {
@@ -86,7 +96,7 @@ extension IlluminatoramaRenderer {
     /// Encoded right after the post-resolve overlay; `displaySource` then hands its output to the
     /// exposure meter, DOF, the selection outline, bloom and the tonemap.
     func encodeSpatialAA(_ cb: MTLCommandBuffer) {
-        spatialAAPass.encode(cb, source: displaySourceBeforeAA, active: !taaEnabled,
+        spatialAAPass.encode(cb, source: displaySourceBeforeAA, normals: gbs.gbufferNormalRgh, depth: gbs.depthTexture, active: !taaEnabled,
                              makeEncoder: { self.timedComputeEncoder(cb, $0) })
     }
 }

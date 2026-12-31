@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "IlluminatoramaCommon.h"
 using namespace metal;
 
 // ── Spatial anti-aliasing (Daydream, 2026-11-16) ─────────────────────────────────────────────────
@@ -23,13 +24,60 @@ struct IllumiSpatialAAParams {
     float edgeThreshold;      // relative contrast an edge needs (FXAA "quality edge threshold")
     float edgeThresholdMin;   // absolute floor, so dark noise is left alone
     float subpix;             // 0 = edges only, 1 = full sub-pixel softening
-    float pad;
+    float strays;             // 1 = faces thinner than a pixel are drawn at the share of their line that was hit (DH-2001)
+};
+
+// ── Stray hits (Daydream DH-2001, DH-2002) ──────────────────────────────────────────────────
+// A face thinner than a pixel (the edge of a deck board in the gap before it, the underside of a lip) is met by the one ray of some
+// pixels along its line and missed by the rest: dots and dashes at full strength, where the eye would see a faint line. Such a hit
+// shows in the G-buffer: the pixels on either side of it lie in one plane, near its own depth, and it faces another way.
+struct IllumiStrays {
+    texture2d<half, access::read> normals;
+    depth2d<float, access::read>  depth;
+    int2 dims;
+
+    half3 normal(int2 q) const { return half3(octDecode(float2(normals.read(uint2(clamp(q, int2(0), dims - 1))).rg))); }
+    /// Whether the surface on one side of `q` along `s` runs on in line on the other, and `q` lies near it: device depth is straight
+    /// across the screen on a plane, so each side foretells the depth at `q`.
+    bool inLine(int2 q, int2 s) const {
+        if (any(q < 2) || any(q >= dims - 2)) return false;
+        float a = depth.read(uint2(q - s)), b = depth.read(uint2(q + s));
+        a += a - depth.read(uint2(q - 2 * s)); b += b - depth.read(uint2(q + 2 * s));
+        float room = (1.0 - depth.read(uint2(q))) * 0.006;                       // 6 mm for each metre off
+        return abs(a - b) < room && abs(depth.read(uint2(q)) - 0.5 * (a + b)) < room;
+    }
+    /// How much of the line through `q`, a hit that faces along `n`, its neighbours along it hit too, 0…1.
+    float share(int2 q, int2 s, half3 n) const {
+        int2 along = s.yx;
+        int hit = 1;
+        for (int side = -1; side <= 1; side += 2) {
+            int2 at = q;
+            for (int i = 0; i < 6; ++i) {
+                at += along * side;
+                for (int k = 0; k < 3; ++k) {
+                    int2 c = at + s * (k == 0 ? 0 : k == 1 ? 1 : -1);
+                    if (dot(normal(c), n) > 0.9h) { at = c; ++hit; break; }
+                }
+            }
+        }
+        return float(hit) / 13.0;
+    }
+    /// A cheaper look at the same: whether the line is there five pixels on, both ways.
+    bool solid(int2 q, int2 s, half3 n) const {
+        for (int side = -5; side <= 5; side += 10) {
+            int2 c = q + s.yx * side;
+            if (dot(normal(c), n) < 0.9h && dot(normal(c + s), n) < 0.9h && dot(normal(c - s), n) < 0.9h) return false;
+        }
+        return true;
+    }
 };
 
 constant float kIllumiAAStep[12] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0 };
 
 kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
                             texture2d<half, access::write>  dst [[texture(1)]],
+                            texture2d<half, access::read>   normals [[texture(2)]],
+                            depth2d<float, access::read>    depth   [[texture(3)]],
                             constant IllumiSpatialAAParams& p   [[buffer(0)]],
                             uint2 gid [[thread_position_in_grid]])
 {
@@ -48,6 +96,35 @@ kernel void illumiSpatialAA(texture2d<half, access::sample> src [[texture(0)]],
     float lo = min(lM, min(min(lD, lU), min(lL, lR)));
     float range = hi - lo;
     half4 centre = src.sample(s, uv, level(0));
+    if (p.strays > 0.0 && range > max(0.006, hi * 0.035)) {
+        IllumiStrays strays = { normals, depth, int2(W, H) };
+        int2 q = int2(gid);
+        half4 own = normals.read(gid);
+        if (own.a >= 0.5h) {                                                    // leaves and blades are thin by nature
+            half3 n = half3(octDecode(float2(own.rg)));
+            for (int axis = 0; axis < 2; ++axis) {
+                int2 s = axis == 0 ? int2(0, 1) : int2(1, 0);
+                half3 a = strays.normal(q - s), b = strays.normal(q + s);
+                bool offA = dot(a, n) < 0.8h, offB = dot(b, n) < 0.8h;
+                if (offA && offB) {
+                    if (dot(a, b) < 0.95h || !strays.inLine(q, s)) continue;
+                    float share = strays.share(q, s, n);
+                    if (share > 0.9) break;                                     // a whole line: smoothed as any other
+                    float keep = max(share * share, smoothstep(0.7, 0.95, share));
+                    half3 sides = 0.5h * (src.read(uint2(q - s)).rgb + src.read(uint2(q + s)).rgb);
+                    dst.write(half4(mix(sides, centre.rgb, half(keep)), centre.a), gid);
+                    return;
+                }
+                if (offA == offB) continue;
+                // Beside a stray hit there is no edge: smoothed against it, this pixel would wear its colour.
+                int2 at = offA ? -s : s;
+                if (abs((offA ? (axis == 0 ? lD : lL) : (axis == 0 ? lU : lR)) - lM) < hi * 0.035) continue;      // (no edge to smooth)
+                if (dot(strays.normal(q + 2 * at), n) > 0.95h && strays.inLine(q + at, s) && !strays.solid(q + at, s, offA ? a : b)) {
+                    dst.write(centre, gid); return;
+                }
+            }
+        }
+    }
     if (range < max(p.edgeThresholdMin, hi * p.edgeThreshold)) { dst.write(centre, gid); return; }
 
     float lDL = illumiAALuma(src, s, uv + float2(-rcp.x, -rcp.y));
