@@ -190,7 +190,9 @@ final class ReconstructionFilterTests: XCTestCase {
         for k in F.Kernel.allCases where k != .legacy {
             XCTAssertTrue(src.contains("kern == \(k.rawValue)u"), "shader has no branch for \(k)")
         }
-        XCTAssertTrue(src.contains("frame.taaJitterDelta.z > 0.5"), "the branch is gated on the zw slot")
+        // The kernel comes off the zw slot, or off the pipeline's mask where that names it (Daydream DH-2161).
+        XCTAssertTrue(src.contains("(kTonemapFeat >> 22) & 7u : uint(max(frame.taaJitterDelta.z, 0.0) + 0.5)"), "the kernel is read off the zw slot")
+        XCTAssertTrue(src.contains("if (tonemapKernel(frame) != 0u)"), "the branch is gated on the kernel")
     }
 
     // MARK: the record

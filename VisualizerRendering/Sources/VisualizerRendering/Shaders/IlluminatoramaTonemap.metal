@@ -402,6 +402,19 @@ static inline float3 agx(float3 v) {
     return saturate(pow(max(v, 0.0), float3(2.2)));
 }
 
+// `agx`, its curve and the look's power as one polynomial (Daydream DH-2161): two powers fewer, within 0.013 of a display code of `agx`
+// everywhere. For the live view's pass alone; a still keeps the published form.
+static inline float3 agxShort(float3 v) {
+    const float minEv = -12.47393, maxEv = 4.026069;
+    v = kAgXInset * max(v, 0.0);
+    v = clamp(log2(max(v, 1e-10)), minEv, maxEv);
+    float3 x = saturate((v - minEv) / (maxEv - minEv));
+    v = max(fma(fma(fma(fma(fma(fma(fma(fma(fma(fma(float3(34.156967), x, float3(-195.10127)), x, float3(451.63873)), x, float3(-529.63715)), x, float3(332.68109)), x, float3(-120.39995)), x, float3(32.940887)), x, float3(-5.9100399)), x, float3(0.63798487)), x, float3(-0.009179363)), x, float3(1.1995145e-05)), 0.0);
+    float luma = dot(v, float3(0.2126, 0.7152, 0.0722));
+    v = kAgXOutset * (luma + 1.4 * (v - luma));
+    return saturate(pow(max(v, 0.0), float3(2.2)));
+}
+
 /// AgX's sigmoid WITHOUT the 'punchy' look (Blender's bare AgX): the hue-stable toe's optional
 /// level source (`displayParams.w`). Same inset, log latitude, contrast fit, outset and EOTF.
 static inline float3 agxWithoutLook(float3 v) {
@@ -886,6 +899,15 @@ constant uint  kNoiseTileSide = 512u;
 constant float kNoiseTileReach = 4.0;
 static inline bool tmf(uint bit) { return (kTonemapFeat & (1u << bit)) != 0u; }
 
+// Which way the frame takes where there are several (Daydream DH-2161), above the effects in the same mask, so that the ways not taken are not
+// compiled in: they cost the live view 0.2 ms at 4K without ever running. Bit 28 set (as in a pipeline without a mask): read off the frame.
+constant bool kTonemapWaysKnown = (kTonemapFeat & (1u << 28)) == 0u;
+static inline uint tonemapTransform(constant FrameUniforms& frame) { return kTonemapWaysKnown ? (kTonemapFeat >> 20) & 3u : frame.displayTransform; }
+static inline uint tonemapKernel(constant FrameUniforms& frame) { return kTonemapWaysKnown ? (kTonemapFeat >> 22) & 7u : uint(max(frame.taaJitterDelta.z, 0.0) + 0.5); }
+static inline uint tonemapDither(constant FrameUniforms& frame) { return kTonemapWaysKnown ? (kTonemapFeat >> 25) & 3u : frame.debandDitherEnabled; }
+// The live view: the one pass that draws up by Catmull-Rom.
+constant bool kTonemapLive = kTonemapWaysKnown && ((kTonemapFeat >> 22) & 7u) == 5u;
+
 fragment float4 illumi_tonemap_fs(
     TonemapVSOut                    in       [[stage_in]],
     texture2d<half, access::sample> inHDR    [[texture(0)]],
@@ -1062,11 +1084,11 @@ fragment float4 illumi_tonemap_fs(
             acc += float3(inHDR.sample(downSampler, in.uv + vel * t).rgb);
         }
         hdr = acc / float(MB);
-    } else if (frame.taaJitterDelta.z > 0.5) {
+    } else if (tonemapKernel(frame) != 0u) {
         // Daydream DH-1365 — the declared reconstruction filter (see `illumiReconstructGather`).
         // The scale comes from the UV's own screen derivative: on this fullscreen triangle uv is
         // affine, so d(uv)/d(output px) is exactly 1/outputSize and × inSize is texels per pixel.
-        uint   kern  = uint(frame.taaJitterDelta.z + 0.5);
+        uint   kern  = tonemapKernel(frame);
         float  rad   = frame.taaJitterDelta.w;
         float2 recon = max(abs(float2(dfdx(in.uv.x), dfdy(in.uv.y))) * inSize, float2(1e-3));
         if (kern == 5u) {
@@ -1478,7 +1500,7 @@ fragment float4 illumi_tonemap_fs(
         }
     }
 
-    float3 mapped = displayTransform(exposedScene, frame.displayTransform);
+    float3 mapped = kTonemapLive && tonemapTransform(frame) == 2u ? agxShort(exposedScene) : displayTransform(exposedScene, tonemapTransform(frame));
     // DH-1374 — what the display transform did to this pixel, for the HDR rendition's gain (export pipeline only).
     float hdrSceneY = 0.0, hdrSdrY = 0.0;
     if (kTonemapHDR) {
@@ -1793,13 +1815,16 @@ fragment float4 illumi_tonemap_fs(
         float n0 = fract(52.9829189 * fract(dot(px, float2(0.06711056, 0.00583715))));
         float n1 = fract(52.9829189 * fract(dot(px + 113.0, float2(0.06711056, 0.00583715))));
         float tpdf = (n0 + n1) - 1.0;                    // ∈ [-1, 1], triangular
-        if (frame.debandDitherEnabled == 2u) {
+        if (tonemapDither(frame) == 2u) {
             // Opt-in (`debandDitherExactSRGB`): dither in the store's REAL sRGB encoding. The
             // legacy pow(1/2.2) below is up to ~5× steeper than the OETF's linear toe, so its
             // ±1 LSB shrinks to ±0.2–0.5 of a real code in the lowest codes — exactly where a
             // night frame's walls live.
             float3 srgb = saturate(illumiSRGBEncode(mapped) + tpdf * (1.0 / 255.0));
             mapped = illumiSRGBDecode(srgb);
+        } else if (kTonemapLive) {
+            // The same step taken along the curve's slope: one power, not two.
+            mapped = saturate(mapped + 2.2 * pow(mapped, float3(1.0 - 1.0 / 2.2)) * (tpdf * (1.0 / 255.0)));
         } else {
             float3 srgb = pow(mapped, float3(1.0 / 2.2));   // approx sRGB encode
             srgb += tpdf * (1.0 / 255.0);                    // ±1 LSB at 8-bit

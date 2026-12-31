@@ -103,6 +103,41 @@ final class IlluminatoramaLeanLightingTests: XCTestCase {
         XCTAssertNil(r.tonemapTwinCompare(), "the shipped tonemap alone: nothing to compare")
     }
 
+    /// Daydream DH-2161: the live view's upscale comes with shorter forms of the film's curve and the dither. No picture may show them:
+    /// never more than one code, and on few pixels.
+    func testTheLiveUpscalesShortFormsDrawTheShippedPictureToACode() throws {
+        let cam = IlluminatoramaCamera(position: SIMD3(0, 1, 4), target: .zero, up: SIMD3(0, 1, 0),
+                                       fovYRadians: .pi / 3, aspect: 4.0 / 3.0, zNear: 0.05, zFar: 100)
+        let r = try IlluminatoramaRenderer(engine: SimEngine.shared, width: 256, height: 192, camera: cam)
+        let rig = IlluminatoramaStudio.productShot
+        rig.apply(to: r)
+        r.setMesh(.box, IlluminatoramaMesh.unitBox(device: r.device))
+        r.instances = rig.instances()
+        r.blockingLightingCompile = true
+        r.leanLightingEnabled = true
+        r.displayTransform = .agx
+        r.internalRenderScale = 0.5
+        r.reconstructionFilter = .upscale(scale: 0.5)
+        r.tonemapTwinProbeEnabled = true
+        for exposure: Float in [0.1, 1, 8] {                    // the curve's foot, its middle and its shoulder
+            r.exposure = exposure
+            _ = try XCTUnwrap(r.renderHeadless(frames: 3))
+            XCTAssertEqual(r.leanTonemapKey >> 20, 2 | 5 << 2 | 1 << 5, "AgX, Catmull-Rom, the dither")
+            let twin = try XCTUnwrap(r.tonemapTwinCompare())
+            print("live tonemap at \(exposure): \(twin.differing) of \(twin.values) codes differ, by up to \(twin.maxCodes)")
+            XCTAssertLessThanOrEqual(twin.maxCodes, 1)
+            XCTAssertLessThan(Double(twin.differing), 0.03 * Double(twin.values))
+        }
+    }
+
+    func testAWayTheMaskHasNoRoomForIsReadOffTheFrame() {
+        var u = IlluminatoramaFrameUniforms.leanTestDefault
+        u.displayTransform = 1; u.taaJitterDelta.z = 4; u.debandDitherEnabled = 2
+        XCTAssertEqual(IlluminatoramaRenderer.leanTonemapWays(u), 1 << 20 | 4 << 22 | 2 << 25)
+        u.displayTransform = 4
+        XCTAssertEqual(IlluminatoramaRenderer.leanTonemapWays(u), 1 << 28)
+    }
+
     func testMasksKeepEveryReachableFeature() {
         var u = IlluminatoramaFrameUniforms.leanTestDefault
         XCTAssertEqual(IlluminatoramaRenderer.leanFeatureMask(u, materials: .none), 0)

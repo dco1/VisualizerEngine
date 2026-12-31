@@ -115,12 +115,26 @@ extension IlluminatoramaRenderer {
         return m & ~leanTonemapDiagnosticClear
     }
 
+    /// Which way these uniforms take through the tonemap where there are several, in the mask's bits over the effects' (Daydream DH-2161): 20 the
+    /// display transform, 22 the reconstruction kernel, 25 the dither. Bit 28 = one of them has no room here: the shader reads the frame.
+    static func leanTonemapWays(_ u: IlluminatoramaFrameUniforms) -> UInt32 {
+        let transform = u.displayTransform, kernel = UInt32(max(u.taaJitterDelta.z, 0) + 0.5), dither = u.debandDitherEnabled
+        guard transform < 4, kernel < 8, dither < 4 else { return 1 << 28 }
+        return transform << 20 | kernel << 22 | dither << 25
+    }
+
+    /// What the current frame's tonemap is specialised on: its effects and its ways.
+    var leanTonemapKey: UInt32 {
+        let u = frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self)
+        return Self.leanTonemapMask(u) | Self.leanTonemapWays(u)
+    }
+
     /// The frame's tonemap specialised on its own effects (lean lighting on), else nil (the shipped pipeline).
     /// Built once per mask, on first use (a scene's effects rarely change; the first board frames run under
     /// the start screen's warm-up).
     func leanTonemapPipeline() -> MTLRenderPipelineState? {
         guard leanLightingEnabled, leanTonemapEnabled, let library = engine.library else { return nil }
-        let mask = Self.leanTonemapMask(frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self))
+        let mask = leanTonemapKey
         var tile = mask & 1 << 9 != 0 && Self.tonemapNoiseTileEnabled && tonemapNoiseTile() != nil      // DH-2149
         let key = mask | (tile ? 1 << 31 : 0)
         if let p = gbs.leanTonemapPipelines[key] { return p }

@@ -50,7 +50,7 @@ extension IlluminatoramaRenderer {
         blit.label = "Illuminatorama.tonemapTwin.keep"
         blit.copy(from: real, to: lean)
         blit.endEncoding()
-        twin.capturedMask = Self.leanTonemapMask(frameUniformBuffer.contents().load(as: IlluminatoramaFrameUniforms.self))
+        twin.capturedMask = leanTonemapKey
     }
 
     /// Compare the last probed frame's two pictures, code by code. Nil when no frame drew both (probe off, or
