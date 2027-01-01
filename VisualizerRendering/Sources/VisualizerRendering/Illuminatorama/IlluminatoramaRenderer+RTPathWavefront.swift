@@ -8,7 +8,7 @@ import Metal
 ///
 ///     per tile of `rtPathWavefrontTilePaths` paths:
 ///       init                                   one thread per pixel (origin, gates, room, fresh state)
-///       × (maxBounces + 2):  shade → args → trace (indirect) → shadow (indirect)
+///       × (maxBounces + 2):  shade → args → trace (indirect) → shadow (indirect), over the paths still going
 ///
 /// `shade` runs the SAME open / close halves of a path vertex the megakernel runs (IlluminatoramaRTInstanced.metal
 /// § "THE PATH WALK AS A STATE MACHINE"), so it is one estimator; the lighting kernel's `kRTPathWavefront` variant
@@ -30,7 +30,7 @@ extension IlluminatoramaRenderer {
         var shadowPipeline: MTLComputePipelineState?
         var readerPipeline: MTLComputePipelineState?
         var state: MTLBuffer?, shadowRays: MTLBuffer?, vis: MTLBuffer?, contHit: MTLBuffer?
-        var contQueue: MTLBuffer?, shadowQueue: MTLBuffer?, counters: MTLBuffer?, args: MTLBuffer?
+        var contQueue: MTLBuffer?, live: MTLBuffer?, shadowQueue: MTLBuffer?, counters: MTLBuffer?, args: MTLBuffer?
         var pathL: MTLBuffer?, origins: MTLBuffer?
         // DH-1884 — aimed bounces (IlluminatoramaPathGuide.h): the fill frames' notes, and what later frames draw from.
         var guidePipeline: MTLComputePipelineState?
@@ -87,6 +87,7 @@ extension IlluminatoramaRenderer {
         ensure(&r.vis, tilePaths * 8, "vis")
         ensure(&r.contHit, tilePaths * Self.rtPreHitStride, "contHit")
         ensure(&r.contQueue, tilePaths * 4, "contQueue")
+        ensure(&r.live, tilePaths * 8, "live")
         ensure(&r.shadowQueue, tilePaths * 8, "shadowQueue")
         ensure(&r.counters, 16, "counters")
         ensure(&r.args, 64, "args")
@@ -149,6 +150,7 @@ extension IlluminatoramaRenderer {
         enc.setBuffer(vis, offset: 0, index: 6)
         enc.setBuffer(contHit, offset: 0, index: 7)
         enc.setBuffer(contQueue, offset: 0, index: 8)
+        enc.setBuffer(r.live, offset: 0, index: 19)
         enc.setBuffer(shadowQueue, offset: 0, index: 9)
         enc.setBuffer(counters, offset: 0, index: 10)
         enc.setBuffer(pathL, offset: 0, index: 11)
@@ -167,27 +169,50 @@ extension IlluminatoramaRenderer {
             enc.dispatchThreadgroups(MTLSize(width: (n + w - 1) / w, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
         }
-        let traceTG = MTLSize(width: Self.pathWFTraceGroup, height: 1, depth: 1)
         var base = 0
         while base < pixels {
             let count = min(tilePixels, pixels - base)
-            var tile = (UInt32(base), UInt32(count), UInt32(count * giRays), UInt32(0))
-            enc.setBytes(&tile, length: 16, index: 12)
+            var tile = PathWFTile(first: UInt32(base), pixels: UInt32(count), paths: UInt32(count * giRays))
+            enc.setBytes(&tile, length: MemoryLayout<PathWFTile>.stride, index: 12)
             linear(initP, count)
-            for _ in 0..<(maxBounces + 2) {
-                linear(shadeP, count * giRays)
-                enc.setComputePipelineState(argsP)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-                enc.setComputePipelineState(traceP)
-                enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 0, threadsPerThreadgroup: traceTG)
-                enc.setComputePipelineState(shadowP)
-                enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 12, threadsPerThreadgroup: traceTG)
-            }
+            encodePathRounds(enc, r, tile: &tile, shade: shadeP, maxBounces: maxBounces) { linear(shadeP, count * giRays) }
             base += count
         }
         enc.endEncoding()
         return (pathL, origins, reader)
+    }
+
+    /// The shader's `PathWFTile`.
+    struct PathWFTile {
+        static let everyPath = UInt32.max
+        var first: UInt32, pixels: UInt32, paths: UInt32, listPixels: UInt32 = 0
+        var liveIn = PathWFTile.everyPath, liveOut: UInt32 = 0
+        var pad: (UInt32, UInt32) = (0, 0)
+    }
+
+    /// The rounds that walk a tile's paths to their ends. The first visits every path (`firstShade` dispatches it, its
+    /// pipeline set); each later one only those still going (DH-2183): most end within three of the rounds.
+    func encodePathRounds(_ enc: MTLComputeCommandEncoder, _ r: PathWavefrontResources, tile: inout PathWFTile,
+                          shade: MTLComputePipelineState, maxBounces: Int, firstShade: () -> Void) {
+        guard let args = r.args, let argsP = r.argsPipeline, let traceP = r.tracePipeline, let shadowP = r.shadowPipeline else { return }
+        let group = MTLSize(width: Self.pathWFTraceGroup, height: 1, depth: 1), one = MTLSize(width: 1, height: 1, depth: 1)
+        let half = UInt32(r.tilePaths)
+        enc.setBuffer(args, offset: 0, index: 13)
+        for round in 0..<(maxBounces + 2) {
+            tile.liveIn = round == 0 ? PathWFTile.everyPath : (round % 2 == 1 ? 0 : half)
+            tile.liveOut = round % 2 == 0 ? 0 : half
+            enc.setBytes(&tile, length: MemoryLayout<PathWFTile>.stride, index: 12)
+            enc.setComputePipelineState(shade)
+            if round == 0 { firstShade() } else {
+                enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 36, threadsPerThreadgroup: group)
+            }
+            enc.setComputePipelineState(argsP)
+            enc.dispatchThreadgroups(one, threadsPerThreadgroup: one)
+            enc.setComputePipelineState(traceP)
+            enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 0, threadsPerThreadgroup: group)
+            enc.setComputePipelineState(shadowP)
+            enc.dispatchThreadgroups(indirectBuffer: args, indirectBufferOffset: 12, threadsPerThreadgroup: group)
+        }
     }
 
     /// DH-1879 step 2 — the wavefront kernels' occupancy (threads per threadgroup), for the census.

@@ -426,6 +426,11 @@ constant bool kRTTraceFirst = is_function_constant_defined(kRTTraceFirstFC) && k
 // snapped origin (buffer 30) instead of walking.
 constant bool kRTPathWavefrontFC [[function_constant(33)]];
 constant bool kRTPathWavefront = is_function_constant_defined(kRTPathWavefrontFC) && kRTPathWavefrontFC;
+// Daydream DH-2183 — the light at what a reflection shows is left to the wavefront too: this variant writes each such path
+// down (`ReflPathReq`), and `illumi_refl_wf_*` walk them and add what they find to the reflection. With no path walk left
+// in it the kernel needs far less state, so more of its rays are in flight.
+constant bool kRTReflPathsFC [[function_constant(34)]];
+constant bool kRTReflPaths = is_function_constant_defined(kRTReflPathsFC) && kRTReflPathsFC;
 constant bool kRTPreOrigin = kRTTraceFirst || kRTPathWavefront;
 
 /// DH-1879 — one pre-traced ray. `t` < 0 ⇒ it met nothing; otherwise exactly the closest hit's fields.
@@ -2504,6 +2509,41 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
     return L;
 }
 
+// ── Daydream DH-2183 — paths a reflection leaves to the wavefront ────────────────────────────────
+// One buffer: 64 B of counter, a `ReflPathHead` per pixel of the piece of the frame being lit, then the requests. A
+// pixel's requests are a list, so they are summed in the same order every time and a still repeats to the bit.
+constant uint kReflPathNone = 0xFFFFFFFFu;
+constant uint kReflPathsPerPixel = 8u;    // `IlluminatoramaRenderer.reflPathsPerPixel`
+struct ReflPathHead { uint head; packed_float3 k; };   // k: what the sum is scaled by (the surface's reflectance over its rays)
+struct ReflPathReq {
+    packed_float3 P;
+    uint gid;                          // the salted pixel its random numbers come from, x | y << 16
+    uint n;                            // the normal, octahedral
+    uint layerBits;
+    packed_half3 w; ushort mirror;     // mirror: into the mirror picture's bounced light, unscaled
+    uint sampleIndex, next;
+};
+static_assert(sizeof(ReflPathHead) == 16 && sizeof(ReflPathReq) == 40, "IlluminatoramaRenderer+RTReflectionPaths.swift");
+static inline device ReflPathHead* reflPathHeads(device uint* b) { return (device ReflPathHead*)(b + 16); }
+static inline device ReflPathReq* reflPathReqs(device uint* b, uint pixels) { return (device ReflPathReq*)(b + 16u + pixels * 4u); }
+static inline float2 reflPathOct(float3 n) {   // `octDecode`'s inverse
+    n /= (abs(n.x) + abs(n.y) + abs(n.z));
+    const float2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * select(float2(-1.0), float2(1.0), n.xy >= 0.0);
+    return e * 0.5 + 0.5;
+}
+static inline void reflPathAdd(device uint* b, uint4 piece, thread uint& head, float3 P, float3 N, uint layerBits,
+                               float3 w, uint sampleIndex, uint2 gid, bool mirror) {
+    if (!any(w > 0.0)) return;
+    const uint i = atomic_fetch_add_explicit((device atomic_uint*)b, 1u, memory_order_relaxed);
+    if (i >= piece.z) return;   // cannot happen: a pixel writes at most `kReflPathsPerPixel`
+    device ReflPathReq& r = reflPathReqs(b, piece.y)[i];
+    r.P = P; r.gid = (gid.x & 0xFFFFu) | (gid.y << 16u);
+    r.n = pack_float_to_unorm2x16(reflPathOct(N)); r.layerBits = layerBits;
+    r.w = half3(w); r.mirror = mirror ? 1u : 0u;
+    r.sampleIndex = sampleIndex; r.next = head;
+    head = i;
+}
+
 kernel void illumi_rt_lighting_tlas(
     texture2d<float, access::read>        gDepth      [[texture(0)]],
     texture2d<half,  access::read>        gNormalRgh  [[texture(1)]],
@@ -2525,7 +2565,8 @@ kernel void illumi_rt_lighting_tlas(
     // (kRTCurvesEnabled false ⇒ never read).
     const device RTCurveSetData*          curveSets   [[buffer(10)]],
     const device packed_float3*           curvePts    [[buffer(11)]],
-    const device float*                   curveRadii  [[buffer(12)]],
+    const device float*                   curveRadii  [[buffer(12), function_constant(kRTCurvesEnabled)]],
+    device uint*                          reflPaths   [[buffer(12), function_constant(kRTReflPaths)]],   // DH-2183 — `ReflPathReq`
     const device uint*                    curveSegs   [[buffer(13)]],
     device uint*                          cardRequested [[buffer(14)]],  // Phase 5 / A residency feedback (gated)
     // Secondary-hit shading parity (shared with the AAA glass pass): the
@@ -2596,10 +2637,13 @@ kernel void illumi_rt_lighting_tlas(
     // …and how far every surface pixel's ray origin was snapped (`illumiSnapDistance`, DH-1890: 4 B a pixel,
     // not the point), so the snap probe runs once per pixel, in the lean kernel.
     const device float*                   preOrigin   [[buffer(30), function_constant(kRTPreOrigin)]],
-    constant uint&                        bandRow     [[buffer(24), function_constant(kRTBands)]],   // DH-2125
+    constant uint4&                       bandRow     [[buffer(24), function_constant(kRTBands)]],   // DH-2125
     uint2 bandGid [[thread_position_in_grid]])
 {
-    const uint2 gid = kRTBands ? uint2(bandGid.x, bandGid.y + bandRow) : bandGid;
+    const uint2 gid = kRTBands ? uint2(bandGid.x, bandGid.y + bandRow.x) : bandGid;
+    uint reflHead = kReflPathNone;   // DH-2183 — this pixel's list of written-down paths
+    const uint reflPixel = bandGid.y * u.width + bandGid.x;
+    if (kRTReflPaths && gid.x < u.width && gid.y < u.height) reflPathHeads(reflPaths)[reflPixel].head = kReflPathNone;
     if (u.abortRequested != 0u) return;
     if (gid.x >= u.width || gid.y >= u.height) return;
     float depth = gDepth.read(gid).r;
@@ -3082,6 +3126,7 @@ kernel void illumi_rt_lighting_tlas(
     }
     const float reflWeight = float(reflStride);
     bool reflSawSky = false;
+    float3 reflPathK = float3(0.0);   // DH-2183
     uint reflSobolSeed = illumiPixelSeed(gid, 0x5246u);
     if (u.reflEnabled != 0 && u.reflStrength > 0.0 && reflFade > 0.0 && reflThisFrame) {
         float3 V = normalize(u.cameraWorldPos - P);
@@ -3202,6 +3247,7 @@ kernel void illumi_rt_lighting_tlas(
             rwBase = fBase * inv;
         }
         const uint lobes = pCoat > 0.0 ? 2u : 1u;
+        if (kRTReflPaths) rrays = min(rrays, kReflPathsPerPixel / lobes);   // DH-2183 — room for what it may write down
         uint baseHits = 0u;
         // DH-2083 — a silvered plate (raw roughness, before the 0.045 floor) is an exact mirror: no cone.
         const bool mirrorPicture = (u.specDenoise & 2u) != 0u && pCoat <= 0.0 && float(nrH.b) <= kSpecMirrorPictureRough
@@ -3497,7 +3543,8 @@ kernel void illumi_rt_lighting_tlas(
                 float3 envPart = float3(0.0);
                 // DH-1965 — a sharp lobe that skipped the cache shows this hit's light as a PICTURE, one gather per
                 // pixel per frame and no filter after it: average `u.reflSharpGathers` of them (mirror pixels only).
-                const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? max(1u, u.reflSharpGathers) : 1u;
+                const uint gatherStride = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? max(1u, u.reflSharpGathers) : 1u;
+                const uint gathers = kRTReflPaths ? min(gatherStride, max(1u, kReflPathsPerPixel / (rrays * lobes))) : gatherStride;
                 const uint extraRay = i / lobes < baseRays ? 0u : i / lobes - baseRays + 1u;   // DH-2072 — its own stream here too
                 cacheIrr = float3(0.0);
                 // DH-2166 — a thin sheet (leaf, petal, curtain) also passes on what falls on its FAR face; lit on the near one
@@ -3509,10 +3556,26 @@ kernel void illumi_rt_lighting_tlas(
                 for (uint g = 0u; g < gathers; ++g) {
                     const bool farG = sheetT > 0.0 && ((u.giProgressiveIndex + g + i / lobes + pcgHash(gid.x ^ gid.y * 0x9E3779B9u)) & 1u) != 0u;
                     const float3 Ng2 = farG ? -h.N : h.N;
-                    const float3 Lg = illumiPathTraceIncoming(isect, accel, h.P, Ng2, hitBits,
-                                                        (u.giProgressiveIndex * baseRays * lobes + (extraRay == 0u ? i : i % lobes)) * gathers + g,
-                                                        gid + uint2(7919u, 3571u) + extraRay * uint2(1013u, 6197u), u, sec, secFull, skyEquirect, irrCube,
-                                                        albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr, 0u)
+                    const uint pathIndex = (u.giProgressiveIndex * baseRays * lobes + (extraRay == 0u ? i : i % lobes)) * gatherStride + g;
+                    const uint2 pathGid = gid + uint2(7919u, 3571u) + extraRay * uint2(1013u, 6197u);
+                    float3 Lp = float3(0.0);
+                    if (kRTReflPaths) {
+                        // The weight this path's light would get below: `shadeSecondarySurface`'s matte, or the sheet's far face.
+                        const float share = (sheetT > 0.0 ? 2.0 : 1.0) / float(gathers);
+                        float3 w = float3(share / float(rrays));
+                        const bool mirror = mirrorPicture && !offMetal && !farG;
+                        if (!mirror) {
+                            float3 A = secondaryAlbedo(h, secFull, sec, albedoAtlas);
+                            if (farG) { A = saturate(A); A = min(thinSheetTransmittance(A, sheetT), max(1.0 - A, 0.0)); }
+                            else if (pHit.diffuseRoughnessOn > 0.5) A *= secondaryEONRatio(A, h.instanceID, h.muO, insts);
+                            w = share * A * rw;
+                        }
+                        reflPathAdd(reflPaths, bandRow, reflHead, h.P, Ng2, hitBits, w, pathIndex, pathGid, mirror);
+                    } else {
+                        Lp = illumiPathTraceIncoming(isect, accel, h.P, Ng2, hitBits, pathIndex, pathGid, u, sec, secFull, skyEquirect,
+                                                     irrCube, albedoAtlas, seed, rcKeys, rcData, dfgLUT, envPart, nullptr, 0u);
+                    }
+                    const float3 Lg = Lp
                               + secondaryAreaLightFill(isect, accel, h.P, Ng2, hitBits, secFull, sec, seed, true);
                     if (farG) farIrr += 2.0 * Lg; else cacheIrr += sheetT > 0.0 ? 2.0 * Lg : Lg;
                 }
@@ -3587,6 +3650,7 @@ kernel void illumi_rt_lighting_tlas(
         }
         acc += accSky; hits += skyMisses;
         reflection = (acc / float(rrays)) * fres * u.reflStrength * reflFade * reflWeight;
+        reflPathK = fres * (u.reflStrength * reflFade * reflWeight / float(rrays));
         reflFresS = max(fres * u.reflStrength, float3(kReflDemodFloor));
         reflHitFraction = saturate(float(lobes > 1u ? baseHits : hits) / float(rrays) * u.reflStrength) * reflFade * reflWeight;
         reflTraced = reflDistN > 0.0;
@@ -3638,7 +3702,7 @@ kernel void illumi_rt_lighting_tlas(
     if (contactAOv < 1.0 && (u.pathFlags & kPathFlagNoReflSpecOcclusion) == 0u) {
         float NdotVc = saturate(dot(N, normalize(u.cameraWorldPos - P)));
         const float reflOcc = saturate(pow(NdotVc + contactAOv, exp2(-16.0 * roughness - 1.0)) - 1.0 + contactAOv);
-        reflection *= reflOcc;
+        reflection *= reflOcc; reflPathK *= reflOcc;
         // Daydream DH-2019 — the specular filter works on what the lobe SAW; how much of it the crevice lets out is
         // this pixel's own, like the Fresnel. Left in the filtered signal it was blurred out of every board joint.
         reflFresS = max(reflFresS * reflOcc, float3(kReflDemodFloor));
@@ -3659,6 +3723,11 @@ kernel void illumi_rt_lighting_tlas(
         diffSkyRestored = diffSky.read(gid).rgb;
     }
     prev.rgb += diffSkyRestored;
+    if (kRTReflPaths && reflHead != kReflPathNone) {
+        device ReflPathHead& head = reflPathHeads(reflPaths)[reflPixel];
+        head.head = reflHead;
+        head.k = mirrorHits > 0.0 ? reflPathK : reflPathK / reflFresS;
+    }
     if (mirrorHits > 0.0) {
         // Every ray of a mirror pixel is the same ray, so all of them hit (or none did) and the sky leaves whole. The picture
         // goes straight in; only its bounced light takes the chain. A negative distance marks it.
@@ -3850,7 +3919,10 @@ constant uint kWFHasLoc   = 128u;
 constant uint kWFRcNShift = 8u;    // 2 bits
 constant uint kWFVShift   = 16u;   // 6 bits
 
-struct PathWFTile { uint pixelBase; uint pixels; uint paths; uint pad; };
+struct PathWFTile { uint pixelBase; uint pixels; uint paths; uint pad;
+    uint liveIn, liveOut;    // DH-2183 — where in `live` this round's paths are listed (kWFEveryPath: all of them) and the next's go
+    uint pad1, pad2; };
+constant uint kWFEveryPath = 0xFFFFFFFFu;
 
 static inline PathState wfUnpack(const device PathWF& w, uint flags) {
     PathState s;
@@ -3997,10 +4069,13 @@ kernel void illumi_path_wf_shade(
     const device RTPreHit*                 contHit     [[buffer(7)]],
     device uint*                           contQueue   [[buffer(8)]],
     device uint*                           shadowQueue [[buffer(9)]],   // path·2 + slot
-    device atomic_uint*                    counters    [[buffer(10)]],  // [0] continuations, [1] shadow rays
+    device atomic_uint*                    counters    [[buffer(10)]],  // [0] continuations, [1] shadow rays, [2] paths still going
     device packed_float3*                  wfPathL     [[buffer(11)]],
     constant PathWFTile&                   tile        [[buffer(12)]],
+    const device uint*                     wfArgs      [[buffer(13)]],
+    device uint*                           live        [[buffer(19)]],   // DH-2183 — two lists of paths still going
     const device float2*                   objUV       [[buffer(15)]],
+    const device uint*                     reflPaths   [[buffer(24), function_constant(kRTReflPaths)]],   // DH-2183
     const device float2*                   albedoUVScale [[buffer(16)]],
     const device RTPointLight*             pointLights [[buffer(17)]],
     const device RTSpotLight*              spotLights  [[buffer(18)]],
@@ -4013,10 +4088,11 @@ kernel void illumi_path_wf_shade(
     constant PathGuideParams&              guideP      [[buffer(27)]],   // DH-1884
     device atomic_float*                   guideRaw    [[buffer(28)]],
     const device float*                    guideTable  [[buffer(29)]],
-    uint tid [[thread_position_in_grid]])
+    uint slot [[thread_position_in_grid]])
 {
     if (u.abortRequested != 0u) return;
-    if (tid >= tile.paths) return;
+    if (slot >= (tile.liveIn == kWFEveryPath ? tile.paths : wfArgs[8])) return;
+    const uint tid = tile.liveIn == kWFEveryPath ? slot : live[tile.liveIn + slot];
     uint flags = state[tid].flags;
     if ((flags & kWFAlive) == 0u) return;
     uint pathId = tile.pixelBase * u.giRays + tid;
@@ -4024,6 +4100,12 @@ kernel void illumi_path_wf_shade(
     uint2 gid = uint2(pixel % u.width, pixel / u.width);
     uint sampleIndex = u.giProgressiveIndex * u.giRays + g;
     if (state[tid].leaf2 != 0u) sampleIndex >>= 1u;
+    if (kRTReflPaths) {   // DH-2183 — the path is a written-down one: its own place in the list, its own random numbers
+        pathId = tile.pixelBase + tid;
+        const device ReflPathReq& r = ((const device ReflPathReq*)(reflPaths + 16u + tile.pad * 4u))[pathId];
+        gid = uint2(r.gid & 0xFFFFu, r.gid >> 16u);
+        sampleIndex = r.sampleIndex;
+    }
 
     SecondaryScene sec;
     sec.insts = insts;        sec.objNormal = objNormal;
@@ -4087,7 +4169,9 @@ kernel void illumi_path_wf_shade(
     }
     uint qc = wfAppend(&counters[0], cont ? 1u : 0u);
     uint qs = wfAppend(&counters[1], (wantSun ? 1u : 0u) + (wantLoc ? 1u : 0u));
+    uint ql = wfAppend(&counters[2], alive ? 1u : 0u);
     if (!alive) return;
+    live[tile.liveOut + ql] = tid;
     if (cont) contQueue[qc] = tid;
     if (wantSun) {
         shadowRays[tid * 4u + 0u] = float4(sunReq.o, sunReq.tmin);
@@ -4117,6 +4201,9 @@ kernel void illumi_path_wf_args(
     wfArgs[0] = (nc + tg - 1u) / tg; wfArgs[1] = 1u; wfArgs[2] = 1u;
     wfArgs[3] = (ns + tg - 1u) / tg; wfArgs[4] = 1u; wfArgs[5] = 1u;
     wfArgs[6] = nc; wfArgs[7] = ns;
+    const uint nl = atomic_load_explicit(&counters[2], memory_order_relaxed);   // DH-2183 — the next round's shading
+    wfArgs[8] = nl; wfArgs[9] = (nl + tg - 1u) / tg; wfArgs[10] = 1u; wfArgs[11] = 1u;
+    atomic_store_explicit(&counters[2], 0u, memory_order_relaxed);
     atomic_store_explicit(&counters[0], 0u, memory_order_relaxed);
     atomic_store_explicit(&counters[1], 0u, memory_order_relaxed);
 }
@@ -4172,6 +4259,72 @@ kernel void illumi_path_wf_shadow(
     isect.force_opacity(forced_opacity::opaque);
     isect.accept_any_intersection(true);
     vis[e] = isect.intersect(r, accel, u.transportRayMask).type == intersection_type::none ? 1u : 0u;
+}
+
+// ── Daydream DH-2183 — the reflections' written-down paths, walked by the same rounds ────────────
+// args (how many, as threadgroups per chunk of `tile.paths`) → per chunk: init → the rounds above → resolve (per pixel).
+kernel void illumi_refl_wf_args(
+    device uint*     reflPaths [[buffer(0)]],
+    device uint*     args      [[buffer(1)]],   // per chunk: threadgroups (3), paths
+    constant uint4&  p         [[buffer(2)]],   // paths a chunk, chunks, capacity, threads a group
+    uint i [[thread_position_in_grid]])
+{
+    if (i != 0u) return;
+    const uint n = min(atomic_load_explicit((device atomic_uint*)reflPaths, memory_order_relaxed), p.z);
+    for (uint c = 0u; c < p.y; ++c) {
+        const uint m = n > c * p.x ? min(n - c * p.x, p.x) : 0u;
+        args[c * 4u + 0u] = (m + p.w - 1u) / p.w; args[c * 4u + 1u] = 1u; args[c * 4u + 2u] = 1u;
+        args[c * 4u + 3u] = m;
+    }
+    atomic_store_explicit((device atomic_uint*)reflPaths, 0u, memory_order_relaxed);
+}
+
+kernel void illumi_refl_wf_init(
+    constant RTInstUniforms& u         [[buffer(3)]],
+    device PathWF*           state     [[buffer(4)]],
+    constant PathWFTile&     tile      [[buffer(12)]],   // pixelBase: the chunk's first path · pad: the heads' pixels
+    const device uint*       args      [[buffer(13)]],   // this chunk's
+    const device uint*       reflPaths [[buffer(24)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= tile.paths) return;
+    state[i].flags = 0u;
+    if (i >= args[3] || u.abortRequested != 0u) return;
+    const device ReflPathReq& r = ((const device ReflPathReq*)(reflPaths + 16u + tile.pad * 4u))[tile.pixelBase + i];
+    PathState s;
+    pathInit(s, float3(r.P), octDecode(unpack_unorm2x16_to_float(r.n)), r.layerBits, 0u);
+    state[i].leaf2 = 0u; state[i].noteCell = 0u; state[i].noteBase = 0.0;
+    wfPack(state[i], s, kWFAlive | kWFFresh, pcgHash(r.gid * 0x9E3779B9u ^ pcgHash(r.sampleIndex ^ u.frameSeed * 9781u)), float3(0.0), float3(0.0));
+}
+
+kernel void illumi_refl_wf_resolve(
+    texture2d<half, access::read_write> rtSpecular [[texture(0)]],
+    texture2d<half, access::read_write> outHDR     [[texture(1)]],
+    device uint*                reflPaths [[buffer(0)]],
+    const device packed_float3* pathL     [[buffer(1)]],
+    constant uint4&             piece     [[buffer(2)]],   // first row, pixels, capacity, width
+    uint2 pos [[thread_position_in_grid]])
+{
+    const uint2 gid = uint2(pos.x, pos.y + piece.x);
+    if (gid.x >= rtSpecular.get_width() || gid.y >= rtSpecular.get_height()) return;
+    const ReflPathHead head = reflPathHeads(reflPaths)[pos.y * piece.w + pos.x];
+    if (head.head == kReflPathNone) return;
+    const device ReflPathReq* reqs = reflPathReqs(reflPaths, piece.y);
+    float3 sum = float3(0.0), mirror = float3(0.0);
+    uint n = 0u;
+    for (uint i = head.head; i < piece.z && n < kReflPathsPerPixel; i = reqs[i].next, ++n) {
+        const float3 L = float3(pathL[i]) * float3(half3(reqs[i].w));
+        if (!all(isfinite(L))) continue;
+        if (reqs[i].mirror != 0u) mirror += L; else sum += L;
+    }
+    half4 s = rtSpecular.read(gid);
+    sum *= float3(head.k);
+    if (s.a < 0.0h) {   // a mirror picture: its bounced light is filtered apart, the rest goes straight into the frame
+        rtSpecular.write(half4(s.rgb + half3(mirror), s.a), gid);
+        if (any(sum > 0.0)) { const half4 o = outHDR.read(gid); outHDR.write(half4(o.rgb + half3(sum), o.a), gid); }
+    } else {
+        rtSpecular.write(half4(s.rgb + half3(sum), s.a), gid);
+    }
 }
 
 // ── RAY-TRACED AMBIENT OCCLUSION (RTAO) — photo/export lane (DH-0528) ─────────

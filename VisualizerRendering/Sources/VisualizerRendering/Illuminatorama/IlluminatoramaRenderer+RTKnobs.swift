@@ -149,6 +149,8 @@ extension IlluminatoramaRenderer {
     public var rtReflGGXLobe: Bool { get { kRT.rtReflGGXLobe } set { kRT.rtReflGGXLobe = newValue } _modify { yield &kRT.rtReflGGXLobe } }
     /// Daydream DH-2020 — see `IlluminatoramaRTKnobs.rtReflHitSunGloss`.
     public var rtReflHitSunGloss: Bool { get { kRT.rtReflHitSunGloss } set { kRT.rtReflHitSunGloss = newValue } _modify { yield &kRT.rtReflHitSunGloss } }
+    /// See `IlluminatoramaRTKnobs.rtReflPathWavefront`.
+    public var rtReflPathWavefront: Bool { get { kRT.rtReflPathWavefront } set { kRT.rtReflPathWavefront = newValue } }
     /// See `IlluminatoramaRTKnobs.rtReflSharpGathers`.
     public var rtReflSharpGathers: Int { get { kRT.rtReflSharpGathers } set { kRT.rtReflSharpGathers = newValue } }
     /// See `IlluminatoramaRTKnobs.rtReflSkyRaysWhereSeen`.

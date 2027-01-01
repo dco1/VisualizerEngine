@@ -256,35 +256,43 @@ extension IlluminatoramaRenderer {
         // DH-1879 — trace-first: the path lane's first continuations, traced lean, before the path kernel reads them.
         var traceFirst: (hits: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? = nil
         var wavefront: (pathL: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? = nil
+        /// What the path code reads of the scene, at the lighting kernel's indices.
+        func bindPathScene(_ e: MTLComputeCommandEncoder) {
+            let objUV = rts.rtObjUVBuffer ?? instData
+            let areas = secondaryAreaLightCount + paneCount + emitterCount > 0 ? areaLightBuffer : instData
+            let rcK = rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, rcD = rcOn ? rts.rcDataBuffer : rts.rcDummyData
+            e.setTexture(equirectSky ?? ibls.dummySkyTexture, index: 4)
+            e.setTexture(ibls.irradianceCube, index: 6)
+            e.setTexture(albedoAtlas.texture, index: 7)
+            e.setTexture(ibls.dfgLUT, index: 11)
+            e.setBuffer(instData, offset: 0, index: 1)
+            e.setBuffer(objN, offset: 0, index: 2)
+            e.setBuffer(rts.rtInstUniformBuffer, offset: 0, index: 3)
+            e.setBuffer(objUV, offset: 0, index: 15)
+            e.setBuffer(albedoAtlas.uvScaleBuffer, offset: 0, index: 16)
+            e.setBuffer(pointLightBuffer, offset: 0, index: 17)
+            e.setBuffer(spotLightBuffer, offset: 0, index: 18)
+            e.setBuffer(areas, offset: 0, index: 20)
+            e.setBuffer(rcK, offset: 0, index: 21)
+            e.setBuffer(rcD, offset: 0, index: 22)
+            e.setBuffer(shd.spotProfileBuffer, offset: 0, index: 23)
+            e.setBuffer(cloudShadowBinding, offset: 0, index: 25)
+            e.setBuffer(currentInstanceBuffer, offset: 0, index: 26)
+        }
+        var reflPaths: ReflectionPathResources? = nil   // DH-2183
         if pathOn, !curvesOn, !aovs.aovActiveThisFrame, u.debugSurfCacheCharts == 0 {
             // DH-1879 step 2 — the wavefront lane walks every path before this kernel; not under the path
             // instruments that bypass the walk (`kPathFlagDebugPrimaryLocal` 128) or need its brute-force state (8192).
             if rtPathWavefront, (u.pathFlags & (128 | 8192)) == 0 {
-                let objUV = rts.rtObjUVBuffer ?? instData
-                let areas = secondaryAreaLightCount + paneCount + emitterCount > 0 ? areaLightBuffer : instData
-                let rcK = rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, rcD = rcOn ? rts.rcDataBuffer : rts.rcDummyData
                 wavefront = encodeRTPathWavefront(cb, tlas: tlas, giRays: Int(u.giRays), maxBounces: Int(u.pathBounces),
                                                   cacheFilling: u.radCacheCell > 0, firstFill: rts.rcFramesSinceReset <= 1,
-                                                  cacheReading: u.radCacheCell < 0) { e in
-                    e.setTexture(equirectSky ?? ibls.dummySkyTexture, index: 4)
-                    e.setTexture(ibls.irradianceCube, index: 6)
-                    e.setTexture(albedoAtlas.texture, index: 7)
-                    e.setTexture(ibls.dfgLUT, index: 11)
-                    e.setBuffer(instData, offset: 0, index: 1)
-                    e.setBuffer(objN, offset: 0, index: 2)
-                    e.setBuffer(rts.rtInstUniformBuffer, offset: 0, index: 3)
-                    e.setBuffer(objUV, offset: 0, index: 15)
-                    e.setBuffer(albedoAtlas.uvScaleBuffer, offset: 0, index: 16)
-                    e.setBuffer(pointLightBuffer, offset: 0, index: 17)
-                    e.setBuffer(spotLightBuffer, offset: 0, index: 18)
-                    e.setBuffer(areas, offset: 0, index: 20)
-                    e.setBuffer(rcK, offset: 0, index: 21)
-                    e.setBuffer(rcD, offset: 0, index: 22)
-                    e.setBuffer(shd.spotProfileBuffer, offset: 0, index: 23)
-                    e.setBuffer(cloudShadowBinding, offset: 0, index: 25)
-                    e.setBuffer(currentInstanceBuffer, offset: 0, index: 26)
+                                                  cacheReading: u.radCacheCell < 0, bindScene: bindPathScene)
+                if let w = wavefront {
+                    pipeline = w.reader
+                    // Only frames that read the cache start paths at a reflection's hit.
+                    if u.radCacheCell < 0, u.reflEnabled != 0, u.specDenoise != 0, u.debugSurfCacheGI == 0, u.debugSurfCacheVar == 0,
+                       let p = prepareReflectionPaths() { reflPaths = p; pipeline = p.lightingPipeline }
                 }
-                if let w = wavefront { pipeline = w.reader }
             }
             if wavefront == nil {
                 traceFirst = encodeRTTraceFirst(cb, tlas: tlas, giRays: Int(u.giRays))
@@ -300,9 +308,13 @@ extension IlluminatoramaRenderer {
         for band in 0..<bands {
         if bands > 1 { splitFrame(&cb) }
         let firstRow = groupRows * band / bands, endRow = groupRows * (band + 1) / bands
+        // DH-2183 — with the reflections' paths written down, a piece is as many rows as their buffer holds.
+        let pieceRows = reflPaths.map { max(1, $0.piecePixels / (width * group.height)) } ?? (endRow - firstRow)
+        for pieceRow in stride(from: firstRow, to: endRow, by: max(1, pieceRows)) {
+        let pieceEnd = min(endRow, pieceRow + pieceRows)
         guard let enc = timedComputeEncoder(cb, "rtLightingTLAS") else { return }
-        var bandRow = UInt32(firstRow * group.height)
-        enc.setBytes(&bandRow, length: 4, index: 24)
+        var bandRow = SIMD4<UInt32>(UInt32(pieceRow * group.height), UInt32(reflPaths?.piecePixels ?? 0), UInt32(reflPaths?.capacity ?? 0), 0)
+        enc.setBytes(&bandRow, length: 16, index: 24)
         if let t = traceFirst { enc.setBuffer(t.hits, offset: 0, index: 29); enc.setBuffer(t.origins, offset: 0, index: 30) }
         if let w = wavefront { enc.setBuffer(w.pathL, offset: 0, index: 29); enc.setBuffer(w.origins, offset: 0, index: 30) }
         enc.setBuffer(rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, offset: 0, index: 21)
@@ -332,7 +344,7 @@ extension IlluminatoramaRenderer {
         // bindings valid for the base (curve-free) pipeline variant.
         enc.setBuffer(curvesOn ? rts.rtCurveSetDataBuffer : instData, offset: 0, index: 10)
         enc.setBuffer(curvesOn ? rts.rtCurvePoolPoints : instData, offset: 0, index: 11)
-        enc.setBuffer(curvesOn ? rts.rtCurvePoolRadii : instData, offset: 0, index: 12)
+        enc.setBuffer(curvesOn ? rts.rtCurvePoolRadii : (reflPaths?.list ?? instData), offset: 0, index: 12)
         enc.setBuffer(curvesOn ? rts.rtCurvePoolSegments : instData, offset: 0, index: 13)
         // Phase 5 / A — residency feedback (buffer 14). Bound always (kernel
         // signature requires it); written only when `surfFeedbackEnabled`. Dummy =
@@ -385,9 +397,14 @@ extension IlluminatoramaRenderer {
         // buffers (and the curve BLASes the pooled curve buffers) — all must be
         // resident for the intersector.
         rts.declareTraceResources(enc, curves: true)
-        enc.dispatchThreadgroups(MTLSize(width: (width + group.width - 1) / group.width, height: endRow - firstRow, depth: 1),
+        enc.dispatchThreadgroups(MTLSize(width: (width + group.width - 1) / group.width, height: pieceEnd - pieceRow, depth: 1),
                                  threadsPerThreadgroup: group)
         enc.endEncoding()
+        if let p = reflPaths {
+            encodeReflectionPaths(cb, p, tlas: tlas, maxBounces: Int(u.pathBounces), firstRow: pieceRow * group.height,
+                                  rows: (pieceEnd - pieceRow) * group.height, bindScene: bindPathScene)
+        }
+        }
         }
         if bands > 1 { splitFrame(&cb) }
     }

@@ -468,6 +468,9 @@ final class RTKnobs {
     var rtReflSkyRaysWhereSeen = false
     /// Light samples a frame gathers at what a reflection too sharp for the radiance cache hits (a mirror, a polished floor).
     var rtReflSharpGathers = 8
+    /// With `rtPathWavefront`: the light paths a traced reflection starts at what it hits run in the wavefront's lean kernels,
+    /// not inside the lighting kernel (IlluminatoramaRenderer+RTReflectionPaths.swift). The same paths; 113 MB, see `releasePathBuffers`.
+    var rtReflPathWavefront = false
     /// Daydream DH-0952 — draw the reflection cone from the pixel's progressive Sobol stream (frame-contiguous,
     /// like the GI's) instead of an independent PCG draw per frame. Same cost; an averaged still converges faster.
     var rtReflProgressiveCone: Bool = false
