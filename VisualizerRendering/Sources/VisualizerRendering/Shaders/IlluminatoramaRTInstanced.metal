@@ -3215,6 +3215,43 @@ kernel void illumi_rt_lighting_tlas(
             reflDistN += 1.0;
             // DH-2070 — what a reflection shows beyond a window came through its glass, as a light path's sky does.
             rw *= pathPanesCrossed(u, sec, r.origin, dir, res.type == intersection_type::none ? INFINITY : res.distance);
+            // Daydream DH-2171 — metal has no colour of its own to light: what it shows is what IT reflects. Shaded matte, a tap, a
+            // brass lamp or a steel range was a dull grey shape in every mirror and polished top. The ray goes on off the
+            // metal, twice at most, and what it lands on is shaded in its place.
+            bool offMetal = false; float seenRough = rRough;   // the widest lobe on the way
+            if ((u.pathFlags & kPathFlagReflSkyOnMiss) != 0u && u.pathBounces > 0u && u.radCacheCell <= 0.0) {
+                for (uint mb = 0u; mb < 2u && res.type == intersection_type::triangle; ++mb) {
+                    const float2 mrH = secondaryMaterial(res.instance_id, insts);
+                    if (mrH.x < 0.5 || any(secondaryEmission(res.instance_id, insts) > 0.0)) break;
+                    SecondaryHit m;
+                    m.P = r.origin + dir * res.distance;
+                    m.N = hitWorldNormal(res.instance_id, res.primitive_id, insts, objNormal);
+                    if (dot(m.N, dir) > 0.0) m.N = -m.N;
+                    m.bary = res.triangle_barycentric_coord;
+                    m.instanceID = res.instance_id; m.primitiveID = res.primitive_id;
+                    m.muO = saturate(-dot(m.N, dir));
+                    const float3 Am = saturate(secondaryAlbedo(m, secFull, sec, albedoAtlas));
+                    if (mb == 0u && (u.reflSampling & 16u) != 0u) {
+                        const float3 glint = reflHitSunGloss(m, -dir, Am, u, sec, dfgLUT, rRough * rRough);
+                        // Shade the cascades prove is skipped, as at the hit below.
+                        if (any(glint > 0.0) && illumiHitSunProven(isect, accel, sunCascades, cascadeCull, cascadeCullStats, m.P, m.N, Ld, secFull.occluderMask) == 0u)
+                            acc += rw * glint * secondarySunVisibility(isect, accel, m.P, m.N, Ld, secFull, seed)
+                                 * illumiCloudSunTransmittance(sec.cloudShadow, m.P, Ld);
+                    }
+                    float3 out;
+                    const float2 xm = float2(rnd(seed), rnd(seed));
+                    PathGlossyLobe lm = reflLobe(-dir, m.N, Am, max(0.045, mrH.y), dfgLUT);
+                    lm.scale = float3(1.0);   // the metal's own reflectance; `reflLobe` leaves that to its caller
+                    const float3 wm = reflLobeSample(lm, xm, out);
+                    offMetal = true; seenRough = max(seenRough, mrH.y);
+                    if (all(wm <= 0.0)) { rw = float3(0.0); break; }
+                    rw *= wm; dir = out;
+                    r.origin = m.P + m.N * max(1e-3, 2e-4 * res.distance); r.direction = dir;
+                    isect.accept_any_intersection(false);
+                    res = isect.intersect(r, accel, 0x01u);
+                    rw *= pathPanesCrossed(u, sec, r.origin, dir, res.type == intersection_type::none ? INFINITY : res.distance);
+                }
+            }
             // DH-1961 — the deferred pass left the coat out (`kFrameFlagCoatTraced`), so a coat ray that leaves the room
             // brings the sky itself. It replaces nothing, so it is not a hit.
             if (res.type == intersection_type::none && pickCoat) {
@@ -3425,7 +3462,7 @@ kernel void illumi_rt_lighting_tlas(
                                 * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld);
                     acc += rw * min(thinSheetTransmittance(As, sheetT), max(1.0 - As, 0.0)) * farIrr;
                 }
-                if (mirrorPicture && !ablReflShade) {
+                if (mirrorPicture && !offMetal && !ablReflShade) {
                     float3 A = secondaryAlbedo(h, secFull, sec, albedoAtlas);
                     if (pHit.diffuseRoughnessOn > 0.5) A *= secondaryEONRatio(A, h.instanceID, h.muO, insts);
                     mirrorE += cacheIrr; mirrorA = A * rw; mirrorHits += 1.0;
@@ -3446,7 +3483,7 @@ kernel void illumi_rt_lighting_tlas(
             // analytic highlight is a pinpoint and the bulb's own shape is the picture. Faded, not stepped
             // (DH-1537: a roughness texture straddling a step draws camouflage).
             if (!ablReflShade && secondaryGlowCounted(res.instance_id, insts)) {
-                const float glowDrop = smoothstep(kReflGlowKeepRough, 2.0 * kReflGlowKeepRough, rRough);
+                const float glowDrop = smoothstep(kReflGlowKeepRough, 2.0 * kReflGlowKeepRough, seenRough);
                 acc -= rw * secondaryEmission(res.instance_id, insts) * glowDrop;
             }
             if (!tracedHit) cacheRefl += cacheTerm * rw;
