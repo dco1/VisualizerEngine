@@ -1101,7 +1101,8 @@ static inline float3 pathLampSum(float3 P, float3 N, uint layerBits, SecondarySh
 /// 0.1× it, so nothing the lobe could see is ever left out) and the heavy tail is gone at the source.
 /// DH-1363 inc. 2b — the vertex's lobe STACK for its NEE: `WdA` the diffuse share × albedo, `lobe` the specular
 /// lobe, `lobeC` the coat (scale 0 when there is none), `on` false ⇒ the plain Lambert vertex.
-struct PathStack { bool on; float3 WdA; PathGlossyLobe lobe; PathGlossyLobe lobeC; };
+/// `split` (DH-1892, `pathSplitStack`) ⇒ the lobes alone toward a window, and toward the sun and the lamps `WdA` alone.
+struct PathStack { bool on; float3 WdA; PathGlossyLobe lobe; PathGlossyLobe lobeC; bool split = false; };
 
 /// DH-1879 step 2 — a NEE shadow ray the wavefront lane fires later, in a lean any-hit kernel, instead of
 /// inline (`Defer`). `on` false ⇒ no ray: the contribution needs no visibility test.
@@ -1111,6 +1112,7 @@ struct PathShadowReq { float3 o; float3 d; float tmin; float tmax; bool on; };
 /// The stack's BSDF toward a LAMP (as the sphere of its size, with the lamp roughness floor) over the Lambert
 /// term's own 1/π: `c_lambert × this` is the vertex's full NEE for that lamp.
 static inline float3 pathStackLamp(PathStack st, float3 wi, float rho, float minAlpha) {
+    if (st.split) return st.WdA;
     float p0, p1;
     return st.WdA + M_PI_F * (pathGlossyEvalSource(st.lobe, wi, rho, minAlpha, p0)
                               + pathGlossyEvalSource(st.lobeC, wi, rho, minAlpha, p1));
@@ -1120,8 +1122,8 @@ static inline float3 pathStackLamp(PathStack st, float3 wi, float rho, float min
 static inline float3 pathStackEval(PathStack st, float3 N, float3 wi, float3 pick, thread float& pMix) {
     float ps, pc;
     float3 fs = pathGlossyEval(st.lobe, wi, ps), fc = pathGlossyEval(st.lobeC, wi, pc);
-    pMix = pick.x * max(dot(N, wi), 0.0) * (1.0 / M_PI_F) + pick.y * ps + pick.z * pc;
-    return st.WdA + M_PI_F * (fs + fc);
+    pMix = max(pick.x, 0.0) * max(dot(N, wi), 0.0) * (1.0 / M_PI_F) + pick.y * ps + pick.z * pc;
+    return (st.split ? float3(0.0) : st.WdA) + M_PI_F * (fs + fc);
 }
 
 static inline float pathPickWeight(uint k, bool lamps, float3 P, float3 N, uint layerBits,
@@ -1242,7 +1244,7 @@ static inline float3 pathSampleLocalLights(thread Isect& isect, instance_acceler
             // The diffuse share keeps the LTC form factor `c`; the glossy lobes take the point estimate at the
             // point already drawn for the shadow ray.
             float pMix;
-            float3 fS = pathStackEval(st, N, wi, float3(1.0, 0.0, 0.0), pMix) - st.WdA;   // π·(f_spec + f_coat)
+            float3 fS = st.split ? float3(0.0) : pathStackEval(st, N, wi, float3(1.0, 0.0, 0.0), pMix) - st.WdA;   // π·(f_spec + f_coat)
             RTAreaLight al = sec.areaLights[j - nP - nS];
             float3 nL = cross(al.ex, al.ey);
             float area4 = 4.0 * length(nL);
@@ -1484,6 +1486,27 @@ static inline float3 pathPrimaryEON(constant RTInstUniforms& u, uint packed, flo
     return (A * lobe * under + f * microfibreOverMean(rf, N, V, wi)) / max(A * mean * under + f, float3(1e-4));
 }
 
+/// The sun off the FIRST level face a path meets is `levelGlossSun`'s, where that ray is cast: counted here too it came twice.
+static inline bool pathLevelSunCounted(uint v, float3 N, bool rcRead, constant RTInstUniforms& u) {
+    return v == 1u && N.y >= 0.98 && rcRead && (u.reflSampling & 16u) != 0u;
+}
+
+/// Daydream DH-1892 — the vertex's NEE split by the pick, wherever a radiance cache is in use. A diffuse pick ends its path at
+/// the cache, BEFORE the vertex's own NEE, so a stack NEE left the glossy share of the sun and the lamps to be stored in the
+/// cell, one value for every direction. So a diffuse pick is a Lambert vertex (all a cell may hold), and a glossy pick carries
+/// the gloss over its chance `wG`: windows through its lobes, and the sun and the lamps SPREAD (`glossA`, the lobes' albedo, as
+/// a matte face returns it). Their mirror image in a polished face is a speck a path finds by luck and lands with a huge
+/// weight: white specks and three times the blotches on a bathroom wall. `pick.x < 0` marks the split in a packed path.
+static inline void pathSplitStack(bool specNext, float3 glossA, thread PathStack& st, thread float3& pick, thread float3& Tnee) {
+    if (!st.on) return;
+    float wG = pick.y + pick.z;
+    if (specNext && wG > 0.0) {
+        st.split = true; st.WdA = glossA; pick = float3(-wG, pick.y, pick.z) / wG; Tnee /= wG;
+    } else {
+        st.on = false; pick = float3(1.0, 0.0, 0.0);
+    }
+}
+
 struct PathState {
     uint   prim;        // DH-2076 — `pathPrimaryPack` of the surface the camera sees
     float3 L, T, P, N;
@@ -1582,9 +1605,11 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                     float ps, pc;
                     float3 fS = pathGlossyEvalSource(s.st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, c.lampMinAlpha, ps)
                               + pathGlossyEvalSource(s.st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, c.lampMinAlpha, pc);
+                    float3 sunMatte = s.st.WdA;
+                    if (s.st.split) { fS = float3(0.0); if (pathLevelSunCounted(v, N, c.rcRead, u)) sunMatte = float3(0.0); }
                     float rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;    // p_B / p_L
                     float nlS = saturate(dot(N, sr.direction));
-                    add = u.sunColor * cT * nlS * (s.st.WdA * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
+                    add = u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
                 }
                 add *= pathPanesCrossed(u, sec, Pofs, sr.direction, INFINITY);   // DH-2041 — sunlight on this vertex came through the glass
                 if (Defer) sunC = add; else Lv += add;
@@ -1750,7 +1775,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             pathGlossyEval(s.st.lobe, dir, ps); pathGlossyEval(s.st.lobeC, dir, pc);
             rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;
         }
-        sunHit = (u.sunColor / c.sunOmega) * (rB * rB / (1.0 + rB * rB));
+        if (!s.st.split) sunHit = (u.sunColor / c.sunOmega) * (rB * rB / (1.0 + rB * rB));
     }
     float tHit = (res.type != intersection_type::none) ? res.distance : INFINITY;
     s.T *= pathPanesCrossed(u, sec, Pofs, dir, tHit);   // DH-2041
@@ -1814,7 +1839,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
     h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
     h.muO = saturate(-dot(h.N, dir));
     if ((u.pathFlags & kPathFlagDebugNoEmissionHits) == 0u
-        && (specV || !secondaryGlowCounted(h.instanceID, sec.insts))) s.L += s.T * secondaryEmission(h.instanceID, sec.insts);
+        && ((specV && !s.st.split) || !secondaryGlowCounted(h.instanceID, sec.insts))) s.L += s.T * secondaryEmission(h.instanceID, sec.insts);
     // DH-1308 — the hit's LOBE, picked before the radiance cache is consulted: the cache holds the
     // light a surface sends back DIFFUSELY (view-independent), so only a diffuse pick may read or
     // write it. Picks ∝ the layer albedos (coat Ec, specular (1−Ec)·envSpec, diffuse (1−Ec)(1−m)
@@ -1824,9 +1849,14 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
     float3 lobeW = float3(1.0);              // diffuse: × Ahit as well; spec: 1 / its pick probability
     float3 rrAlb = float3(1.0);              // the picked lobe's albedo — the roulette's estimate
     bool specNext = false, bruteNext = false, coatNext = false;
+    // Daydream DH-1942 — a METAL never makes a matte pick, so its cell stayed empty, and a reflection that found it (a pane
+    // mirroring a chrome shower head) shaded it afresh as matte paint: 30x too bright beside a lamp. Its cell holds all
+    // that leaves it, for those readers alone; a path that meets a metal always mirrors on.
+    bool metalCell = false;
     float3 bruteWdANext = float3(0.0);
     PathGlossyLobe nextLobe = s.lobe, nextLobeC = s.lobeC;
-    PathStack stNext; stNext.on = false; stNext.WdA = float3(0.0); stNext.lobe = s.lobe; stNext.lobeC = s.lobe;
+    float3 glossA = float3(0.0);
+        PathStack stNext; stNext.on = false; stNext.WdA = float3(0.0); stNext.lobe = s.lobe; stNext.lobeC = s.lobe;
     float3 pickNext = float3(1.0, 0.0, 0.0);
     if (c.glossy) {
         Ahit = saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
@@ -1835,7 +1865,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             constexpr sampler lutSmp(filter::linear, address::clamp_to_edge);
             float3 wo = -dir;
             float NdotVh = saturate(dot(h.N, wo));
-            float m = mr.x, rB = max(c.glossyMinR, mr.y);
+            float m = mr.x, rB = max(c.glossyMinR, mr.y); metalCell = m >= 0.5;
             float4 lutB = float4(dfgLUT.sample(lutSmp, float2(NdotVh, rB)));
             // DH-1300 — the hit's own dielectric F0 (its layer record, by TLAS id = raster slot); DH-1298 —
             // under its coat, the relative IOR, and the coat's own F0, colour and darkening below.
@@ -1866,7 +1896,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             if (wT <= 0.0) return false;                // a black metal: nothing leaves this hit
             // DH-1363 inc. 2b — the next vertex's NEE sees the whole stack; the pick below is the continuation's.
             stNext.on = (u.pathFlags & kPathFlagDebugGlossyBrute) == 0u;
-            stNext.WdA = Wd * Ahit;
+            stNext.WdA = Wd * Ahit; glossA = under * Es + Ec;
             stNext.lobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
             stNext.lobeC = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
             pickNext = float3(wD, wS, wC) / wT;
@@ -1929,7 +1959,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
         if (c.diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
         if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT);
     }
-    if (c.rcRead && !specNext && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * c.rcCell)) {
+    if (c.rcRead && !specNext && !metalCell && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * c.rcCell)) {
         uint sl = rcFind(rcKeys, rcKey(h.P, h.N, c.rcCell), false);
         if (sl != 0xFFFFFFFFu) {
             float cnt = atomic_load_explicit(&rcData[sl * 4u + 3u], memory_order_relaxed);
@@ -1942,9 +1972,9 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             }
         }
     }
-    if (c.rcWrite && !specNext && !thinV && s.rcN < kRCMaxVerts) {    // record it, to write its suffix at the end
+    if (c.rcWrite && (!specNext || metalCell) && !thinV && s.rcN < kRCMaxVerts) {    // record it, to write its suffix at the end
         s.rcSlot[s.rcN] = rcFind(rcKeys, rcKey(h.P, h.N, c.rcCell), true);
-        s.rcT[s.rcN] = c.glossy ? s.T * lobeW : s.T * eonL; s.rcL[s.rcN] = s.L;
+        s.rcT[s.rcN] = metalCell ? s.T : c.glossy ? s.T * lobeW : s.T * eonL; s.rcL[s.rcN] = s.L;
         ++s.rcN;
     }
     if (thinV && !thinT) s.T *= thinW;             // Signack S5 — the reflect branch's 1/(1 − pT)
@@ -1958,6 +1988,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
         s.specV = specNext; s.lobe = nextLobe; s.lobeCoat = coatNext;
         s.bruteV = bruteNext; s.lobeC = nextLobeC; s.bruteWdA = bruteWdANext;
         s.st = stNext; s.pick = pickNext;
+        if (c.rcRead || c.rcWrite) pathSplitStack(specNext, glossA, s.st, s.pick, s.Tnee);   // DH-1892
     } else {
     s.T *= Alam * eonL;                             // DH-1301 — eonL is exactly 1 without a diffuse roughness
     }
@@ -2131,9 +2162,11 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                         float ps, pc;
                         float3 fS = pathGlossyEvalSource(st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, lampMinAlpha, ps)
                                   + pathGlossyEvalSource(st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, lampMinAlpha, pc);
+                        float3 sunMatte = st.WdA;
+                        if (st.split) { fS = float3(0.0); if (pathLevelSunCounted(v, N, rcRead, u)) sunMatte = float3(0.0); }
                         float rB = (pick.y * ps + pick.z * pc) * sunOmega;    // p_B / p_L
                         float nlS = saturate(dot(N, sr.direction));
-                        Lv += u.sunColor * cT * nlS * (st.WdA * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
+                        Lv += u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
                     }
                 }
             }
@@ -2259,7 +2292,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 pathGlossyEval(st.lobe, dir, ps); pathGlossyEval(st.lobeC, dir, pc);
                 rB = (pick.y * ps + pick.z * pc) * sunOmega;
             }
-            sunHit = (u.sunColor / sunOmega) * (rB * rB / (1.0 + rB * rB));
+            if (!st.split) sunHit = (u.sunColor / sunOmega) * (rB * rB / (1.0 + rB * rB));
         }
         isect.accept_any_intersection(false);
         PathRes res;
@@ -2328,7 +2361,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
         h.muO = saturate(-dot(h.N, dir));
         if ((u.pathFlags & kPathFlagDebugNoEmissionHits) == 0u
-            && (specV || !secondaryGlowCounted(h.instanceID, sec.insts))) L += T * secondaryEmission(h.instanceID, sec.insts);
+            && ((specV && !st.split) || !secondaryGlowCounted(h.instanceID, sec.insts))) L += T * secondaryEmission(h.instanceID, sec.insts);
         // DH-1308 — the hit's LOBE, picked before the radiance cache is consulted: the cache holds the
         // light a surface sends back DIFFUSELY (view-independent), so only a diffuse pick may read or
         // write it. Picks ∝ the layer albedos (coat Ec, specular (1−Ec)·envSpec, diffuse (1−Ec)(1−m)
@@ -2337,9 +2370,10 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         float3 Ahit = float3(0.0);
         float3 lobeW = float3(1.0);              // diffuse: × Ahit as well; spec: 1 / its pick probability
         float3 rrAlb = float3(1.0);              // the picked lobe's albedo — the roulette's estimate
-        bool specNext = false, bruteNext = false;
+        bool specNext = false, bruteNext = false, metalCell = false;   // DH-1942 — see `pathVertexClose`
         float3 bruteWdANext = float3(0.0);
         PathGlossyLobe nextLobe = lobe, nextLobeC = lobeC;
+        float3 glossA = float3(0.0);
         PathStack stNext; stNext.on = false; stNext.WdA = float3(0.0); stNext.lobe = lobe; stNext.lobeC = lobe;
         float3 pickNext = float3(1.0, 0.0, 0.0);
         if (glossy) {
@@ -2349,7 +2383,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 constexpr sampler lutSmp(filter::linear, address::clamp_to_edge);
                 float3 wo = -dir;
                 float NdotVh = saturate(dot(h.N, wo));
-                float m = mr.x, rB = max(glossyMinR, mr.y);
+                float m = mr.x, rB = max(glossyMinR, mr.y); metalCell = m >= 0.5;
                 float4 lutB = float4(dfgLUT.sample(lutSmp, float2(NdotVh, rB)));
                 // DH-1300 — the hit's own dielectric F0 (its layer record, by TLAS id = raster slot); DH-1298 —
                 // under its coat, the relative IOR, and the coat's own F0, colour and darkening below.
@@ -2380,7 +2414,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 if (wT <= 0.0) break;                       // a black metal: nothing leaves this hit
                 // DH-1363 inc. 2b — the next vertex's NEE sees the whole stack; the pick below is the continuation's.
                 stNext.on = (u.pathFlags & kPathFlagDebugGlossyBrute) == 0u;
-                stNext.WdA = Wd * Ahit;
+                stNext.WdA = Wd * Ahit; glossA = under * Es + Ec;
                 stNext.lobe = pathGlossyLobe(h.N, wo, F0, rB, float3(under), lutB);
                 stNext.lobeC = pathGlossyLobe(h.N, wo, float3(illumiCoatF0(mlHit)), rC, float3(ccS), lutC);
                 pickNext = float3(wD, wS, wC) / wT;
@@ -2443,7 +2477,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             if (diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
             if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT);
         }
-        if (rcRead && !specNext && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * rcCell)) {
+        if (rcRead && !specNext && !metalCell && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * rcCell)) {
             uint s = rcFind(rcKeys, rcKey(h.P, h.N, rcCell), false);
             if (s != 0xFFFFFFFFu) {
                 float cnt = atomic_load_explicit(&rcData[s * 4u + 3u], memory_order_relaxed);
@@ -2456,9 +2490,9 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                 }
             }
         }
-        if (rcWrite && !specNext && !thinV && rcN < kRCMaxVerts) {    // record it, to write its suffix at the end
+        if (rcWrite && (!specNext || metalCell) && !thinV && rcN < kRCMaxVerts) {    // record it, to write its suffix at the end
             rcSlot[rcN] = rcFind(rcKeys, rcKey(h.P, h.N, rcCell), true);
-            rcT[rcN] = glossy ? T * lobeW : T * eonL; rcL[rcN] = L;
+            rcT[rcN] = metalCell ? T : glossy ? T * lobeW : T * eonL; rcL[rcN] = L;
             ++rcN;
         }
         if (thinV && !thinT) T *= thinW;               // Signack S5 — the reflect branch's 1/(1 − pT)
@@ -2472,6 +2506,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
             specV = specNext; lobe = nextLobe;
             bruteV = bruteNext; lobeC = nextLobeC; bruteWdA = bruteWdANext;
             st = stNext; pick = pickNext;
+            if (rcRead || rcWrite) pathSplitStack(specNext, glossA, st, pick, Tnee);   // DH-1892
         } else {
         T *= Alam * eonL;                               // DH-1301 — eonL is exactly 1 without a diffuse roughness
         }
@@ -3934,6 +3969,7 @@ static inline PathState wfUnpack(const device PathWF& w, uint flags) {
     s.lobeCoat = (flags & kWFLobeCoat) != 0u;
     s.bruteV = false; s.bruteWdA = float3(0.0);   // the brute-force instrument never takes this lane
     s.st.on = (flags & kWFStOn) != 0u;
+    s.st.split = s.st.on && s.pick.x < 0.0;
     s.st.WdA = float3(w.stWdA);
     s.st.lobe = wfUnpackLobe(w.stLobe);
     s.st.lobeC = wfUnpackLobe(w.stLobeC);
