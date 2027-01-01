@@ -20,6 +20,22 @@ extension IlluminatoramaRenderer {
     /// Threads per threadgroup for the light-tile kernel (nil = the pipeline's maximum). A/B lever.
     nonisolated(unsafe) public static var lightTileThreadgroupMax: Int? = 256
 
+    /// 64 threads a tile, each reading four pixels, in place of one thread reading all 256 in turn (DH-2173): 0.29 to 0.36 ms of a 4K frame. Same masks and lists. Off for a bench.
+    nonisolated(unsafe) public static var lightTilesParallel = true
+    /// … where the GPU combines answers across a simdgroup: Apple 7 (A14, M1) and later. Older ones keep a thread a tile.
+    var lightTilesRunParallel: Bool { Self.lightTilesParallel && (device.supportsFamily(.apple7) || device.supportsFamily(.mac2)) }
+
+    /// Run a tile kernel over the frame: a threadgroup a tile (`…_parallel`, whose threadgroup memory it sizes), or a thread a tile.
+    func dispatchLightTileKernel(_ enc: MTLComputeCommandEncoder, _ pipe: MTLComputePipelineState, tilesWide: Int, tilesHigh: Int, scratch: [Int]) {
+        guard lightTilesRunParallel else {
+            return dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh, maxThreadsOverride: Self.lightTileThreadgroupMax)
+        }
+        // (16 simdgroups at most: 64 threads, 4 wide)
+        for (i, stride) in scratch.enumerated() { enc.setThreadgroupMemoryLength(max(16, 16 * stride), index: i) }
+        enc.dispatchThreadgroups(MTLSize(width: tilesWide, height: tilesHigh, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: Self.lightTileSize / 2, height: Self.lightTileSize / 2, depth: 1))
+    }
+
     /// Encode the tile kernel into `cb`, ahead of the lighting pass. Always leaves `shd.lightBoundsBuffer`
     /// holding a mask for every tile of the internal frame, so the lighting kernel binds it unconditionally.
     func encodeLightScreenBounds(_ cb: MTLCommandBuffer) {
@@ -35,7 +51,7 @@ extension IlluminatoramaRenderer {
             }
             shd.lightBoundsBuffer?.label = "Illuminatorama.lightTiles.allLights"
         }
-        guard let pipe = engine.pipelineCache.pipelineState(name: "illumi_light_tiles", device: device) else {
+        guard let pipe = engine.pipelineCache.pipelineState(name: lightTilesRunParallel ? "illumi_light_tiles_parallel" : "illumi_light_tiles", device: device) else {
             return allLights()
         }
         // Resized (never rewritten by the CPU): an in-flight frame keeps the buffer it was encoded with alive.
@@ -72,7 +88,7 @@ extension IlluminatoramaRenderer {
         enc.setTexture(depth, index: 3)
         // DH-1977 — 256 threads a group, not the pipeline's maximum: 0.88 -> 0.52 ms on a 132 x 75 tile grid
         // (128 and 64 measure the same as 256; the same cap the lighting kernel takes).
-        dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh, maxThreadsOverride: Self.lightTileThreadgroupMax)
+        dispatchLightTileKernel(enc, pipe, tilesWide: tilesWide, tilesHigh: tilesHigh, scratch: [8, 16, 4])
         enc.endEncoding()
     }
 }

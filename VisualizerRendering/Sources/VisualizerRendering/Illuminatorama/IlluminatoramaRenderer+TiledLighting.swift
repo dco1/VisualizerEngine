@@ -109,7 +109,7 @@ extension IlluminatoramaRenderer {
     /// Sort this frame's tiles into the lists, in the lighting encoder (its bindings are the ones the kernel reads),
     /// and clear the lamps' sum where no lamp reaches.
     func encodeLightingTileLists(_ enc: MTLComputeCommandEncoder, lampSum: MTLTexture) -> Bool {
-        guard let pipe = engine.pipelineCache.pipelineState(name: "illumi_light_tile_lists", device: device), let windows = windowMirrorTexture() else { return false }
+        guard let pipe = engine.pipelineCache.pipelineState(name: lightTilesRunParallel ? "illumi_light_tile_lists_parallel" : "illumi_light_tile_lists", device: device), let windows = windowMirrorTexture() else { return false }
         let size = Self.lightTileSize
         let tilesWide = (gbs.hdrTexture.width + size - 1) / size, tilesHigh = (gbs.hdrTexture.height + size - 1) / size
         let tiles = tilesWide * tilesHigh, word = MemoryLayout<UInt32>.stride
@@ -133,7 +133,7 @@ extension IlluminatoramaRenderer {
         enc.setTexture(windows, index: 11)   // and there it stays: `illumi_window_mirror` writes it, the base kernels read it
         enc.setBuffer(lists, offset: 0, index: 17)
         enc.setBuffer(args, offset: 0, index: 18)
-        dispatch(enc, pipeline: pipe, width: tilesWide, height: tilesHigh, maxThreadsOverride: Self.lightTileThreadgroupMax)
+        dispatchLightTileKernel(enc, pipe, tilesWide: tilesWide, tilesHigh: tilesHigh, scratch: [4])
         return true
     }
 
