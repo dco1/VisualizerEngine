@@ -238,6 +238,26 @@ final class IlluminatoramaDiffuseRoughnessFurnaceTests: XCTestCase {
         } }
     }
 
+    /// Daydream DH-2170 — a ray reads no roughness map, so a mapped surface's row carries the map's mean, not the host's
+    /// stand-in; an unmapped one, and one whose map has no recorded mean, keep their own.
+    @MainActor
+    func testARayRowTakesItsRoughnessFromTheMapsMean() {
+        let means: [SIMD4<Float>] = [SIMD4(0.1, 0.9, 0.2, 0), SIMD4(0.7, 0.06, 0.3, 1)]
+        func roughness(slice: Int32, table: Bool = true) -> Float {
+            var inst = IlluminatoramaInstance(modelMatrix: matrix_identity_float4x4, metallic: 0, roughness: 0.45)
+            inst.roughnessTextureSlice = slice
+            let w = means.withUnsafeBufferPointer {
+                IlluminatoramaRenderer.rtInstanceRow(inst, normalBase: 0, dataMeans: table ? $0.baseAddress : nil).emissionPad.w
+            }
+            let x = -w - 1
+            return x - 2 * (x * 0.5).rounded(.down)
+        }
+        XCTAssertEqual(roughness(slice: 1), 0.06, accuracy: 1e-3)
+        XCTAssertEqual(roughness(slice: 0), 0.45, accuracy: 1e-3, "no mean recorded")
+        XCTAssertEqual(roughness(slice: -1), 0.45, accuracy: 1e-3, "no map")
+        XCTAssertEqual(roughness(slice: 1, table: false), 0.45, accuracy: 1e-3)
+    }
+
     /// The ray-traced rows' carriage: `rtPackBaseLane` against a mirror of `secondaryMaterial` /
     /// `secondaryDiffuseRoughness` (IlluminatoramaSecondary.h). A pure dielectric with a diffuse
     /// roughness decodes as metalness 0 + its roughness + that diffuse roughness; everything else is

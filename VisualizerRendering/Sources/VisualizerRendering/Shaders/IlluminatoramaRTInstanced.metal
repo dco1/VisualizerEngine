@@ -894,6 +894,48 @@ static inline float pathPanesCrossed(constant RTInstUniforms& u, SecondaryScene 
     return through;
 }
 
+/// Daydream DH-2170 — the sun's light off LEVEL glossy surfaces (floor, deck, table top, sill), at a matte point: its mean
+/// incoming radiance (cosine-weighted, over pi), as `illumiPathTraceIncoming` returns. A path finds a lacquer's narrow
+/// highlight by luck, so it was left out; but off a level face the sun is mirrored in ONE direction for the whole scene, so
+/// one ray is aimed there. Half vectors are drawn about straight up from a narrow and a wide lobe, weighted by both.
+/// Each lobe is at least `kLevelGlossMinAlpha` wide: the flat face stands for a surface with grain and bevels, and a
+/// ray's weight stays small.
+#define kLevelGlossMinAlpha 0.03
+#define kLevelGlossWideAlpha 0.25
+template <typename Isect>
+static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_structure accel, float3 P, float3 N, float3 Ld,
+                                   constant RTInstUniforms& u, SecondaryScene sec, SecondaryShadeParams sp,
+                                   texture2d_array<float, access::sample> albedoAtlas,
+                                   texture2d<half, access::sample> dfgLUT, thread uint& seed) {
+    if (Ld.y <= 0.02 || all(u.sunColor <= 0.0)) return float3(0.0);
+    const float a = rnd(seed) < 0.5 ? kLevelGlossMinAlpha : kLevelGlossWideAlpha;
+    const float x = rnd(seed), phi = 2.0 * M_PI_F * rnd(seed);
+    const float c2 = (1.0 - x) / (1.0 + (a * a - 1.0) * x), c = sqrt(c2), sn = sqrt(max(1.0 - c2, 0.0));
+    const float3 H = float3(sn * cos(phi), c, sn * sin(phi));
+    const float LdH = dot(Ld, H);
+    const float3 w = Ld - 2.0 * LdH * H;                 // from here down to the level face
+    const float nw = dot(N, w);
+    if (LdH <= 1e-3 || w.y >= -1e-3 || nw <= 0.0) return float3(0.0);
+    const float pdf = 0.5 * (pathGGXD(kLevelGlossMinAlpha, c) + pathGGXD(kLevelGlossWideAlpha, c)) * c / (4.0 * LdH);
+    ray r; r.origin = P; r.direction = w; r.min_distance = max(u.rayTMin, 1e-3); r.max_distance = 60.0;
+    isect.accept_any_intersection(false);
+    auto res = isect.intersect(r, accel, 0x01u);
+    if (res.type != intersection_type::triangle) return float3(0.0);
+    SecondaryHit h;
+    h.P = P + w * res.distance;
+    h.N = hitWorldNormal(res.instance_id, res.primitive_id, sec.insts, sec.objNormal);
+    if (dot(h.N, w) > 0.0) h.N = -h.N;
+    if (h.N.y < 0.98) return float3(0.0);
+    h.bary = res.triangle_barycentric_coord;
+    h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
+    h.muO = saturate(-dot(h.N, w));
+    const float3 L = reflHitSunGloss(h, -w, secondaryAlbedo(h, sp, sec, albedoAtlas), u, sec, dfgLUT, kLevelGlossMinAlpha);
+    if (all(L <= 0.0)) return float3(0.0);
+    return L * (nw / (M_PI_F * max(pdf, 1e-6))) * secondarySunVisibility(isect, accel, h.P, h.N, Ld, sp, seed)
+         * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld)
+         * pathPanesCrossed(u, sec, P, w, res.distance) * pathPanesCrossed(u, sec, h.P, Ld, INFINITY);
+}
+
 /// The vertex's selection weight for portal `al`: unshadowed clamped-cosine form factor × level.
 /// Zero exactly where no continuation from this vertex could cross the portal (behind it, or
 /// wholly below this vertex's horizon), which is what keeps the partition above exact.
@@ -2943,6 +2985,9 @@ kernel void illumi_rt_lighting_tlas(
                 if (kRTAOVEnabled) indirectEnv += (u.giReplacesDiffuseSky != 0u) ? sky * u.skyIntensity : sky;   // DH-1304
             }
         }
+        // Daydream DH-2170 — the sun glancing off a varnished floor, a deck or a table top onto what stands beside it.
+        if (u.pathBounces > 0u && u.radCacheCell <= 0.0 && (u.reflSampling & 16u) != 0u)
+            indirect += float(u.giRays) * levelGlossSun(isect, accel, Pofs, N, Ld, u, sec, secFull, albedoAtlas, dfgLUT, seed);
         indirect = (indirect / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         if (kRTAOVEnabled) indirectEnv = (indirectEnv / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         cacheTerms += (cacheGI / float(u.giRays)) * albedo * u.giStrength;

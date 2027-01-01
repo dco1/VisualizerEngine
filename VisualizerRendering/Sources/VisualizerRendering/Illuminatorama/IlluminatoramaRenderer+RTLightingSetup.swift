@@ -331,7 +331,13 @@ extension IlluminatoramaRenderer {
     /// `objUV`, which is topology (fixed at rebuild), so the refit passes back the
     /// value already in the row.
     static func rtInstanceRow(_ inst: IlluminatoramaInstance, normalBase: Float,
-                              sliceGlow: [Int32: SIMD3<Float>] = [:]) -> RTInstanceData {
+                              sliceGlow: [Int32: SIMD3<Float>] = [:],
+                              dataMeans: UnsafePointer<SIMD4<Float>>? = nil) -> RTInstanceData {
+        // Daydream DH-2170 — with a roughness map bound the drawn surface takes its roughness from the map alone, and
+        // `inst.roughness` is only the host's stand-in (Daydream: never under 0.45). A ray reads no map, so it takes the
+        // map's mean: a polished stone at 0.06 was met by every bounce and reflection as a satin 0.45.
+        var inst = inst
+        if inst.roughnessTextureSlice >= 0, let m = dataMeans?[Int(inst.roughnessTextureSlice)], m.w > 0 { inst.roughness = m.y }
         // The glow a secondary ray collects: the scalar, plus a textured glow's mean where the host
         // has declared one (`emissionSliceBounceColors`).
         var glow = inst.emission

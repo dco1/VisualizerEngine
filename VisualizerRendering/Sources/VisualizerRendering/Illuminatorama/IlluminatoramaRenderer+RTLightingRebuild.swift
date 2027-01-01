@@ -303,6 +303,7 @@ extension IlluminatoramaRenderer {
         let instPtr = currentInstanceBuffer.contents().bindMemory(to: IlluminatoramaInstance.self, capacity: total)
         let descPtr = descBuf.contents().bindMemory(to: MTLAccelerationStructureInstanceDescriptor.self, capacity: totalInstances)
         let dataPtr = dataBuf.contents().bindMemory(to: RTInstanceData.self, capacity: totalInstances)
+        let dataMeans = UnsafePointer(nonColorAtlas.sliceMeanBuffer.contents().assumingMemoryBound(to: SIMD4<Float>.self))
         for group in gbs.meshGroups {
             guard let mesh = meshes[group.kind], let s = slot[ObjectIdentifier(mesh)] else {
                 // No BLAS (raster-only group): mask 0, parked where the refit will keep it (DH-1474).
@@ -338,7 +339,8 @@ extension IlluminatoramaRenderer {
                 desc.transformationMatrix = rtDescriptorTransform(inst.modelMatrix, mask: desc.mask)
                 descPtr[i] = desc
                 dataPtr[i] = Self.rtInstanceRow(inst, normalBase: Float(s.normalBase),
-                                                sliceGlow: emissionSliceBounceColors)
+                                                sliceGlow: emissionSliceBounceColors,
+                                                dataMeans: dataMeans)
             }
         }
         // (c2) Curve-set instance descriptors (#60 item 7) — one per set,
@@ -469,6 +471,7 @@ extension IlluminatoramaRenderer {
         let instPtr = currentInstanceBuffer.contents().bindMemory(to: IlluminatoramaInstance.self, capacity: total)
         let descPtr = descBuf.contents().bindMemory(to: MTLAccelerationStructureInstanceDescriptor.self, capacity: cap)
         let dataPtr = dataBuf.contents().bindMemory(to: RTInstanceData.self, capacity: cap)
+        let dataMeans = UnsafePointer(nonColorAtlas.sliceMeanBuffer.contents().assumingMemoryBound(to: SIMD4<Float>.self))
         // Update transforms + normal matrices in place; asIndex + normalBase
         // (set during rebuild) are unchanged for a stable topology.
         // Each group's mesh from the frame's cache (`groupMesh`), not a dictionary probe that hashes its kind's
@@ -489,7 +492,8 @@ extension IlluminatoramaRenderer {
                 // texture and its light masking. `normalBase` is topology, so it comes
                 // back out of the row.
                 dataPtr[i] = Self.rtInstanceRow(inst, normalBase: dataPtr[i].albedoTriBase.w,
-                                                sliceGlow: emissionSliceBounceColors)
+                                                sliceGlow: emissionSliceBounceColors,
+                                                dataMeans: dataMeans)
             }
         }
         // Glass instances [rtGlassInstanceBase, …): refresh transform + normal +
