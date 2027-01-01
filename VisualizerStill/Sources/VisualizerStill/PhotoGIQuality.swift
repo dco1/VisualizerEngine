@@ -93,12 +93,12 @@ public enum PhotoGIQuality: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    /// GI rays per pixel per accumulated frame — `IlluminatoramaRenderer.rtGIRays`. On the
-    /// path-traced rung each ray is a whole multi-bounce path, and ONE is the budget: measured
-    /// against the 256-frame reference on 4000 Sunset's Primary Bedroom (DH-0642), one path is
-    /// −0.05 stops / mean tile error 0.054 at 2.5 s a hero frame, two are −0.03 / 0.034 at 4.2 s,
-    /// with the same flat-wall noise after the GI filter. A twentieth of a stop is not worth 1.7×.
-    public var giRaysPerFrame: Int { 1 }
+    /// GI rays per pixel per accumulated frame — `IlluminatoramaRenderer.rtGIRays`; each is a path that ends at the
+    /// radiance cache (the cache's own fill frames take one whatever this says). TWO (Daydream DH-2182): against Cycles on a
+    /// plain plaster hood, blotches 8 to 16 pixels across fell from 1.8 to 1.3 times its own (High) and the kitchen's tile
+    /// error from 0.098 to 0.090, for 8 % more export time; Standard, 6 %. Four reach 1.1 times, for 25 %. One was right
+    /// while every path was walked to its end (DH-0642: 1.7 times the time for the second).
+    public var giRaysPerFrame: Int { 2 }
 
     /// The user's stored choice, or `.default` when nothing (or something unrecognised) is
     /// stored — the same tolerant-fallback shape `QualityTier` reads use.
