@@ -81,6 +81,8 @@ using namespace metal;
 /// Daydream DH-2068 — sunlight on a surface the camera sees pays for the window panes it crossed, as a traced path's does
 /// (`pathPanesCrossed`). A pane is no triangle in the acceleration structure, so the shadow ray never met it.
 #define kFrameFlagSunThroughPanes     67108864u
+/// Daydream DH-2169 — the sun's visibility was traced and shared ahead of this pass (IlluminatoramaStillSun.metal).
+#define kFrameFlagStillSunShared      1073741824u
 /// Daydream DH-2052 — a light's highlight on a non-metal follows the exact Fresnel equations, as the traced reflections
 /// do (`rtReflExactFresnel`). Clear ⇒ Schlick's fit, up to 23 % low at the angles low sun meets a floor.
 #define kFrameFlagExactFresnel        134217728u

@@ -239,6 +239,9 @@ final class RTKnobs {
     /// default costs real per-frame GPU time for little further gain. Default 4, matching the
     /// budget every existing host already renders at.
     var rtShadowRays: Int = 4
+    /// Daydream DH-2169 — a still's neighbouring pixels share their sun rays, over a Gaussian whose sigma is this part of
+    /// (distance to the nearest occluder × the sun's half-angle). 0 = every pixel alone (byte-identical).
+    var rtSunStillShare: Float = 0
     /// **S4.3 — ray-traced PORTAL (area-light) visibility, in the same deferred-kernel variant
     /// as the soft sun shadows.** When > 0 and `rtSunSoftShadowsEnabled` is live, every
     /// shadow-casting area light (`shadowSliceIndex >= 0` — a host's window portals) has its

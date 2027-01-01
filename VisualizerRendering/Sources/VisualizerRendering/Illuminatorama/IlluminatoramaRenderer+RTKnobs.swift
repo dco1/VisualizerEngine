@@ -42,6 +42,7 @@ extension IlluminatoramaRenderer {
     public var rtPathLampMinDistance: Float { get { kRT.rtPathLampMinDistance } set { kRT.rtPathLampMinDistance = newValue } _modify { yield &kRT.rtPathLampMinDistance } }
     public var rtPathLampSourceRadius: Float { get { kRT.rtPathLampSourceRadius } set { kRT.rtPathLampSourceRadius = newValue } _modify { yield &kRT.rtPathLampSourceRadius } }
     public var rtPathLampBulbs: Bool { get { kRT.rtPathLampBulbs } set { kRT.rtPathLampBulbs = newValue } _modify { yield &kRT.rtPathLampBulbs } }
+    public var rtSunStillShare: Float { get { kRT.rtSunStillShare } set { kRT.rtSunStillShare = max(0, newValue) } }
     public var rtShadowRays: Int { get { kRT.rtShadowRays } set { kRT.rtShadowRays = newValue } _modify { yield &kRT.rtShadowRays } }
     public var rtAreaShadowRays: Int { get { kRT.rtAreaShadowRays } set { kRT.rtAreaShadowRays = newValue } _modify { yield &kRT.rtAreaShadowRays } }
     public var skipHandedApertures: Bool { get { kRT.skipHandedApertures } set { kRT.skipHandedApertures = newValue } _modify { yield &kRT.skipHandedApertures } }

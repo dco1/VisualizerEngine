@@ -63,7 +63,7 @@ extension IlluminatoramaRenderer {
     /// PREVIOUS frame's TLAS, and on the very first frame (or any frame the RT
     /// hang-guard trips) this is false and lighting falls back to the shadow-map
     /// variant instead of selecting a pipeline whose accel argument cannot bind.
-    private var rtSunShadowLightingActive: Bool {
+    var rtSunShadowLightingActive: Bool {
         rtSunSoftShadowsEnabled && rts.rtTLASActive && rts.rtTLAS != nil
     }
 
@@ -251,6 +251,7 @@ extension IlluminatoramaRenderer {
         // this frame, the extra binding is simply unread).
         if rtSunShadowLightingActive, let tlas = rts.rtTLAS {
             enc.setAccelerationStructure(tlas, bufferIndex: 8)
+            enc.setTexture(ssu.shared ?? tracedAOOneTexture, index: 31)   // DH-2169 — read only with its flag
             rts.declareTraceResources(enc, curves: true)
         }
         if let rate, let variants = lightingShadingRatePipelines() {

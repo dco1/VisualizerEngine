@@ -1828,6 +1828,7 @@ kernel void illumi_lighting(
     // the host binds it exactly when it selects that variant (the bit requires a
     // live TLAS, so there is always a real accel to bind).
     instance_acceleration_structure         rtSunAccel      [[buffer(8), function_constant(kLightingRTSunShadow)]],
+    texture2d<float, access::read>          stillSun        [[texture(31), function_constant(kLightingRTSunShadow)]],   // DH-2169
     // Daydream DH-0540 — the host's spot-profile rows (`illumiSpotProfile`); a 1-float dummy when no spot names one.
     const device float*                     spotProfiles    [[buffer(9)]],
     // Daydream DH-1625 — the tiled light masks (`illumi_light_tiles`, IlluminatoramaLightTiles.h): one bit per
@@ -2138,7 +2139,7 @@ kernel void illumi_lighting(
     } else if (sunBehind) {
         visibility = 0.0;
     } else if (kLightingRTSunShadow && kLightingShadowEnabled) {
-        visibility = rtSunSoftVisibility(rtSunAccel, frame, rtPos, N, Ld, gid);
+        visibility = (frameFlags & kFrameFlagStillSunShared) != 0u ? stillSun.read(gid).r : rtSunSoftVisibility(rtSunAccel, frame, rtPos, N, Ld, gid);
     } else {
         visibility = sunVisibility(shadowMap, shadowSampler, frame,
                                    worldPos, N, NdotL_sun, gDepth, SunDisc{ 0.0, 0.0, gid, uint2(w, h), 0u, nullptr }, sunSharp);

@@ -82,6 +82,7 @@ extension IlluminatoramaRenderer {
         ssrs.ssrNeedsFirstFrame  = true
         rtGINeedsFirstFrame = true
         aos.aoAccumulator?.reset()
+        ssu.first = true
         // The screen-resolution cumulus accumulator (and its reprojection history) is temporal state
         // too: left alone, the first capture after a reset started from the bare dome while a later one
         // started from an already-converged deck, so two captures of one scene differed by the whole

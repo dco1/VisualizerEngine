@@ -115,6 +115,7 @@ public final class IlluminatoramaRenderer {
     let lgi = LiveGIState()
     /// Daydream DH-1915 — sun probes (`IlluminatoramaRenderer+SunProbe.swift`).
     let sps = SunProbeState()
+    let ssu = StillSunState()   // DH-2169
     let kLens = LensKnobs()
     let kGlass = GlassKnobs()
 

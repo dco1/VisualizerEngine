@@ -200,6 +200,7 @@ extension IlluminatoramaRenderer {
         if thinFilmEnabled { u.shadowEnabled |= 4096 }   // DH-1014 — `kFrameFlagThinFilm`
         if translucencyEnabled { u.shadowEnabled |= 8192 }   // DH-1302 — `kFrameFlagTranslucency`
         if exactSmithDirect { u.shadowEnabled |= 33554432 }       // DH-2061 — `kFrameFlagExactSmith`
+        if stillSunShared { u.shadowEnabled |= 1073741824 }       // DH-2169 — `kFrameFlagStillSunShared`
         if sunThroughPanes { u.shadowEnabled |= 67108864 }        // DH-2068 — `kFrameFlagSunThroughPanes`
         if rtPathMicrofibreDirect { u.shadowEnabled |= 268435456 }    // DH-2080 — `kFrameFlagMicrofibreSheen`
         if exactFresnelDirect { u.shadowEnabled |= 134217728 }    // DH-2052 — `kFrameFlagExactFresnel`

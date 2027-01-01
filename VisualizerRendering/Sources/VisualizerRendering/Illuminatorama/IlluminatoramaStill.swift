@@ -187,6 +187,7 @@ public final class IlluminatoramaStillSession {
         guard index < kinds.count else { return nil }
         let kind = kinds[index]
         let previous = index > 0 ? kinds[index - 1] : nil
+        if index == 0 { r.ssu.first = true }   // DH-2169 — the nearest thing that casts a shadow is this view's own
         // A warm-up frame only readies the sun's shadows and its light is thrown away, so it is not path traced
         // (Daydream High export at 1280×657: warm-up 9.4 → 3.0 s, pictures within run-to-run difference).
         r.rtPathTracedGI = kind == .warmup ? false : savedPathGI
