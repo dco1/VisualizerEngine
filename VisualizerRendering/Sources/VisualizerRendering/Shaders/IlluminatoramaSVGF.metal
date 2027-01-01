@@ -265,6 +265,8 @@ struct SVGFAtrousUniforms {
     // bias (DH-1344).
     float varGate;
     float planeTolerance;   // DH-2120 — with flags bit 5: how far off its plane a tap may lie, as a share of its depth change
+    float cornerStop;       // DH-2177 — corner shading a tap may differ by (0 = off)
+    float _pad0;
 };
 
 // B3-spline 1-D à-trous weights (sum = 1). 2D weight = h[i+2] × h[j+2].
@@ -311,6 +313,7 @@ kernel void illumi_svgf_atrous(
     texture2d<half,  access::write> giOut     [[texture(4)]],  // filtered color
     texture2d<half,  access::write> varOut    [[texture(5)]],  // filtered variance
     texture2d<half,  access::read>  gAlbedo   [[texture(6)]],  // G-buffer albedo (rgb) — demodulation
+    texture2d<half,  access::read>  cornerAO  [[texture(7)]],  // half-res corner shading, read only with `cornerStop`
     constant SVGFAtrousUniforms&    u         [[buffer(0)]],
     constant FrameUniforms&         frame     [[buffer(1)]],   // invProjection
     uint2                           gid       [[thread_position_in_grid]]
@@ -402,12 +405,28 @@ kernel void illumi_svgf_atrous(
     float lumSigma = u.sigmaL * sqrt(max(gVar, 0.0))
                    + u.lumFloor * max(lumCenter, 0.02);
 
+    const uint2 aoMax = uint2(cornerAO.get_width(), cornerAO.get_height()) - 1u;
+    // Four pixels share one AO value, measured at the first of them. Where that one lies on another surface (a silhouette),
+    // this pixel has none of its own: a stop on it would leave the pixel alone with its noise, a white dash on the edge.
+    const float aoSlope = 0.005 + 3.0 * zC * zC * (abs(dizX) + abs(dizY));
+    auto ownsAO = [&](uint2 q, float zQ, float3 nQ) {
+        const uint2 m = q & ~1u;
+        if (all(m == q)) return true;
+        const float dm = gDepth.read(m).r;
+        if (dm >= 0.99999) return false;
+        const float zM = viewPosFromDepth(((float2(m) + 0.5) * invWH * 2.0 - 1.0) * float2(1.0, -1.0), dm, frame.invProjection).z;
+        return abs(zM - zQ) < aoSlope && dot(nQ, octDecode(float2(gNormal.read(m).rg))) > 0.9;
+    };
+    const bool cornerStop = u.cornerStop > 0.0 && ownsAO(gid, zC, nCenter);
+    const float aoC = cornerStop ? float(cornerAO.read(min(gid / 2u, aoMax)).r) : 1.0;
     float gC = 1.0;
     if (u.varGate > 0.0) gC = saturate(sqrt(max(float(varIn.read(gid).r), 0.0)) / max(lumCenter, 0.02) / u.varGate);
 
     float3 colorSum  = float3(0.0);
     float  varSum    = 0.0;
     float  weightSum = 0.0;
+    float3 openSum   = float3(0.0);   // DH-2177: the same taps without the corner stop
+    float  openWeight = 0.0, openAO = 0.0;
     float  shapeSum  = 0.0;   // DH-2082: the depth and normal stops alone
 
     int step = int(u.stepSize);
@@ -472,6 +491,12 @@ kernel void illumi_svgf_atrous(
                 float gT = saturate(sqrt(max(float(varIn.read(np).r), 0.0)) / max(lumN, 0.02) / u.varGate);
                 wGate = min(gC, gT);
             }
+            if (cornerStop && wDepth * wNorm > 1e-4 && ownsAO(np, zN, nN)) {   // DH-2177 — the last centimetres of an inside corner
+                const float aoN = float(cornerAO.read(min(np / 2u, aoMax)).r), dAO = (aoN - aoC) / u.cornerStop;
+                const float w0 = hW * wDepth * wNorm * wLum * wGate;
+                openSum += giN * w0; openWeight += w0; openAO += aoN * w0;
+                wLum *= exp(-dAO * dAO);
+            }
             float w    = hW * wDepth * wNorm * wLum * wGate;
             colorSum  += giN * w;
             varSum    += float(varIn.read(np).r) * (w * w);
@@ -487,6 +512,14 @@ kernel void illumi_svgf_atrous(
     }
 
     float3 filtered = max(float3(0.0), colorSum / weightSum);
+    if (openWeight > 1e-6) {
+        // Deeper in the corner than what lies around it: it may come out darker than without the stop, never brighter. In a
+        // tight crease (a sofa's back on its seat) a pixel's own paths can start past the other surface and bring back light.
+        const float3 open = openSum / openWeight;
+        const float deeper = saturate((openAO / openWeight - aoC) / (0.5 * u.cornerStop));
+        const float lf = dot(filtered, float3(0.2126, 0.7152, 0.0722)), lo = dot(open, float3(0.2126, 0.7152, 0.0722));
+        if (lf > lo) filtered = mix(filtered, open, deeper);
+    }
     if ((u.flags & 16u) != 0u) {
         // DH-2082 — on a thin rounded edge every tap turns away or falls behind, so the pixel keeps its own few paths and a
         // lucky one shows as a white speck. Second-brightest, not brightest: a lit line one pixel wide has two neighbours on it.

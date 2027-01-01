@@ -369,6 +369,9 @@ final class RTKnobs {
     /// own level. 0 = off (byte-identical): soft contact shade then blurs over the filter's whole reach.
     var svgfStillGuideSigma: Float = 0
     var svgfStillGuideFloor: Float = 0.15
+    /// Daydream DH-2177 — those wide levels also stop where the corner shading (the screen-space AO, 0…1) differs by more
+    /// than about this: along an inside corner light is smoothed as before, across it not. 0 = off (byte-identical).
+    var svgfStillCornerStop: Float = 0
     /// Daydream DH-2082 — a still's pixel with few like it nearby is held to its second-brightest neighbour. Off: byte-identical.
     var svgfStillDespeckle: Bool = false
     /// Daydream DH-1016 — relative-noise threshold of the still filter's variance gate (`√Var / lum`);
