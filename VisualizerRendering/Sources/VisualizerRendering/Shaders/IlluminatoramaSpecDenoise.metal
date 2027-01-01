@@ -298,7 +298,7 @@ kernel void illumi_spec_atrous(
 // ── the noise each 8x8 block's reflection still carries (Daydream DH-2072) ───────────────────────
 // Per-ray noise of the block over its brightness, averaged over the still's frames. The next frame's reflection rays are
 // dealt out by it (`illumiReflRaysForNoise`). `count` = frames already in the average (0 ⇒ start over).
-struct SpecNoiseUniforms { float target; uint count; uint baseRays; uint _pad; };
+struct SpecNoiseUniforms { float target; uint count; uint baseRays; uint skyEverywhere; };
 kernel void illumi_spec_noise(
     texture2d<half,  access::read>        vIn   [[texture(0)]],   // this frame's own variance (3x3), Fresnel divided out
     texture2d<half,  access::read>        fres  [[texture(1)]],
@@ -311,13 +311,16 @@ kernel void illumi_spec_noise(
     if (gid.x >= noise.get_width() || gid.y >= noise.get_height()) return;
     const uint2 dim = uint2(hdr.get_width(), hdr.get_height());
     float var = 0.0, lum = 0.0, n = 0.0;
+    bool sky = u.skyEverywhere != 0u;   // has any ray of the block met open sky? Kept as the sign: negative = yes
     for (uint j = 0u; j < 8u; ++j) for (uint i = 0u; i < 8u; ++i) {
         uint2 p = gid * 8u + uint2(i, j);
         if (p.x >= dim.x || p.y >= dim.y) continue;
         n += 1.0; lum += specLum(float3(hdr.read(p).rgb));
         const half4 r = raw.read(p);
         if (r.a <= 0.0h) continue;
-        const float3 fr = float3(fres.read(p).rgb);
+        const half4 fa = fres.read(p);
+        const float3 fr = float3(fa.rgb);
+        sky = sky || fa.a > 0.5h;
         // Daydream DH-2122 — `hdr` still holds the open-sky stand-in the reflection takes the place of (`raw` is the
         // difference). Without it a brass pull in a room, all reflection, read ten times too bright and so ten times too quiet.
         lum += specLum(float3(r.rgb) * fr);
@@ -325,12 +328,14 @@ kernel void illumi_spec_noise(
         var += float(vIn.read(p).r) * f * f;
     }
     if (n < 1.0) { noise.write(float4(0.0), gid); return; }
-    const float prev = u.count == 0u ? 0.0 : noise.read(gid).r;
+    const float was = u.count == 0u ? 0.0 : noise.read(gid).r, prev = abs(was);
+    sky = sky || was < 0.0;
     const float rays = float(u.count == 0u ? u.baseRays : max(u.baseRays, illumiReflRaysForNoise(prev, u.target)));
     const float mean = max(lum / n, 1e-5);
     const float now = var / n * rays / (mean * mean);           // per ray, relative, squared
     const float blend = max(1.0 / float(u.count + 1u), 0.05);
-    noise.write(float4(sqrt(mix(prev * prev, now, blend))), gid);
+    const float v = sqrt(mix(prev * prev, now, blend));
+    noise.write(float4(sky ? -max(v, 1e-6) : v), gid);
 }
 
 // ── 3 · composite ────────────────────────────────────────────────────────────

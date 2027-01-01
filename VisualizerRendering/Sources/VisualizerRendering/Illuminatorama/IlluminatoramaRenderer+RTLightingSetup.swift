@@ -298,6 +298,8 @@ extension IlluminatoramaRenderer {
         var thinFarTraced: UInt32 = 0
         /// DH-2119 — `pathNetLog`.
         var pathNetLog: UInt32 = 0
+        /// `rtReflSharpGathers`.
+        var reflSharpGathers: UInt32 = 8
 
         mutating func setInteriorRoomGains(_ gains: [Float], enabled: Bool) {
             let p = InteriorRoomGains.pack(gains, enabled: enabled)

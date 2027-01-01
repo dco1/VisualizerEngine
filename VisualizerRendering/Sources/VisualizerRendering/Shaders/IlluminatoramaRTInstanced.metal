@@ -212,6 +212,7 @@ struct RTInstUniforms {
     uint  pathPrimaryLobe;   // DH-2076 — 1 ⇒ a rough matte primary weighs each path by its own direction (`pathPrimaryEON`)
     uint  thinFarTraced;     // DH-2110 — 1 ⇒ a thin sheet's far face is traced as well (`thinSheetFarTraced`)
     uint  pathNetLog;        // DH-2119 — k + 1 ⇒ a still of 2^k paths a pixel shares its nets between pixels (`illumiSobolScreen2D`); 0 ⇒ off
+    uint  reflSharpGathers;  // light samples at what a sharp reflection hits (`rtReflSharpGathers`)
 };
 
 /// A path's 2-D sample: the pixel's own sequence, or (DH-2119) its share of one sequence laid over the screen.
@@ -733,11 +734,6 @@ constant uint kPathPortalCache = 32u;   // per-vertex aperture-weight cache (thr
 #define kPathFlagReflCacheAllLobes (1u << 23)
 // DH-1961 — the deferred pass left the diffuse hand-off out of the frame (`kFrameFlagDiffSkyLeftOut`).
 #define kPathFlagDiffSkyLeftOut (1u << 21)
-/// Daydream DH-1965 — gathers averaged at a sharp reflection's hit on the cache-reading frames (the lobe too narrow to
-/// read the cache sees the hit's lighting unfiltered).
-#ifndef kReflSharpGathers
-#define kReflSharpGathers 8u
-#endif
 static inline float3 illumiRTReflectionFresnel(uint pathFlags, float3 F0, float NdotV, float roughness,
                                                texture2d<half, access::sample> dfgLUT) {
     if ((pathFlags & kPathFlagReflSplitSum) != 0u) {
@@ -3085,6 +3081,7 @@ kernel void illumi_rt_lighting_tlas(
         reflIndex = k / reflStride;
     }
     const float reflWeight = float(reflStride);
+    bool reflSawSky = false;
     uint reflSobolSeed = illumiPixelSeed(gid, 0x5246u);
     if (u.reflEnabled != 0 && u.reflStrength > 0.0 && reflFade > 0.0 && reflThisFrame) {
         float3 V = normalize(u.cameraWorldPos - P);
@@ -3148,7 +3145,17 @@ kernel void illumi_rt_lighting_tlas(
         uint rrays = baseRays;
         // DH-2072 — one ray in many finds a small sunlit patch across a room, and a satin floor showed it as blotches. The
         // count comes from EARLIER frames' noise, never this frame's samples, so each frame's mean stays unbiased.
-        if (u.reflNoiseTarget > 0.0) rrays = max(baseRays, illumiReflRaysForNoise(reflNoise.read(gid / 8u).r, u.reflNoiseTarget));
+        bool lookForSky = true;
+        if (u.reflNoiseTarget > 0.0) {
+            const uint2 block = gid / 8u;
+            rrays = max(baseRays, illumiReflRaysForNoise(abs(reflNoise.read(block).r), u.reflNoiseTarget));
+            // The sky-only rays below quiet a small bright piece of sky. Where no ray of this block or the eight around it has
+            // met any (some 600 a frame), there is none to quiet. The shaded rays go on looking, with their full weight, so
+            // the light is the same, and the block looks again from the frame after one finds sky. The sign is the block's note.
+            lookForSky = false;
+            for (int j = -1; j <= 1 && !lookForSky; ++j) for (int i = -1; i <= 1; ++i)
+                lookForSky = lookForSky || reflNoise.read(uint2(clamp(int2(block) + int2(i, j), int2(0), int2(reflNoise.get_width(), reflNoise.get_height()) - 1))).r < 0.0;
+        }
         // The glass path's OTHER half — "a cone worth tracing is a cone worth averaging" —
         // deliberately does NOT apply here, and the reason is the roughness floor above.
         // `secondaryConeSamples` returns 1 only when the cone is sub-pixel; the floor of 0.045
@@ -3177,7 +3184,7 @@ kernel void illumi_rt_lighting_tlas(
         // does. Not one lobe at random: a base lobe traced on a fraction of the frames sees too few of the cache's
         // jittered cells (blotches again), and a base hit standing in for 1 / p_base of the sky subtracted more than
         // the pixel held (clamped at 0, the glazed tile went white). The coat ray takes ONE gather where a sharp lobe
-        // takes `kReflSharpGathers` — eight per coat ray on every tiled pixel tripped the GPU watchdog — and the
+        // takes `u.reflSharpGathers` — eight per coat ray on every tiled pixel tripped the GPU watchdog — and the
         // still's frames average it. Only the base's hits replace the deferred sky; the coat is not in it.
         float pCoat = 0.0; float3 rwCoat = float3(1.0), rwBase = float3(1.0);
         const float coatTraceRough = max(0.045, coatRRT);
@@ -3449,7 +3456,7 @@ kernel void illumi_rt_lighting_tlas(
             // limit draws no edge inside a surface.
             // (Only at hits out of the sun, or over a 20 cm disc: both further from a 4-ray still than this.)
             const bool thinCoat = pCoat > 0.0 && coatWRT < kReflThinCoat && ((u.reflSampling >> 1u) & 1u) == 0u;
-            if (tracedHit && u.radCacheCell < 0.0 && (lobeCoversCell || thinCoat) && (pCoat <= 0.0 || thinCoat)
+            if (tracedHit && u.radCacheCell < 0.0 && ((lobeCoversCell || thinCoat) && (pCoat <= 0.0 || thinCoat) || (u.pathFlags & (1u << 27)) != 0u)
                 && all(secondaryEmission(res.instance_id, insts) <= 0.0)) {
                 float3 Lo;
                 float2 jitter = float2(rnd(seed), rnd(seed));
@@ -3489,8 +3496,8 @@ kernel void illumi_rt_lighting_tlas(
                 const uint hitBits = secondaryLayerBits(res.instance_id, insts);
                 float3 envPart = float3(0.0);
                 // DH-1965 — a sharp lobe that skipped the cache shows this hit's light as a PICTURE, one gather per
-                // pixel per frame and no filter after it: average `kReflSharpGathers` of them (mirror pixels only).
-                const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? kReflSharpGathers : 1u;
+                // pixel per frame and no filter after it: average `u.reflSharpGathers` of them (mirror pixels only).
+                const uint gathers = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? max(1u, u.reflSharpGathers) : 1u;
                 const uint extraRay = i / lobes < baseRays ? 0u : i / lobes - baseRays + 1u;   // DH-2072 — its own stream here too
                 cacheIrr = float3(0.0);
                 // DH-2166 — a thin sheet (leaf, petal, curtain) also passes on what falls on its FAR face; lit on the near one
@@ -3550,8 +3557,9 @@ kernel void illumi_rt_lighting_tlas(
         // left it as grain (a floor by a glass wall 1.1 % -> 4.7 %). These rays only ask "sky or not", which costs a
         // fraction of a shaded hit; the sky's share is the mean over them and the shaded ray, the room's share still
         // comes from the shaded ray alone, so both stay unbiased.
+        reflSawSky = skyMisses > 0u;
         constexpr uint kReflSkyRays = 4u;
-        if (skyOnMiss && reflRough > kReflThinCoat) {
+        if (skyOnMiss && reflRough > kReflThinCoat && lookForSky) {
             constexpr sampler skySampX(filter::linear, address::repeat);
             isect.accept_any_intersection(true);
             for (uint k = 0u; k < kReflSkyRays; ++k) {
@@ -3571,6 +3579,7 @@ kernel void illumi_rt_lighting_tlas(
                 if (isect.intersect(sr, accel, 0x05u).type != intersection_type::none) continue;   // 0x04: as above
                 float3 sky = skyEquirect.sample(skySampX, dirToEquirectUV(dir)).rgb;
                 if (u.scotopicDesaturation > 0.0) sky = mix(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), u.scotopicDesaturation);
+                reflSawSky = true;
                 accSky += sky * u.skyIntensity * rwS * pathPanesCrossed(u, sec, Pofs, dir, INFINITY);
             }
             isect.accept_any_intersection(false);
@@ -3671,7 +3680,7 @@ kernel void illumi_rt_lighting_tlas(
         const float3 standInHere = standInLeavesHere ? skySeenThrough : float3(0.0);
         outHDR.write(half4(max(prev.rgb - half3(standInHere) - half3(diffSkyReplaced), half3(0.0h)), prev.a), gid);
         rtSpecular.write(half4(half3((reflection - (skySeenThrough - standInHere)) / reflFresS), half(max(reflDistAcc / reflDistN, 1e-3))), gid);
-        rtSpecularFres.write(half4(half3(reflFresS), 1.0h), gid);
+        rtSpecularFres.write(half4(half3(reflFresS), reflSawSky ? 1.0h : 0.0h), gid);   // alpha: `illumi_spec_noise` reads it
     } else if (reflStride > 1u) {
         // DH-0952 — a strided frame carries S× the reflection delta (and the sky it replaces): clamp the SUM, not
         // the stand-in alone, or the S× sky would floor a dim pixel and bias the average up.

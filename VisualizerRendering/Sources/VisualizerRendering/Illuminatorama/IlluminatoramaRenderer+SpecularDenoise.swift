@@ -231,7 +231,7 @@ extension IlluminatoramaRenderer {
         if s.noisePipeline == nil { s.noisePipeline = engine.pipelineCache.pipelineState(name: "illumi_spec_noise", device: device) }
         if frameWasFirst { s.noiseFrames = 0 }
         guard let noise = s.noise, let p = s.noisePipeline, let enc = timedComputeEncoder(cb, "spec.noise") else { s.noiseFrames = 0; return }
-        var u = (rtReflNoiseTarget, UInt32(s.noiseFrames), UInt32(max(1, rtReflRays)), UInt32(0))
+        var u = (rtReflNoiseTarget, UInt32(s.noiseFrames), UInt32(max(1, rtReflRays)), UInt32(rtReflSkyRaysWhereSeen ? 0 : 1))
         enc.label = "Illuminatorama.spec.noise"
         enc.setComputePipelineState(p)
         enc.setTexture(s.varT, index: 0); enc.setTexture(s.fres, index: 1); enc.setTexture(s.raw, index: 2)

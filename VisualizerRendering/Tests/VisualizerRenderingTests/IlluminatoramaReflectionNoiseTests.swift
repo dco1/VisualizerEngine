@@ -26,16 +26,16 @@ final class IlluminatoramaReflectionNoiseTests: XCTestCase {
             return t
         }
         /// The block's noise when the frame holds `standIn` and the traced reflection replaces it with 1.
-        func noise(standIn: Float) throws -> Float {
+        func noise(standIn: Float, metSky: Bool = false, lookEverywhere: Bool = false) throws -> Float {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false)
             d.usage = [.shaderRead, .shaderWrite]; d.storageMode = .shared
             let out = try XCTUnwrap(device.makeTexture(descriptor: d))
             let cb = try XCTUnwrap(queue.makeCommandBuffer()), e = try XCTUnwrap(cb.makeComputeCommandEncoder())
             e.setComputePipelineState(pipe)
             let delta = 1 - standIn
-            for (i, t) in [try flat(SIMD4(repeating: 4)), try flat(SIMD4(repeating: 1)), try flat(SIMD4(delta, delta, delta, 1)),
+            for (i, t) in [try flat(SIMD4(repeating: 4)), try flat(SIMD4(1, 1, 1, metSky ? 1 : 0)), try flat(SIMD4(delta, delta, delta, 1)),
                            try flat(SIMD4(repeating: standIn)), out].enumerated() { e.setTexture(t, index: i) }
-            var u = (Float(1), UInt32(0), UInt32(1), UInt32(0))
+            var u = (Float(1), UInt32(0), UInt32(1), UInt32(lookEverywhere ? 1 : 0))
             e.setBytes(&u, length: 16, index: 0)
             e.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
             e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
@@ -46,5 +46,8 @@ final class IlluminatoramaReflectionNoiseTests: XCTestCase {
         }
         XCTAssertEqual(try noise(standIn: 1), 2, accuracy: 0.02, "variance 4 on a brightness of 1")
         XCTAssertEqual(try noise(standIn: 10), 2, accuracy: 0.05, "the same picture under a brighter stand-in is as noisy")
+        // Daydream DH-2183: the sign says whether a ray of the block has met open sky; the size stays the noise.
+        XCTAssertEqual(try noise(standIn: 1, metSky: true), -2, accuracy: 0.02, "a block that met sky is marked")
+        XCTAssertEqual(try noise(standIn: 1, lookEverywhere: true), -2, accuracy: 0.02, "off: every block looks for sky")
     }
 }

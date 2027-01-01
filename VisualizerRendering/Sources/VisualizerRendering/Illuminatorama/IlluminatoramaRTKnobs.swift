@@ -463,6 +463,11 @@ final class RTKnobs {
     /// Daydream DH-2072 — in a frozen-camera still with the specular chain on, a block whose reflection is noisier than this
     /// (per ray, relative to its brightness) traces up to 8 rays a frame. 0 = every pixel the same count (byte-identical).
     var rtReflNoiseTarget: Float = 0
+    /// With `rtReflNoiseTarget`: a traced reflection's four sky-only rays (`rtReflectionSkyOnMiss`) are spent only in blocks
+    /// where a ray has met sky, or next to one. Same light; indoors most blocks have none. Off = everywhere.
+    var rtReflSkyRaysWhereSeen = false
+    /// Light samples a frame gathers at what a reflection too sharp for the radiance cache hits (a mirror, a polished floor).
+    var rtReflSharpGathers = 8
     /// Daydream DH-0952 — draw the reflection cone from the pixel's progressive Sobol stream (frame-contiguous,
     /// like the GI's) instead of an independent PCG draw per frame. Same cost; an averaged still converges faster.
     var rtReflProgressiveCone: Bool = false
