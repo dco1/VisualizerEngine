@@ -2670,12 +2670,19 @@ kernel void illumi_rt_lighting_tlas(
         F0rt = saturate(F0rt * filmT);
         dielF0RT = saturate(dielF0RT * filmT);
     }
+    // DH-2175 — a coat that lies smooth over the bumps reflects as much as ITS slope asks, not the bump's. A glazed tile's edge turns
+    // from the camera: priced at the edge's grazing angle while the ray left the flat glaze, it showed the window four times too bright.
+    float coatNdotVrt = NdotVrt;
+    if (coatWRT > 0.0 && (u.pathFlags & kPathFlagCoatTraced) != 0u && gid.x < gMaterialRT.get_width() && gid.y < gMaterialRT.get_height()) {
+        const half4 mc = gMaterialRT.read(gid);
+        if (illumiMaterialHasCoatNormal(mc)) coatNdotVrt = saturate(dot(octDecode(float2(mc.gb)), Vrt));
+    }
     LayeredRTWeights lw = layeredRTWeights(u.pathFlags, albedo, metallicRT, roughness, NdotVrt,
                                            (u.pathFlags & (kPathFlagLayeredMultiscatter | kPathFlagLayeredSheen)) != 0u
                                                ? gEmission.read(gid).a : 0.0h,
                                            dfgLUT, illumiRTReflectionFresnel(u.pathFlags, F0rt, NdotVrt, roughness, dfgLUT),
                                            diffRoughRT, dielF0RT, coatWRT, coatRRT, illumiCoatF0(mlRT),
-                                           illumiCoatColor(mlRT), illumiCoatDarkening(mlRT, albedo, coatWRT));   // DH-1298
+                                           illumiCoatColor(mlRT), illumiCoatDarkening(mlRT, albedo, coatWRT), coatNdotVrt);   // DH-1298
 
     // DH-2007 — the cloth's fuzz under the traced bounce: the deferred pass handed its stand-in share over.
     float3 sheenGI = float3(0.0);
@@ -3107,7 +3114,7 @@ kernel void illumi_rt_lighting_tlas(
                          : lw.reflection;
         if (exactFresnel) {   // DH-2052 — a metal's Fresnel stays as it is
             fres *= mix(illumiExactFresnelRatio(NdotV, roughness), 1.0, saturate(metalness));
-            lw.coatReflection *= illumiExactFresnelRatio(NdotV, coatRRT);
+            lw.coatReflection *= illumiExactFresnelRatio(coatNdotVrt, coatRRT);
         }
         // DH-1961 — and the coat's environment lobe, whose sky share the deferred pass handed over with the base's.
         // Traced at the base's roughness: one ray cannot be both lobes, and a thin coat's level is what matters.

@@ -2082,17 +2082,20 @@ kernel void illumi_lighting(
     // DH-1299); its roughness the instance's own on every lane (the Phase-7 kernel used 0.08 live).
     if (layeredCoat && ccW > 0.001) {
         constexpr sampler ccLutSampler(filter::linear, address::clamp_to_edge);
-        float4 lutC = float4(dfgLUT.sample(ccLutSampler, float2(envNdotV, ccR)));
+        // DH-2060 — a varnish's highlight sits on the varnish, not on the wood's bump (exports: the flag is theirs). DH-2175 — and the
+        // coat takes the light its own slope takes, as the traced reflection prices it (`layeredRTWeights`).
+        float coatNdotV = envNdotV; float3 coatN = float3(0.0);
+        if ((frameFlags & kFrameFlagCoatTraced) != 0u && frame.extendedGBuffer != 0.0) {
+            half4 mc = gMaterial.read(gid);
+            if (illumiMaterialHasCoatNormal(mc)) { coatN = octDecode(float2(mc.gb)); coatNdotV = saturate(dot(coatN, V)); }
+        }
+        float4 lutC = float4(dfgLUT.sample(ccLutSampler, float2(coatNdotV, ccR)));
         if (exactSmith) lutC.z = lutC.x + lutC.y;
         // DH-1298 — the coat's own IOR, its colour, and the base's darkening under it.
         le = layeredWithCoat(le, ccW, ccR, illumiCoatF0(ml), lutC, illumiCoatColor(ml),
                              illumiCoatDarkening(ml, float3(albedo), ccW),
-                             le.exactFresnel ? illumiExactFresnelRatio(envNdotV, ccR) : 1.0);
-        // DH-2060 — a varnish's highlight sits on the varnish, not on the wood's bump (exports: the flag is theirs).
-        if ((frameFlags & kFrameFlagCoatTraced) != 0u && frame.extendedGBuffer != 0.0) {
-            half4 mc = gMaterial.read(gid);
-            if (illumiMaterialHasCoatNormal(mc)) le.coatN = real3(octDecode(float2(mc.gb)));
-        }
+                             le.exactFresnel ? illumiExactFresnelRatio(coatNdotV, ccR) : 1.0);
+        le.coatN = real3(coatN);
     }
 
     // Issue #65 — screen-space SSS. SSS-flagged pixels carry ≈0.95h in

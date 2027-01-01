@@ -489,7 +489,8 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
                                                 float3 fresLegacy, float diffuseRoughness = 0.0,
                                                 float3 dielectricF0 = float3(0.04),
                                                 float coatW = 0.0, float coatR = 0.08, float coatF0 = 0.04,
-                                                float3 coatTint = float3(1.0), float3 coatDarken = float3(1.0)) {
+                                                float3 coatTint = float3(1.0), float3 coatDarken = float3(1.0),
+                                                float coatNdotV = -1.0) {   // ≥ 0: the coat's own (DH-2175)
     LayeredRTWeights w;
     w.reflRoughness = roughness;
     // DH-1301 — the traced GI replaces the deferred diffuse ENVIRONMENT, which a rough diffuse
@@ -507,7 +508,7 @@ static inline LayeredRTWeights layeredRTWeights(uint pathFlags, float3 albedo, f
     constexpr sampler cs(filter::linear, address::clamp_to_edge);
     LayeredEnergy coat = layeredOff();
     if (coatW > 0.0) {
-        coat = layeredWithCoat(coat, coatW, coatR, coatF0, float4(dfgLUT.sample(cs, float2(NdotV, coatR))),
+        coat = layeredWithCoat(coat, coatW, coatR, coatF0, float4(dfgLUT.sample(cs, float2(coatNdotV >= 0.0 ? coatNdotV : NdotV, coatR))),
                                coatTint, coatDarken);
         w.diffuse *= float3(coat.underCoatEnv) * float3(coat.coatDarken);
         w.reflection *= float3(coat.underCoatEnv);
