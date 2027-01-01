@@ -266,7 +266,7 @@ struct SVGFAtrousUniforms {
     float varGate;
     float planeTolerance;   // DH-2120 — with flags bit 5: how far off its plane a tap may lie, as a share of its depth change
     float cornerStop;       // DH-2177 — corner shading a tap may differ by (0 = off)
-    float _pad0;
+    float leafDepth;        // DH-2179 — metres two leaf pixels may lie apart (0 = off): what is further is another leaf
 };
 
 // B3-spline 1-D à-trous weights (sum = 1). 2D weight = h[i+2] × h[j+2].
@@ -417,6 +417,9 @@ kernel void illumi_svgf_atrous(
         const float zM = viewPosFromDepth(((float2(m) + 0.5) * invWH * 2.0 - 1.0) * float2(1.0, -1.0), dm, frame.invProjection).z;
         return abs(zM - zQ) < aoSlope && dot(nQ, octDecode(float2(gNormal.read(m).rg))) > 0.9;
     };
+    // DH-2179 — leaves (the G-buffer's tag, w < 0.5) share their clump's normal and hide each other at every other pixel, so neither stop
+    // above tells one from the next, and the light of the outer leaves filled the dark between them.
+    const bool leafC = u.leafDepth > 0.0 && gNormal.read(gid).a < 0.5h;
     const bool cornerStop = u.cornerStop > 0.0 && ownsAO(gid, zC, nCenter);
     const float aoC = cornerStop ? float(cornerAO.read(min(gid / 2u, aoMax)).r) : 1.0;
     float gC = 1.0;
@@ -459,6 +462,8 @@ kernel void illumi_svgf_atrous(
                 // says little about the next few.
                 wDepth = max(wDepth, exp(-off / (u.planeTolerance * abs(zN - zC) + 1e-2)));
             }
+
+            if (u.leafDepth > 0.0 && (leafC || gNormal.read(np).a < 0.5h)) wDepth = exp(-abs(zN - zC) / u.leafDepth);
 
             // Normal edge-stopping.
             float3 nN   = octDecode(float2(gNormal.read(np).rg));

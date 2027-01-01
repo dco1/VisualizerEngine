@@ -565,7 +565,7 @@ extension IlluminatoramaRenderer {
         var varGate: Float = 0
         var planeTolerance: Float = 0   // DH-2120 — with flags bit 5
         var cornerStop: Float = 0       // DH-2177 — 0 = off
-        var pad0: Float = 0
+        var leafDepth: Float = 0        // DH-2179, metres, 0 = off
     }
 
     /// SVGF denoiser for the RT GI term: variance estimate + N à-trous cascade
@@ -636,7 +636,8 @@ extension IlluminatoramaRenderer {
                                         lumFloor: guided ? svgfStillGuideFloor : effectiveSVGFLumFloor,
                                         varGate: rtGIStaticAccumulation ? svgfStillVarianceGate : 0,
                                         planeTolerance: svgfStillPlaneTolerance,
-                                        cornerStop: guided && ssaoActive ? svgfStillCornerStop : 0)
+                                        cornerStop: guided && ssaoActive ? svgfStillCornerStop : 0,
+                                        leafDepth: rtGIStaticAccumulation ? svgfStillLeafDepth : 0)
             enc.setTexture(u.cornerStop > 0 ? aoSourceTexture : tracedAOOneTexture, index: 7)
             enc.setBytes(&u, length: MemoryLayout<SVGFAtrousUniforms>.stride, index: 0)
             enc.setBuffer(frameUniformBuffer, offset: 0, index: 1)  // invProjection for linear depth

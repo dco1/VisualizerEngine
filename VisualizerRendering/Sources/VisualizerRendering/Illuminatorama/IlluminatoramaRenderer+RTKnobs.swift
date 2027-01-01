@@ -70,6 +70,7 @@ extension IlluminatoramaRenderer {
     public var rtPathRadianceCacheBuildStride: Int { get { kRT.rtPathRadianceCacheBuildStride } set { kRT.rtPathRadianceCacheBuildStride = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildStride } }
     public var rtPathRadianceCacheBuildRays: Int { get { kRT.rtPathRadianceCacheBuildRays } set { kRT.rtPathRadianceCacheBuildRays = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildRays } }
     public var svgfStillLuminanceStop: Bool { get { kRT.svgfStillLuminanceStop } set { kRT.svgfStillLuminanceStop = newValue } _modify { yield &kRT.svgfStillLuminanceStop } }
+    public var svgfStillLeafDepth: Float { get { kRT.svgfStillLeafDepth } set { kRT.svgfStillLeafDepth = max(0, newValue) } }
     public var svgfStillCornerStop: Float { get { kRT.svgfStillCornerStop } set { kRT.svgfStillCornerStop = max(0, newValue) } }
     public var svgfStillGuideSigma: Float { get { kRT.svgfStillGuideSigma } set { kRT.svgfStillGuideSigma = max(0, newValue) } _modify { yield &kRT.svgfStillGuideSigma } }
     /// Daydream DH-2082.
