@@ -68,6 +68,8 @@ extension IlluminatoramaRenderer {
     public var rtPathRadianceCacheCell: Float { get { kRT.rtPathRadianceCacheCell } set { kRT.rtPathRadianceCacheCell = newValue } _modify { yield &kRT.rtPathRadianceCacheCell } }
     public var rtPathRadianceCacheBuildFrames: Int { get { kRT.rtPathRadianceCacheBuildFrames } set { kRT.rtPathRadianceCacheBuildFrames = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildFrames } }
     public var rtPathRadianceCacheBuildStride: Int { get { kRT.rtPathRadianceCacheBuildStride } set { kRT.rtPathRadianceCacheBuildStride = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildStride } }
+    public var rtPathGuide: Bool { get { kRT.rtPathGuide } set { kRT.rtPathGuide = newValue } }
+    public var rtPathGuideDefensive: Float { get { kRT.rtPathGuideDefensive } set { kRT.rtPathGuideDefensive = newValue } }
     public var rtPathRadianceCacheBuildRays: Int { get { kRT.rtPathRadianceCacheBuildRays } set { kRT.rtPathRadianceCacheBuildRays = newValue } _modify { yield &kRT.rtPathRadianceCacheBuildRays } }
     public var svgfStillLuminanceStop: Bool { get { kRT.svgfStillLuminanceStop } set { kRT.svgfStillLuminanceStop = newValue } _modify { yield &kRT.svgfStillLuminanceStop } }
     public var svgfStillLeafDepth: Float { get { kRT.svgfStillLeafDepth } set { kRT.svgfStillLeafDepth = max(0, newValue) } }

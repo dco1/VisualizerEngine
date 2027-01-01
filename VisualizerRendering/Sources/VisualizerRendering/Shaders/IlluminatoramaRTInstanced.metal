@@ -15,6 +15,7 @@
 #include "IlluminatoramaAOV.h"
 // Signack S5 (DH-1461) — the thin-sheet transmittance a path vertex crosses (`kPathFlagThinTransmission`).
 #include "IlluminatoramaLeafOptics.h"
+#include "IlluminatoramaPathGuide.h"
 using namespace metal;
 using namespace raytracing;
 
@@ -1535,9 +1536,11 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                                   texture2d_array<float, access::sample> albedoAtlas,
                                   thread uint& seed,
                                   thread PathShadowReq& sunReq, thread float3& sunC,
-                                  thread PathShadowReq& locReq, thread float3& locC)
+                                  thread PathShadowReq& locReq, thread float3& locC,
+                                  const device float* guide = nullptr)   // DH-1884 — this pixel's aim, at the primary only
 {
     uint v = s.v;
+    const bool aimed = guide != nullptr && v == 0u && !s.specV && !s.st.on;
     uint dimSalt = 0x50415448u + v * kPathDimsPerVertex;   // 'PATH'
     uint lightSalt = 0x4C495445u + v * kPathLightDimsPerVertex;   // 'LITE' (DH-1011)
     float3 P = s.P, N = s.N;
@@ -1667,6 +1670,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                     float misW = 1.0;
                     if (c.lightSampling) {
                         float pL = pj * pdfW, pB = cosR * (1.0 / M_PI_F);   // both per steradian
+                        if (aimed) pB *= guide[kGuideN + pathGuideCell(pathGuidePoint(N, d))];
                         misW = (pL * pL) / max(pL * pL + pB * pB, 1e-30);
                     }
                     if (s.bruteV) {   // instrument: the whole stack against the window (pB = cosθ/π above)
@@ -1700,6 +1704,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
         float pd0, pd1;
         s.T *= s.bruteWdA + M_PI_F * (pathGlossyEval(s.lobe, dir, pd0) + pathGlossyEval(s.lobeC, dir, pd1));
     } else if (!s.specV) {
+        if (aimed) { bq = pathGuideWarp(guide, bq, pdfSpec); s.T /= pdfSpec; }   // DH-1884 — `pdfSpec` carries density / cosine density
         dir = illumiCosineHemisphereAxisSafe(N, bq);
         if (v == 0u) s.T *= pathPrimaryEON(u, s.prim, N, P, dir);
     } else {
@@ -1771,6 +1776,7 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
             if (wSum > 0.0 && wk > 0.0 && cosL > 1e-4 && area4 > 0.0)
                 pL = (wk / wSum) * (tcMin * tcMin) / (area4 * cosL);
             float pB = specV ? pdfSpec : max(dot(N, dir), 0.0) * (1.0 / M_PI_F);
+            if (!specV && v == 0u && pdfSpec > 0.0) pB *= pdfSpec;   // DH-1884 — an aimed first bounce
             if (s.st.on) { float pMix; pathStackEval(s.st, N, dir, s.pick, pMix); pB = pMix; }   // DH-1363 inc. 2b
             float misW = (pB * pB) / max(pB * pB + pL * pL, 1e-30);
             float tPane = 1.0 - saturate(al.apertureOpacity);
@@ -3813,8 +3819,9 @@ struct PathWF {
     packed_float3 N;       uint  seed;
     packed_float3 pick;    uint  leaf2;    // DH-2049 — a two-faced leaf pixel: this path walks point sampleIndex / 2 of its face
     packed_float3 dir;     uint  prim;     // DH-2076 — `pathPrimaryPack`
-    packed_float3 stWdA;   float pad2;
-    packed_float3 pendSun; float pad3;    // the opened vertex's sun NEE, × throughput, if its ray is unblocked
+    packed_float3 stWdA;   float noteBase;  // DH-1884 — light the path already had when its first bounce left…
+    packed_float3 pendSun; uint noteCell;   // …and that bounce's slot in the note, + 1 (0 = none).
+                                            // the opened vertex's sun NEE, × throughput, if its ray is unblocked
     packed_float3 pendLoc; float pad4;    // …and its picked local light's
     uint          rcSlot[4];
     packed_float3 rcT[kRCMaxVerts];
@@ -3994,6 +4001,9 @@ kernel void illumi_path_wf_shade(
     const device float*                    spotProfiles [[buffer(23)]],
     const device float*                    cloudShadow [[buffer(25)]],
     const device float4*                   layerInstances [[buffer(26)]],
+    constant PathGuideParams&              guideP      [[buffer(27)]],   // DH-1884
+    device atomic_float*                   guideRaw    [[buffer(28)]],
+    const device float*                    guideTable  [[buffer(29)]],
     uint tid [[thread_position_in_grid]])
 {
     if (u.abortRequested != 0u) return;
@@ -4042,13 +4052,27 @@ kernel void illumi_path_wf_shade(
     sunReq.on = false; locReq.on = false;
     float3 sunC = float3(0.0), locC = float3(0.0);
     bool cont = false;
+    const bool first = (flags & kWFFresh) != 0u;
+    const bool guided = guideP.mode != 0u && state[tid].leaf2 == 0u;
+    const uint guideSet = first && guided ? pathGuideSet(gid, s.N, guideP.tilesX) : 0u;
     if (open) cont = pathVertexOpen<true>(s, isect, accel, c, sampleIndex, gid, u, sec, skyEquirect, irrCube,
-                                          albedoAtlas, seed, sunReq, sunC, locReq, locC);
+                                          albedoAtlas, seed, sunReq, sunC, locReq, locC,
+                                          first && guided && guideP.mode == 2u ? guideTable + guideSet * kGuideSet : nullptr);
+    if (first) {   // DH-1884 — a fill frame remembers which cell its first bounce went through
+        state[tid].noteBase = pathLuma(s.L);
+        state[tid].noteCell = cont && guided && guideP.mode == 1u
+            ? guideSet * kGuideRaw + pathGuideCell(pathGuidePoint(s.N, s.dir)) + 1u : 0u;
+    }
     bool wantSun = sunReq.on && any(sunC > 0.0);
     bool wantLoc = locReq.on && any(locC > 0.0);
     bool alive = cont || wantSun || wantLoc;
     if (!alive) {
         float3 none;
+        uint note = state[tid].noteCell;
+        if (note != 0u) {
+            float l = max(pathLuma(s.L) - state[tid].noteBase, 0.0);
+            if (isfinite(l)) atomic_fetch_add_explicit(&guideRaw[note - 1u], l * l, memory_order_relaxed);
+        }
         wfPathL[pathId] = pathFinish(s, rcData, c, u, none);
         state[tid].flags = 0u;
     }

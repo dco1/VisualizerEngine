@@ -352,6 +352,11 @@ final class RTKnobs {
     /// the same as 8 and 16 for wall mottle against a 4000-path reference (Oak Credenza Hall 1.52 % at all
     /// three; Sunset Gallery within 0.06 points), and each build frame is a full-walk frame (~3.5 s at hero size).
     var rtPathRadianceCacheBuildFrames: Int = 4
+    /// Daydream DH-1884 — a still's first bounce is aimed by where the cache's build frames found light coming from
+    /// (IlluminatoramaPathGuide.h). Needs the cache and the wavefront lane. Off: byte-identical.
+    var rtPathGuide: Bool = false
+    /// The share of aimed bounces still drawn by plain cosine: bounds a ray's weight at 1 / this.
+    var rtPathGuideDefensive: Float = 0.4
     /// Paths per pixel on a build frame.
     var rtPathRadianceCacheBuildRays: Int = 1
     /// Daydream DH-1326 — a build frame walks only one 16×16 pixel tile in this many (1, 2, 4 or 8; a per-tile

@@ -32,6 +32,10 @@ extension IlluminatoramaRenderer {
         var state: MTLBuffer?, shadowRays: MTLBuffer?, vis: MTLBuffer?, contHit: MTLBuffer?
         var contQueue: MTLBuffer?, shadowQueue: MTLBuffer?, counters: MTLBuffer?, args: MTLBuffer?
         var pathL: MTLBuffer?, origins: MTLBuffer?
+        // DH-1884 — aimed bounces (IlluminatoramaPathGuide.h): the fill frames' notes, and what later frames draw from.
+        var guidePipeline: MTLComputePipelineState?
+        var guideRaw: MTLBuffer?, guideTable: MTLBuffer?
+        var guideNoted = false, guideReady = false
         var tilePaths = 0
     }
 
@@ -40,6 +44,7 @@ extension IlluminatoramaRenderer {
     /// the scene resources the path shading reads, at the lighting kernel's indices. Must run after the frame's
     /// `RTInstUniforms` are written.
     func encodeRTPathWavefront(_ cb: MTLCommandBuffer, tlas: MTLAccelerationStructure, giRays: Int, maxBounces: Int,
+                               cacheFilling: Bool, firstFill: Bool, cacheReading: Bool,
                                bindScene: (MTLComputeCommandEncoder) -> Void)
         -> (pathL: MTLBuffer, origins: MTLBuffer, reader: MTLComputePipelineState)? {
         guard rtPathWavefront, giRays > 0, maxBounces > 0 else { return nil }
@@ -96,6 +101,40 @@ extension IlluminatoramaRenderer {
         }
         r.tilePaths = tilePaths
 
+        var guide = (mode: UInt32(0), tilesX: UInt32((width + 31) / 32), defensive: max(0.05, min(1, rtPathGuideDefensive)), sets: UInt32(0))
+        guide.sets = guide.tilesX * UInt32((height + 31) / 32) * 6
+        if r.guideRaw == nil || (rtPathGuide && r.guideRaw!.length < Int(guide.sets) * 256) {
+            let n = rtPathGuide ? Int(guide.sets) : 1
+            r.guideRaw = device.makeBuffer(length: n * 256, options: .storageModePrivate)
+            r.guideTable = device.makeBuffer(length: n * 288, options: .storageModePrivate)
+            r.guideNoted = false; r.guideReady = false
+        }
+        guard let guideRaw = r.guideRaw, let guideTable = r.guideTable else { return nil }
+        if rtPathGuide, cacheFilling {
+            if firstFill || !r.guideNoted, let blit = cb.makeBlitCommandEncoder() {
+                blit.fill(buffer: guideRaw, range: 0..<guideRaw.length, value: 0)
+                blit.endEncoding()
+            }
+            r.guideNoted = true; r.guideReady = false
+            guide.mode = 1
+        } else if rtPathGuide, cacheReading, r.guideNoted {
+            if !r.guideReady {
+                if r.guidePipeline == nil { r.guidePipeline = cache.pipelineState(name: "illumi_path_guide_build", device: device) }
+                if let p = r.guidePipeline, let e = cb.makeComputeCommandEncoder() {
+                    e.label = "Illuminatorama.rt.pathGuide"
+                    e.setComputePipelineState(p)
+                    e.setBuffer(guideRaw, offset: 0, index: 0)
+                    e.setBuffer(guideTable, offset: 0, index: 1)
+                    e.setBytes(&guide, length: 16, index: 2)
+                    e.dispatchThreads(MTLSize(width: Int(guide.sets), height: 1, depth: 1),
+                                      threadsPerThreadgroup: MTLSize(width: min(64, p.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+                    e.endEncoding()
+                    r.guideReady = true
+                }
+            }
+            if r.guideReady { guide.mode = 2 }
+        }
+
         guard let enc = timedComputeEncoder(cb, "rtPathWavefront") else { return nil }
         enc.label = "Illuminatorama.rt.pathWavefront"
         bindScene(enc)
@@ -117,6 +156,9 @@ extension IlluminatoramaRenderer {
         var tg = UInt32(Self.pathWFTraceGroup)
         enc.setBytes(&tg, length: 4, index: 14)
         enc.setBuffer(origins, offset: 0, index: 30)
+        enc.setBytes(&guide, length: 16, index: 27)
+        enc.setBuffer(guideRaw, offset: 0, index: 28)
+        enc.setBuffer(guideTable, offset: 0, index: 29)
         rts.declareTraceResources(enc, curves: false)
 
         func linear(_ p: MTLComputePipelineState, _ n: Int) {

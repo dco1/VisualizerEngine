@@ -262,7 +262,9 @@ extension IlluminatoramaRenderer {
                 let objUV = rts.rtObjUVBuffer ?? instData
                 let areas = secondaryAreaLightCount + paneCount + emitterCount > 0 ? areaLightBuffer : instData
                 let rcK = rcOn ? rts.rcKeysBuffer : rts.rcDummyKeys, rcD = rcOn ? rts.rcDataBuffer : rts.rcDummyData
-                wavefront = encodeRTPathWavefront(cb, tlas: tlas, giRays: Int(u.giRays), maxBounces: Int(u.pathBounces)) { e in
+                wavefront = encodeRTPathWavefront(cb, tlas: tlas, giRays: Int(u.giRays), maxBounces: Int(u.pathBounces),
+                                                  cacheFilling: u.radCacheCell > 0, firstFill: rts.rcFramesSinceReset <= 1,
+                                                  cacheReading: u.radCacheCell < 0) { e in
                     e.setTexture(equirectSky ?? ibls.dummySkyTexture, index: 4)
                     e.setTexture(ibls.irradianceCube, index: 6)
                     e.setTexture(albedoAtlas.texture, index: 7)
