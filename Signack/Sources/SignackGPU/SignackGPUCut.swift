@@ -33,6 +33,9 @@ public final class SignackGPUCut: @unchecked Sendable {
     /// `SignackShadowViews.maxViews`): set by the host before `encode`, like `routing`. Empty = none
     /// (every view slot holds the whole-cut shadow record, exactly S2).
     public var shadowViews: [SignackFrustum] = []
+    /// DH-2174 — no shadow pass draws this cut this frame: clusters outside the picture, or hidden in it, are not copied out. The shadow
+    /// records then hold the camera's clusters alone, so set it only on a frame whose shadow maps are all kept or cannot see the cut.
+    public var cameraOnly = false
     /// DH-1466 — this frame's Hi-Z occlusion source (object → the pyramid's clip), or nil = no test.
     public var occlusion: SignackGPUOcclusion?
     /// S4 — route this instance's sub-pixel on-screen triangles to the software rasterizer's range
@@ -94,7 +97,7 @@ public final class SignackGPUCut: @unchecked Sendable {
     func bind(view: SignackView, pipelines: SignackGPUPipelines, encoder enc: MTLComputeCommandEncoder) {
         var u = SignackGPUCutUniforms(view: view, clusterCount: hierarchy.clusterCount,
                                       capacity: hierarchy.maxCutIndices)
-        u.listed = Self.writesListedClustersOnly ? 1 : 0
+        u.listed = (Self.writesListedClustersOnly ? 1 : 0) | (cameraOnly ? 2 : 0)
         // Routing needs a threadgroup per cluster with a thread per triangle (≤ 128).
         var route = SignackGPURouteUniforms(objectToClip: matrix_identity_float4x4, viewport: .zero, maxSpan: 0, vertexStride: 0)
         if let r = routing, r.maxArea > 0, pipelines.write.maxTotalThreadsPerThreadgroup >= 128 {

@@ -69,7 +69,8 @@ struct SignackGPUCutUniforms {
     uint   cull;            // 0 = no frustum test (every cut cluster is "on screen")
     uint   capacity;        // indices the output buffer holds
     float  softArea;        // S4: on-screen triangles projecting < this many px² go soft (0 = none)
-    uint   listed;          // DH-2102: the write pass is sent the clusters classify listed, not every cluster
+    uint   listed;          // bit 0, DH-2102: the write pass is sent the clusters classify listed, not every cluster; bit 1, DH-2174: no shadow
+                            // pass draws this cut this frame, so clusters only such a pass would draw are flagged but not copied
 };
 static_assert(sizeof(SignackGPUCutUniforms) == 144, "mirror of Swift SignackGPUCutUniforms");
 
@@ -186,7 +187,6 @@ kernel void signack_cut_classify(
     uchar f = 0;
     if (inCut) {
         f = 2;
-        chosen[atomic_fetch_add_explicit(&counters[6], 1u, memory_order_relaxed)] = i;
         if (U.cull != 0) {
             float r = c.bounds.w + U.boundsPad;
             for (uint p = 0; p < 6; ++p) {
@@ -199,6 +199,8 @@ kernel void signack_cut_classify(
             f = 3;
             atomic_fetch_add_explicit(&counters[5], 1u, memory_order_relaxed);
         }
+        if (f != 2 && (U.listed & 2u) != 0) { flags[i] = f; viewMask[i] = 0; return; }
+        chosen[atomic_fetch_add_explicit(&counters[6], 1u, memory_order_relaxed)] = i;
         if (f != 2) atomic_fetch_add_explicit(&counters[0], c.triangleCount * 3, memory_order_relaxed);
         if (V.count > 0) {
             atomic_fetch_add_explicit(&counters[4], c.triangleCount * 3, memory_order_relaxed);
@@ -278,9 +280,9 @@ kernel void signack_cut_write(
     uint tgSize                                [[threads_per_threadgroup]])
 {
     if (group >= U.clusterCount) return;
-    uint cid = U.listed != 0 ? chosen[group] : group;
+    uint cid = (U.listed & 1u) != 0 ? chosen[group] : group;
     uchar f = flags[cid];
-    if (f == 0) return;                          // uniform across the threadgroup
+    if (f == 0 || (f != 2 && (U.listed & 2u) != 0)) return;   // uniform across the threadgroup
     uint start = clusters[cid].indexStart;
     uint n = clusters[cid].triangleCount * 3;
     threadgroup uint base;

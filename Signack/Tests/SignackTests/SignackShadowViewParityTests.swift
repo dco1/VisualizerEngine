@@ -76,6 +76,43 @@ final class SignackShadowViewParityTests: XCTestCase {
         XCTAssertGreaterThan(fullViews, 5, "the views must exercise the fallback")
     }
 
+    /// DH-2174 — a cut no shadow pass draws copies out only what the camera draws: the same flags and the same camera record,
+    /// and nothing else, whether or not the write pass is dispatched over the listed clusters alone.
+    func testCameraOnlyCutDrawsTheCameraTheSame() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let pipelines = SignackGPUPipelines.shared(device: device) else { throw XCTSkip("no Metal") }
+        let (cm, atoms, cards) = SignackTestMeshes.cards(6000)
+        let h = SignackHierarchyBuilder().build(positions: cm.positions, indices: cm.indices, atoms: atoms,
+                                                simplifier: SignackCardSimplifier(cards: cards, seed: 7))
+        guard let gh = SignackGPUHierarchy(device: device, hierarchy: h),
+              let cut = SignackGPUCut(hierarchy: gh, device: device) else { return XCTFail("buffers") }
+        let listed = SignackGPUCut.writesListedClustersOnly
+        defer { SignackGPUCut.writesListedClustersOnly = listed }
+        let out = cut.outputIndices.contents().bindMemory(to: UInt32.self, capacity: gh.maxCutIndices)
+        func run(_ view: SignackView) -> (camera: [UInt32], shadow: Int, cut: [UInt32]) {
+            guard let cb = queue.makeCommandBuffer() else { XCTFail("command buffer"); return ([], 0, []) }
+            SignackGPUCutPass.encode([(cut, view)], pipelines: pipelines, commandBuffer: cb)
+            cb.commit(); cb.waitUntilCompleted()
+            let p = cut.lastPrimaryIndexCount, s = cut.lastShadowIndexCount
+            return (UnsafeBufferPointer(start: out + (s - p), count: p).sorted(), s, cut.readSelection().lodCut.sorted())
+        }
+        var saved = 0
+        for list in [true, false] {
+            SignackGPUCut.writesListedClustersOnly = list
+            for (vi, view) in SignackGPUParityTests.views(radius: h.bounds.w, center: h.bounds.center).enumerated() where vi % 3 == 0 {
+                cut.cameraOnly = false
+                let all = run(view)
+                cut.cameraOnly = true
+                let only = run(view)
+                XCTAssertEqual(all.camera, only.camera, "view \(vi): the camera's triangles")
+                XCTAssertEqual(all.cut, only.cut, "view \(vi): the chosen clusters")
+                XCTAssertEqual(only.shadow, only.camera.count, "view \(vi): something besides the camera's was copied")
+                saved += all.shadow - only.shadow
+            }
+        }
+        XCTAssertGreaterThan(saved, 0, "no view left any cluster out")
+    }
+
     /// Three sun-cascade-like ortho boxes (a growing slice of the object along a light direction)
     /// plus a spot-like perspective cone aimed past the object's edge.
     static func shadowViews(radius r: Float, center c: SIMD3<Float>, seed: Int) -> [SignackFrustum] {
