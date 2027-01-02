@@ -47,8 +47,8 @@ public struct IlluminatoramaFrame: Sendable {
 public extension IlluminatoramaRenderer {
 
     /// Blit `texture` (possibly private storage) into a shared copy and return its bytes.
-    /// nil for formats other than 8-bit RGBA/BGRA.
-    static func readFrame(_ texture: MTLTexture, queue: MTLCommandQueue) -> IlluminatoramaFrame? {
+    /// nil for formats other than 8-bit RGBA/BGRA. Off any actor: it waits for the GPU, so a live host reads back on a worker.
+    nonisolated static func readFrame(_ texture: MTLTexture, queue: MTLCommandQueue) -> IlluminatoramaFrame? {
         switch texture.pixelFormat {
         case .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb: break
         default: return nil

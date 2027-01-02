@@ -160,7 +160,10 @@ extension IlluminatoramaRenderer {
         let prev = raw.contents().bindMemory(to: IlluminatoramaInstance.self, capacity: raw.length / stride)
         let cur = currentInstanceBuffer.contents().bindMemory(to: IlluminatoramaInstance.self, capacity: keys.count)
         let dst = ring[lts.frameRingIndex].contents().bindMemory(to: IlluminatoramaInstance.self, capacity: keys.count)
-        for (slot, old) in from.enumerated() { dst[slot] = old.map { prev[$0] } ?? cur[slot] }
+        // A plain loop: a closure here is main-actor code, and checks which thread it is on for every slot.
+        for slot in 0..<from.count {
+            if let old = from[slot] { dst[slot] = prev[old] } else { dst[slot] = cur[slot] }
+        }
         gbs.prevAlignedActive = true
     }
 

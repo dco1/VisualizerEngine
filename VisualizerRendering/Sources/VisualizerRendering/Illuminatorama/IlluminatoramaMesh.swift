@@ -289,12 +289,16 @@ public final class IlluminatoramaMesh {
         if shadowPositions.made { return shadowPositions.buffer }
         shadowPositions.made = true
         guard cpuAuthoredVertices, vertexBuffer.storageMode == .shared, vertexCount > 0,
-              let buf = vertexBuffer.device.makeBuffer(length: vertexCount * 12, options: .storageModeShared) else { return nil }
-        let stride = MemoryLayout<IlluminatoramaVertex>.stride
-        let src = UnsafeRawPointer(vertexBuffer.contents()), dst = buf.contents()
-        for i in 0..<vertexCount { dst.advanced(by: i * 12).copyMemory(from: src.advanced(by: i * stride), byteCount: 12) }
-        buf.label = "Illuminatorama.shadowPositions"
+              let buf = Self.packedPositions(UnsafeRawPointer(vertexBuffer.contents()), vertexCount, device: vertexBuffer.device) else { return nil }
         shadowPositions.buffer = buf
+        return buf
+    }
+    /// The positions (a vertex's first 12 bytes) of `count` vertices at `src`, packed in a buffer of their own.
+    nonisolated static func packedPositions(_ src: UnsafeRawPointer, _ count: Int, device: MTLDevice) -> MTLBuffer? {
+        guard let buf = device.makeBuffer(length: count * 12, options: .storageModeShared) else { return nil }
+        let stride = MemoryLayout<IlluminatoramaVertex>.stride, dst = buf.contents().bindMemory(to: (UInt32, UInt32, UInt32).self, capacity: count)
+        for i in 0..<count { dst[i] = src.load(fromByteOffset: i * stride, as: (UInt32, UInt32, UInt32).self) }
+        buf.label = "Illuminatorama.shadowPositions"
         return buf
     }
     /// Cast from these positions wherever the packed copy is drawn, instead of the vertices' own (Daydream
@@ -371,6 +375,42 @@ public final class IlluminatoramaMesh {
         self.vertexCount = vertices.count
     }
 
+    /// A mesh's buffers, filled and bounded away from the main actor: copying a large mesh's vertices (a board's ground, a
+    /// terrain) costs milliseconds of a frame, and nothing about it needs the main thread. `init(_:)` then only wraps them.
+    public struct Upload: @unchecked Sendable {          // the buffers are written here and only read afterwards
+        public let vertexCount: Int, indexCount: Int
+        let vertexBuffer: MTLBuffer, indexBuffer: MTLBuffer
+        let cull: (bounds: (center: SIMD3<Float>, radius: Float), wind: (sway: Float, flutter: Float))?
+        /// The shadow passes' packed positions (`shadowPositionBuffer`): packing them on a new mesh's first frame held the main
+        /// thread for 13-40 ms when a board of hundreds went up.
+        let positions: MTLBuffer?
+
+        /// Nil for an empty mesh, or when the device refuses the memory.
+        public init?(device: MTLDevice, vertices: [IlluminatoramaVertex], indices: [UInt32]) {
+            let pool = IlluminatoramaMeshBufferPool.shared(for: device)
+            guard let vb = vertices.withUnsafeBytes({ raw in raw.baseAddress.flatMap { raw.isEmpty ? nil : pool.makeBuffer(bytes: $0, length: raw.count) } }),
+                  let ib = indices.withUnsafeBytes({ raw in raw.baseAddress.flatMap { raw.isEmpty ? nil : pool.makeBuffer(bytes: $0, length: raw.count) } }) else { return nil }
+            vb.label = "Illuminatorama.vertices"
+            ib.label = "Illuminatorama.indices"
+            vertexBuffer = vb; indexBuffer = ib
+            vertexCount = vertices.count; indexCount = indices.count
+            cull = IlluminatoramaMesh.cullBounds(of: vertices)
+            positions = vertices.withUnsafeBytes { raw in raw.baseAddress.flatMap { IlluminatoramaMesh.packedPositions($0, vertices.count, device: device) } }
+        }
+    }
+
+    /// The mesh `upload` holds; the same one `init(device:vertices:indices:)` makes of the same arrays.
+    public init(_ upload: Upload) {
+        cachedBoundingSphere = upload.cull?.bounds
+        cachedWindAttributeMax = upload.cull?.wind
+        vertexBuffer = upload.vertexBuffer
+        indexBuffer = upload.indexBuffer
+        indexCount = upload.indexCount
+        indexType = .uint32
+        vertexCount = upload.vertexCount
+        if let p = upload.positions { shadowPositions.made = true; shadowPositions.buffer = p }
+    }
+
     /// Phase 2.6 — variable-index-width init for meshes converted from
     /// `SCNGeometry`. The G-buffer pass already binds `indexType` per draw,
     /// so a 32-bit-index mesh works the same as a 16-bit-index mesh from
@@ -444,9 +484,12 @@ public final class IlluminatoramaMesh {
     /// visibility culling may trust the CPU-side bounds) is inherited from `source`, so a
     /// CPU-authored object stays culled. `indexCount` may be less than the buffer holds (a
     /// capacity buffer drawn through `indirectDrawBuffer`).
+    /// `bounds`: the sphere round the vertices THESE indices reach, for a part of a large mesh (a tile of terrain) to be culled
+    /// by; left nil it is found on first ask round every vertex in the buffer.
     public init(sharingVerticesOf source: IlluminatoramaMesh, indexBuffer: MTLBuffer,
                 indexCount: Int, indexType: MTLIndexType = .uint32,
-                label: String = "Illuminatorama.sharedVertexMesh") {
+                label: String = "Illuminatorama.sharedVertexMesh",
+                bounds: (center: SIMD3<Float>, radius: Float)? = nil) {
         precondition(indexCount > 0, "IlluminatoramaMesh sharing init given indexCount=0 (\(label))")
         indexBuffer.label = "\(label).indices"
         self.vertexBuffer = source.vertexBuffer
@@ -455,6 +498,10 @@ public final class IlluminatoramaMesh {
         self.indexType = indexType
         self.vertexCount = source.vertexCount
         self.cpuAuthoredVertices = source.cpuAuthoredVertices
+        if let bounds {
+            cachedBoundingSphere = bounds
+            cachedWindAttributeMax = source.windAttributeMax      // the whole's bound holds for a part, and is scanned once
+        }
         self.shadowPositions = source.shadowPositions
         self.vertexFacts = source.vertexFacts
     }

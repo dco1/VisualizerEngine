@@ -23,7 +23,7 @@ extension IlluminatoramaRenderer {
     /// cascade's vertex stage processing".
     public func sunCascadeCasterCensus(top: Int = 12) -> [(triangles: Int, groups: Int, casters: [SunCascadeCaster])] {
         var out: [(triangles: Int, groups: Int, casters: [SunCascadeCaster])] = []
-        for cascade in 0..<min(sunShadowCascadeCount, shd.cascadeVPs.count) {
+        for cascade in 0..<min(activeSunCascades, shd.cascadeVPs.count) {
             let clip = cullVolume(shd.cascadeVPs[cascade])
             var casters: [SunCascadeCaster] = []
             var total = 0

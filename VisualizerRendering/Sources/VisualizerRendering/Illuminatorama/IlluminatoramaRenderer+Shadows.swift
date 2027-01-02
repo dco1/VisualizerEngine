@@ -33,7 +33,7 @@ extension IlluminatoramaRenderer {
         // "lit", the same answer as past `shadowMaxDistance`). So they are cleared ONCE — when
         // the count drops or the map is replaced — and then skipped: a depth clear + store of
         // an empty slice still writes every tile of it.
-        let active = shadowsEnabled ? sunShadowCascadeCount : Self.cascadeCount
+        let active = shadowsEnabled ? activeSunCascades : Self.cascadeCount
         let inactiveKey = active < Self.cascadeCount ? ObjectIdentifier(shd.shadowMap) : nil
         let inactiveAlreadyClear = inactiveKey != nil && shd.inactiveCascadesClearedFor == inactiveKey
             && shd.inactiveCascadesClearedFrom <= active
@@ -64,6 +64,7 @@ extension IlluminatoramaRenderer {
         }
         for cascade in 0..<Self.cascadeCount {
             if cascade >= active && inactiveAlreadyClear { continue }
+            if cascade >= shd.shadowMap.arrayLength { continue }   // the one map of `sunShadowBox` has no others to clear
             // An inactive cascade is only ever cleared whole (never reused or drawn into).
             let plan = shadowsEnabled && cascade < active ? plans[cascade] : .full
             if case .reuse = plan {
@@ -157,7 +158,8 @@ extension IlluminatoramaRenderer {
         shd.cascadesFitted = true
         let near = max(camera.zNear, 0.05)
         let far = min(shadowMaxDistance, camera.zFar)
-        let count = sunShadowCascadeCount   // the active ones share the whole range
+        fitSunShadowBox()
+        let count = activeSunCascades   // the active ones share the whole range
         let lambda: Float = 0.5
 
         // PSSM split distances (in view-space positive distance) — log + uniform.
@@ -176,6 +178,8 @@ extension IlluminatoramaRenderer {
         for i in (count + 1)..<(Self.cascadeCount + 1) { splitsPos[i] = far }
         // Expose far-Z of each cascade to the lighting kernel.
         shd.cascadeSplitsView = SIMD4(splitsPos[1], splitsPos[2], splitsPos[3], 0)
+        // The box's one map is the whole answer: its split lies so far out that no pixel is in the band that fades into the next.
+        if shd.sunBoxBall != nil { shd.cascadeSplitsView = SIMD4(far * 4, far * 4, far * 4, 0) }
 
         let invView = camera.viewMatrix.inverse
 
@@ -233,6 +237,7 @@ extension IlluminatoramaRenderer {
             for i in 0..<8 {
                 radius = max(radius, simd_length(worldCorner(i) - center))
             }
+            if let ball = shd.sunBoxBall { center = ball.center; radius = ball.radius }
             // Round the radius up slightly so PCF taps near the sphere edge
             // still find geometry.
             radius = ceil(radius * 16) / 16
@@ -1028,6 +1033,8 @@ final class ShadowState {
     var spotShadowAtlasCapacity: Int = IlluminatoramaRenderer.spotShadowCapacityDefault
 
     var cascadeSplitsView: SIMD4<Float> = .zero
+    /// What this frame's one sun map covers, where `sunShadowBox` stands in for the cascades.
+    var sunBoxBall: (center: SIMD3<Float>, radius: Float)?
     /// The shadow map whose slices from `inactiveCascadesClearedFrom` up were last cleared
     /// as inactive (`sunShadowCascadeCount` < 3); nil while every cascade is drawn.
     var inactiveCascadesClearedFor: ObjectIdentifier?
@@ -1253,13 +1260,13 @@ extension IlluminatoramaRenderer {
     /// of precision for the comparison test; `.shaderRead` is required so the
     /// lighting kernel can sample it, and `.renderTarget` lets us write into
     /// each slice via a render pass.
-    static func makeShadowMap(device: MTLDevice, resolution: Int) throws -> MTLTexture {
+    static func makeShadowMap(device: MTLDevice, resolution: Int, slices: Int = cascadeCount) throws -> MTLTexture {
         let d = MTLTextureDescriptor()
         d.textureType = .type2DArray
         d.pixelFormat = .depth32Float
         d.width = resolution
         d.height = resolution
-        d.arrayLength = cascadeCount
+        d.arrayLength = slices
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .private
         guard let t = device.makeTexture(descriptor: d) else {

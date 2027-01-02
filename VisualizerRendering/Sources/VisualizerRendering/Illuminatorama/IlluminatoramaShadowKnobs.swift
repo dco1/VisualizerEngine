@@ -211,6 +211,9 @@ final class ShadowKnobs {
     /// frame. For a small, near-only subject (a product shot, a gallery card) 1 cascade with a
     /// short `shadowMaxDistance` covers it at a texel of ≈ 2 × range / resolution.
     var sunShadowCascadeCount: Int = 3
+    /// The box the whole world stands in; an orthographic view from above then draws one sun map (+SunShadowBox.swift).
+    var sunShadowBox: IlluminatoramaSunShadowBox?
+    var sunShadowBoxResolution: Int = 3072
     // ── Phase 4.10 — spot light shadow maps ──────────────────────────
     /// Toggle per-spot shadow casting. Off by default — scenes with
     /// dozens of spot lights (Eggs' rail spotlights) would otherwise pay

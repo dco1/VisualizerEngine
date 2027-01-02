@@ -33,7 +33,7 @@ extension IlluminatoramaRenderer {
         var out: [(view: IlluminatoramaShadowView, viewProjection: simd_float4x4)] = []
         if shadowsEnabled {
             let plans = sunCascadePlansAhead(), size = shd.shadowMap.map(\.width) ?? 0
-            for c in 0..<sunShadowCascadeCount {
+            for c in 0..<activeSunCascades {
                 if Self.keptShadowMapsNeedNoViews, plans?[c] == .reuse { continue }
                 if case .region(let r)? = plans?[c], size > 0 {
                     out.append((.cascade(c), Self.scissorFrustum(shd.cascadeVPs[c], r, size: size)))
