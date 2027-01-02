@@ -2555,6 +2555,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
 // One buffer: 64 B of counter, a `ReflPathHead` per pixel of the piece of the frame being lit, then the requests. A
 // pixel's requests are a list, so they are summed in the same order every time and a still repeats to the bit.
 constant uint kReflPathNone = 0xFFFFFFFFu;
+constant float kReflJointCos = 0.9925;    // 7 degrees: past the grain of wood, and where the filter keeps 2 % of a neighbour
 constant uint kReflPathsPerPixel = 8u;    // `IlluminatoramaRenderer.reflPathsPerPixel`
 struct ReflPathHead { uint head; packed_float3 k; };   // k: what the sum is scaled by (the surface's reflectance over its rays)
 struct ReflPathReq {
@@ -3289,6 +3290,9 @@ kernel void illumi_rt_lighting_tlas(
             rwBase = fBase * inv;
         }
         const uint lobes = pCoat > 0.0 ? 2u : 1u;
+        // DH-2187 — a joint between boards faces another way than they do, so no neighbour's rays may clean it
+        // (`illumi_spec_atrous`), and its lucky rays were white dots along a ceiling. It gets its own: more rays, the same mean.
+        if ((u.specDenoise & 4u) != 0u && hasNg && dot(Ng, bumpN) < kReflJointCos) rrays = max(rrays, kReflAdaptiveMaxRays);
         if (kRTReflPaths) rrays = min(rrays, kReflPathsPerPixel / lobes);   // DH-2183 — room for what it may write down
         uint baseHits = 0u;
         // DH-2083 — a silvered plate (raw roughness, before the 0.045 floor) is an exact mirror: no cone.

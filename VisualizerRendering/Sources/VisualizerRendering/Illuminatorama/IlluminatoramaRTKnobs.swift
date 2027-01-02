@@ -463,6 +463,8 @@ final class RTKnobs {
     /// Daydream DH-2072 — in a frozen-camera still with the specular chain on, a block whose reflection is noisier than this
     /// (per ray, relative to its brightness) traces up to 8 rays a frame. 0 = every pixel the same count (byte-identical).
     var rtReflNoiseTarget: Float = 0
+    /// Daydream DH-2187 — a varnished surface's joints trace up to eight reflection rays: the filter cannot clean them.
+    var rtReflJointRays = false
     /// With `rtReflNoiseTarget`: a traced reflection's four sky-only rays (`rtReflectionSkyOnMiss`) are spent only in blocks
     /// where a ray has met sky, or next to one. Same light; indoors most blocks have none. Off = everywhere.
     var rtReflSkyRaysWhereSeen = false
