@@ -465,6 +465,8 @@ final class RTKnobs {
     var rtReflNoiseTarget: Float = 0
     /// Daydream DH-2187 — a varnished surface's joints trace up to eight reflection rays: the filter cannot clean them.
     var rtReflJointRays = false
+    /// Daydream DH-2188 — a satin metal traces at least four reflection rays in a still: a thin part has few neighbours to share with.
+    var rtReflMetalRays = false
     /// With `rtReflNoiseTarget`: a traced reflection's four sky-only rays (`rtReflectionSkyOnMiss`) are spent only in blocks
     /// where a ray has met sky, or next to one. Same light; indoors most blocks have none. Off = everywhere.
     var rtReflSkyRaysWhereSeen = false

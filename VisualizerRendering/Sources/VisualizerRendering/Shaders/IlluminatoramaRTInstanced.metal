@@ -2555,6 +2555,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
 // One buffer: 64 B of counter, a `ReflPathHead` per pixel of the piece of the frame being lit, then the requests. A
 // pixel's requests are a list, so they are summed in the same order every time and a still repeats to the bit.
 constant uint kReflPathNone = 0xFFFFFFFFu;
+constant uint  kReflMetalRays = 4u;
 constant float kReflJointCos = 0.9925;    // 7 degrees: past the grain of wood, and where the filter keeps 2 % of a neighbour
 constant uint kReflPathsPerPixel = 8u;    // `IlluminatoramaRenderer.reflPathsPerPixel`
 struct ReflPathHead { uint head; packed_float3 k; };   // k: what the sum is scaled by (the surface's reflectance over its rays)
@@ -3290,9 +3291,17 @@ kernel void illumi_rt_lighting_tlas(
             rwBase = fBase * inv;
         }
         const uint lobes = pCoat > 0.0 ? 2u : 1u;
+        // The same count every frame, so these rays walk one stream together; the noise-dealt ones each need their own.
+        uint steadyRays = baseRays;
         // DH-2187 — a joint between boards faces another way than they do, so no neighbour's rays may clean it
         // (`illumi_spec_atrous`), and its lucky rays were white dots along a ceiling. It gets its own: more rays, the same mean.
-        if ((u.specDenoise & 4u) != 0u && hasNg && dot(Ng, bumpN) < kReflJointCos) rrays = max(rrays, kReflAdaptiveMaxRays);
+        // Under a varnish only: a glazed tile's rays each start a light path, and its joints cost a tiled bathroom 15 % for nothing seen.
+        if ((u.specDenoise & 4u) != 0u && hasNg && coatWRT < kReflThinCoat && dot(Ng, bumpN) < kReflJointCos) steadyRays = max(steadyRays, kReflAdaptiveMaxRays);
+        // DH-2188 — a satin metal is nothing but its reflection, and its parts are thin (a mirror's frame, a pull): few neighbours
+        // to share rays with, so each lucky one was a bright spot.
+        else if ((u.specDenoise & 8u) != 0u && metalness > 0.5 && roughness > 0.2) steadyRays = max(steadyRays, kReflMetalRays);
+        if (kRTReflPaths) steadyRays = min(steadyRays, max(baseRays, kReflPathsPerPixel / lobes));
+        rrays = max(rrays, steadyRays);
         if (kRTReflPaths) rrays = min(rrays, kReflPathsPerPixel / lobes);   // DH-2183 — room for what it may write down
         uint baseHits = 0u;
         // DH-2083 — a silvered plate (raw roughness, before the 0.045 floor) is an exact mirror: no cone.
@@ -3328,9 +3337,9 @@ kernel void illumi_rt_lighting_tlas(
             if (!mirrorPicture && secondaryConeVisible(rRough, kReflConeK)) {
                 // DH-0952 — the pixel's progressive Sobol stream
                 // An extra ray walks a stream of its own: the base one must stay contiguous from frame to frame.
-                const uint rayN = i / lobes, extra = rayN < baseRays ? 0u : rayN - baseRays + 1u;
+                const uint rayN = i / lobes, extra = rayN < steadyRays ? 0u : rayN - steadyRays + 1u;
                 float2 cq = (u.reflSampling & 1u) == 0u ? float2(0.0)
-                    : extra == 0u ? illumiSobolOwen2DShuffled(reflIndex * baseRays + rayN, reflSobolSeed)
+                    : extra == 0u ? illumiSobolOwen2DShuffled(reflIndex * steadyRays + rayN, reflSobolSeed)
                                   : illumiSobolOwen2DShuffled(reflIndex, reflSobolSeed ^ (extra * 0x9E3779B9u));
                 if ((u.reflSampling & 1u) == 0u) { cq.x = rnd(seed); cq.y = rnd(seed); }
                 if (reflGGX) {   // DH-2021
@@ -3591,7 +3600,7 @@ kernel void illumi_rt_lighting_tlas(
                 // pixel per frame and no filter after it: average `u.reflSharpGathers` of them (mirror pixels only).
                 const uint gatherStride = (u.radCacheCell < 0.0 && !lobeCoversCell && !pickCoat) ? max(1u, u.reflSharpGathers) : 1u;
                 const uint gathers = kRTReflPaths ? min(gatherStride, max(1u, kReflPathsPerPixel / (rrays * lobes))) : gatherStride;
-                const uint extraRay = i / lobes < baseRays ? 0u : i / lobes - baseRays + 1u;   // DH-2072 — its own stream here too
+                const uint extraRay = i / lobes < steadyRays ? 0u : i / lobes - steadyRays + 1u;   // DH-2072 — its own stream here too
                 cacheIrr = float3(0.0);
                 // DH-2166 — a thin sheet (leaf, petal, curtain) also passes on what falls on its FAR face; lit on the near one
                 // alone, a crown with the sun behind it mirrored half as bright as it is. The gathers take the two faces
@@ -3602,7 +3611,7 @@ kernel void illumi_rt_lighting_tlas(
                 for (uint g = 0u; g < gathers; ++g) {
                     const bool farG = sheetT > 0.0 && ((u.giProgressiveIndex + g + i / lobes + pcgHash(gid.x ^ gid.y * 0x9E3779B9u)) & 1u) != 0u;
                     const float3 Ng2 = farG ? -h.N : h.N;
-                    const uint pathIndex = (u.giProgressiveIndex * baseRays * lobes + (extraRay == 0u ? i : i % lobes)) * gatherStride + g;
+                    const uint pathIndex = (u.giProgressiveIndex * steadyRays * lobes + (extraRay == 0u ? i : i % lobes)) * gatherStride + g;
                     const uint2 pathGid = gid + uint2(7919u, 3571u) + extraRay * uint2(1013u, 6197u);
                     float3 Lp = float3(0.0);
                     if (kRTReflPaths) {

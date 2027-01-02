@@ -157,6 +157,8 @@ extension IlluminatoramaRenderer {
     public var rtReflSkyRaysWhereSeen: Bool { get { kRT.rtReflSkyRaysWhereSeen } set { kRT.rtReflSkyRaysWhereSeen = newValue } }
     /// Daydream DH-2187 — see `IlluminatoramaRTKnobs.rtReflJointRays`.
     public var rtReflJointRays: Bool { get { kRT.rtReflJointRays } set { kRT.rtReflJointRays = newValue } }
+    /// Daydream DH-2188 — see `IlluminatoramaRTKnobs.rtReflMetalRays`.
+    public var rtReflMetalRays: Bool { get { kRT.rtReflMetalRays } set { kRT.rtReflMetalRays = newValue } }
     /// Daydream DH-2072 — see `IlluminatoramaRTKnobs.rtReflNoiseTarget`.
     public var rtReflNoiseTarget: Float { get { kRT.rtReflNoiseTarget } set { kRT.rtReflNoiseTarget = max(0, newValue) } _modify { yield &kRT.rtReflNoiseTarget } }
     public var rtReflProgressiveCone: Bool { get { kRT.rtReflProgressiveCone } set { kRT.rtReflProgressiveCone = newValue } _modify { yield &kRT.rtReflProgressiveCone } }
