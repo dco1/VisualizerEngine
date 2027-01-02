@@ -916,10 +916,12 @@ static inline float pathPanesCrossed(constant RTInstUniforms& u, SecondaryScene 
 /// one ray is aimed there. Half vectors are drawn about straight up from a narrow and a wide lobe, weighted by both.
 /// Each lobe is at least `kLevelGlossMinAlpha` wide: the flat face stands for a surface with grain and bevels, and a
 /// ray's weight stays small.
+/// `side` 1 / 2: the same off an UPRIGHT face square to world x / z (cupboard fronts, walls) on its sunny side, which mirrors
+/// a low sun down onto the floor and the rugs.
 #define kLevelGlossMinAlpha 0.03
 #define kLevelGlossWideAlpha 0.25
 template <typename Isect>
-static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_structure accel, float3 P, float3 N, float3 Ld,
+static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_structure accel, float3 P, float3 N, float3 Ld, uint side,
                                    constant RTInstUniforms& u, SecondaryScene sec, SecondaryShadeParams sp,
                                    texture2d_array<float, access::sample> albedoAtlas,
                                    texture2d<half, access::sample> dfgLUT, thread uint& seed) {
@@ -927,11 +929,13 @@ static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_st
     const float a = rnd(seed) < 0.5 ? kLevelGlossMinAlpha : kLevelGlossWideAlpha;
     const float x = rnd(seed), phi = 2.0 * M_PI_F * rnd(seed);
     const float c2 = (1.0 - x) / (1.0 + (a * a - 1.0) * x), c = sqrt(c2), sn = sqrt(max(1.0 - c2, 0.0));
-    const float3 H = float3(sn * cos(phi), c, sn * sin(phi));
+    const float sgn = side == 0u || (side == 1u ? Ld.x : Ld.z) >= 0.0 ? 1.0 : -1.0, h1 = sn * cos(phi), h2 = sn * sin(phi);
+    const float3 H = side == 0u ? float3(h1, c, h2) : side == 1u ? float3(sgn * c, h1, h2) : float3(h1, h2, sgn * c);
+    const float3 A = side == 0u ? float3(0.0, 1.0, 0.0) : side == 1u ? float3(sgn, 0.0, 0.0) : float3(0.0, 0.0, sgn);
     const float LdH = dot(Ld, H);
-    const float3 w = Ld - 2.0 * LdH * H;                 // from here down to the level face
+    const float3 w = Ld - 2.0 * LdH * H;                 // from here to the face
     const float nw = dot(N, w);
-    if (LdH <= 1e-3 || w.y >= -1e-3 || nw <= 0.0) return float3(0.0);
+    if (LdH <= 1e-3 || dot(w, A) >= -1e-3 || nw <= 0.0) return float3(0.0);
     const float pdf = 0.5 * (pathGGXD(kLevelGlossMinAlpha, c) + pathGGXD(kLevelGlossWideAlpha, c)) * c / (4.0 * LdH);
     ray r; r.origin = P; r.direction = w; r.min_distance = max(u.rayTMin, 1e-3); r.max_distance = 60.0;
     isect.accept_any_intersection(false);
@@ -941,7 +945,7 @@ static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_st
     h.P = P + w * res.distance;
     h.N = hitWorldNormal(res.instance_id, res.primitive_id, sec.insts, sec.objNormal);
     if (dot(h.N, w) > 0.0) h.N = -h.N;
-    if (h.N.y < 0.98) return float3(0.0);
+    if (dot(h.N, A) < 0.98) return float3(0.0);
     h.bary = res.triangle_barycentric_coord;
     h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
     h.muO = saturate(-dot(h.N, w));
@@ -1507,7 +1511,7 @@ static inline float3 pathPrimaryEON(constant RTInstUniforms& u, uint packed, flo
 
 /// The sun off the FIRST level face a path meets is `levelGlossSun`'s, where that ray is cast: counted here too it came twice.
 static inline bool pathLevelSunCounted(uint v, float3 N, bool rcRead, constant RTInstUniforms& u) {
-    return v == 1u && N.y >= 0.98 && rcRead && (u.reflSampling & 16u) != 0u;
+    return v == 1u && max(N.y, max(abs(N.x), abs(N.z))) >= 0.98 && rcRead && (u.reflSampling & 16u) != 0u;
 }
 
 /// Daydream DH-2196 — the same for a MATTE vertex, whose total spreads its gloss evenly (`pathStackOverLambert`): the sun in that
@@ -3141,7 +3145,14 @@ kernel void illumi_rt_lighting_tlas(
         }
         // Daydream DH-2170 — the sun glancing off a varnished floor, a deck or a table top onto what stands beside it.
         if (u.pathBounces > 0u && u.radCacheCell <= 0.0 && (u.reflSampling & 16u) != 0u)
-            indirect = max(indirect + float(u.giRays) * levelGlossSun(isect, accel, Pofs, N, Ld, u, sec, secFull, albedoAtlas, dfgLUT, seed), 0.0);
+        {
+            float3 mirrored = levelGlossSun(isect, accel, Pofs, N, Ld, 0u, u, sec, secFull, albedoAtlas, dfgLUT, seed);
+            // One ray more for the upright faces: the side the sun meets more squarely is tried more often.
+            const float px = clamp(abs(Ld.x) / max(abs(Ld.x) + abs(Ld.z), 1e-4), 0.1, 0.9);
+            const bool onX = rnd(seed) < px;
+            mirrored += levelGlossSun(isect, accel, Pofs, N, Ld, onX ? 1u : 2u, u, sec, secFull, albedoAtlas, dfgLUT, seed) / (onX ? px : 1.0 - px);
+            indirect = max(indirect + float(u.giRays) * mirrored, 0.0);
+        }
         indirect = (indirect / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         if (kRTAOVEnabled) indirectEnv = (indirectEnv / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         cacheTerms += (cacheGI / float(u.giRays)) * albedo * u.giStrength;
