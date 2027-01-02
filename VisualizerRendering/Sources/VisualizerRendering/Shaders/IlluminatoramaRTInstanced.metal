@@ -1101,8 +1101,13 @@ static inline float3 pathLampSum(float3 P, float3 N, uint layerBits, SecondarySh
 /// 0.1× it, so nothing the lobe could see is ever left out) and the heavy tail is gone at the source.
 /// DH-1363 inc. 2b — the vertex's lobe STACK for its NEE: `WdA` the diffuse share × albedo, `lobe` the specular
 /// lobe, `lobeC` the coat (scale 0 when there is none), `on` false ⇒ the plain Lambert vertex.
-/// `split` (DH-1892, `pathSplitStack`) ⇒ the lobes alone toward a window, and toward the sun and the lamps `WdA` alone.
+/// `split` (DH-1892, `pathSplitStack`) ⇒ the lobes alone, toward every light.
 struct PathStack { bool on; float3 WdA; PathGlossyLobe lobe; PathGlossyLobe lobeC; bool split = false; };
+/// DH-1942 — how wide (alpha) a split vertex's lobe is at least, toward a lamp and toward the sun (roughness 0.5 and 0.7). A
+/// wide lobe still sends the light the right way and keeps its amount; a tighter one is a speck few paths find. Toward the sun
+/// at 0.25 a plain bathroom wall had 31 specks, at 0.49 none.
+#define kPathSplitLampMinAlpha 0.25
+#define kPathSplitSunMinAlpha 0.49
 
 /// DH-1879 step 2 — a NEE shadow ray the wavefront lane fires later, in a lean any-hit kernel, instead of
 /// inline (`Defer`). `on` false ⇒ no ray: the contribution needs no visibility test.
@@ -1112,9 +1117,9 @@ struct PathShadowReq { float3 o; float3 d; float tmin; float tmax; bool on; };
 /// The stack's BSDF toward a LAMP (as the sphere of its size, with the lamp roughness floor) over the Lambert
 /// term's own 1/π: `c_lambert × this` is the vertex's full NEE for that lamp.
 static inline float3 pathStackLamp(PathStack st, float3 wi, float rho, float minAlpha) {
-    if (st.split) return st.WdA;
     float p0, p1;
-    return st.WdA + M_PI_F * (pathGlossyEvalSource(st.lobe, wi, rho, minAlpha, p0)
+    if (st.split) minAlpha = max(minAlpha, kPathSplitLampMinAlpha);
+    return (st.split ? float3(0.0) : st.WdA) + M_PI_F * (pathGlossyEvalSource(st.lobe, wi, rho, minAlpha, p0)
                               + pathGlossyEvalSource(st.lobeC, wi, rho, minAlpha, p1));
 }
 /// The stack's BSDF toward a direction (an area emitter's point, a window, the sky) over 1/π, and its mixture
@@ -1494,9 +1499,9 @@ static inline bool pathLevelSunCounted(uint v, float3 N, bool rcRead, constant R
 /// Daydream DH-1892 — the vertex's NEE split by the pick, wherever a radiance cache is in use. A diffuse pick ends its path at
 /// the cache, BEFORE the vertex's own NEE, so a stack NEE left the glossy share of the sun and the lamps to be stored in the
 /// cell, one value for every direction. So a diffuse pick is a Lambert vertex (all a cell may hold), and a glossy pick carries
-/// the gloss over its chance `wG`: windows through its lobes, and the sun and the lamps SPREAD (`glossA`, the lobes' albedo, as
-/// a matte face returns it). Their mirror image in a polished face is a speck a path finds by luck and lands with a huge
-/// weight: white specks and three times the blotches on a bathroom wall. `pick.x < 0` marks the split in a packed path.
+/// the gloss over its chance `wG`, every light through its lobes, widened toward the sun and the lamps
+/// (`kPathSplitSunMinAlpha`): their sharp image in a polished face is a speck a path finds by luck and lands with a huge
+/// weight. Spread evenly instead, they lit the wrong surfaces. `pick.x < 0` marks the split in a packed path.
 static inline void pathSplitStack(bool specNext, float3 glossA, thread PathStack& st, thread float3& pick, thread float3& Tnee) {
     if (!st.on) return;
     float wG = pick.y + pick.z;
@@ -1603,10 +1608,11 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                     // the lamp roughness floor, power-heuristic against the continuation's chance of finding
                     // the cone (the mixture density, `sunHit` in the close half is the other half).
                     float ps, pc;
-                    float3 fS = pathGlossyEvalSource(s.st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, c.lampMinAlpha, ps)
-                              + pathGlossyEvalSource(s.st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, c.lampMinAlpha, pc);
+                    const float sunMinA = s.st.split ? max(c.lampMinAlpha, kPathSplitSunMinAlpha) : c.lampMinAlpha;
+                    float3 fS = pathGlossyEvalSource(s.st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, ps)
+                              + pathGlossyEvalSource(s.st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, pc);
                     float3 sunMatte = s.st.WdA;
-                    if (s.st.split) { fS = float3(0.0); if (pathLevelSunCounted(v, N, c.rcRead, u)) sunMatte = float3(0.0); }
+                    if (s.st.split) { sunMatte = float3(0.0); ps = pc = 0.0; if (pathLevelSunCounted(v, N, c.rcRead, u)) fS = float3(0.0); }
                     float rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;    // p_B / p_L
                     float nlS = saturate(dot(N, sr.direction));
                     add = u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
@@ -2160,10 +2166,11 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                         // the lamp roughness floor, power-heuristic against the continuation's chance of finding
                         // the cone (the mixture density, `sunHit` below is the other half).
                         float ps, pc;
-                        float3 fS = pathGlossyEvalSource(st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, lampMinAlpha, ps)
-                                  + pathGlossyEvalSource(st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, lampMinAlpha, pc);
+                        const float sunMinA = st.split ? max(lampMinAlpha, kPathSplitSunMinAlpha) : lampMinAlpha;
+                        float3 fS = pathGlossyEvalSource(st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, ps)
+                                  + pathGlossyEvalSource(st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, pc);
                         float3 sunMatte = st.WdA;
-                        if (st.split) { fS = float3(0.0); if (pathLevelSunCounted(v, N, rcRead, u)) sunMatte = float3(0.0); }
+                        if (st.split) { sunMatte = float3(0.0); ps = pc = 0.0; if (pathLevelSunCounted(v, N, rcRead, u)) fS = float3(0.0); }
                         float rB = (pick.y * ps + pick.z * pc) * sunOmega;    // p_B / p_L
                         float nlS = saturate(dot(N, sr.direction));
                         Lv += u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
