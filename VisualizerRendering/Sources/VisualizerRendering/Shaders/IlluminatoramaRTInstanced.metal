@@ -344,9 +344,9 @@ static inline float pathExactShadowing(PathGlossyLobe b, float3 wi) {
 /// sun's disc, × the sun's irradiance, unshadowed. A reflected surface was shaded matte, so a table never showed the sun
 /// glinting off the window frame it mirrors (0.41 of Cycles at that end). The lobes are the path vertices' own.
 /// `minAlpha` floors them (a mirror-like hit is a dot few rays find).
+/// `Ld` is the sun's middle with `rho` = half its softness, or one POINT of its disc with `rho` = 0.
 static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, constant RTInstUniforms& u, SecondaryScene sec,
-                                     texture2d<half, access::sample> dfgLUT, float minAlpha) {
-    const float3 Ld = normalize(u.sunDir);
+                                     texture2d<half, access::sample> dfgLUT, float minAlpha, float3 Ld, float rho) {
     const float nl = dot(h.N, Ld);
     const float2 mr = secondaryMaterial(h.instanceID, sec.insts);
     if (nl <= 0.0 || mr.x < 0.0 || all(u.sunColor <= 0.0) || thinSheetRatioFromLane(sec.insts[h.instanceID].nrm2.w) > 0.0)
@@ -356,7 +356,6 @@ static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, consta
     const MaterialLayers ml = illumiMaterialLayersAt(sec.layerInsts, h.instanceID, sec.layerCount);
     const float2 cc = secondaryCoat(h.instanceID, sec.insts);
     const float3 F0 = mix(cc.x > 0.0 ? illumiDielectricF0UnderCoat(ml, cc.x) : illumiDielectricF0(ml), saturate(A), mr.x);
-    const float rho = 0.5 * u.sunSoftnessRad;
     float3 under = float3(1.0), f = float3(0.0); float pdf;
     if (cc.x > 0.0) {
         const float rC = max(max(0.045, u.pathGlossyMinRoughness), cc.y);
@@ -370,6 +369,13 @@ static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, consta
     const PathGlossyLobe lb = pathGlossyLobe(h.N, wo, F0, rB, under, lutB);
     f += pathGlossyEvalSource(lb, Ld, rho, minAlpha, pdf) * pathExactShadowing(lb, Ld);
     return f * u.sunColor * nl;
+}
+
+/// Daydream DH-2198 — how many points of the sun a reflected glint's shadow is tested at. A varnish mirroring a polished
+/// floor mirroring the sun through gaps in a tree is bright and rarely lit: one ray each made a white dot of every find.
+static inline uint reflGlintShadowRays(float3 seen, float3 sun, uint rays) {
+    const float3 Y = float3(0.2126, 0.7152, 0.0722);
+    return rays == 0u ? 0u : max(rays, uint(clamp(dot(seen, Y) / max(0.02 * dot(sun, Y), 1e-6), 1.0, 8.0)));   // by its strength
 }
 
 /// Daydream DH-2055 — a MATTE path vertex that sends back as much light as the real surface does. Without glossy vertices
@@ -913,20 +919,25 @@ static inline float pathPanesCrossed(constant RTInstUniforms& u, SecondaryScene 
 /// Daydream DH-2170 — the sun's light off LEVEL glossy surfaces (floor, deck, table top, sill), at a matte point: its mean
 /// incoming radiance (cosine-weighted, over pi), as `illumiPathTraceIncoming` returns. A path finds a lacquer's narrow
 /// highlight by luck, so it was left out; but off a level face the sun is mirrored in ONE direction for the whole scene, so
-/// one ray is aimed there. Half vectors are drawn about straight up from a narrow and a wide lobe, weighted by both.
-/// Each lobe is at least `kLevelGlossMinAlpha` wide: the flat face stands for a surface with grain and bevels, and a
-/// ray's weight stays small.
+/// one ray is aimed there. Half vectors are drawn about straight up from three lobes (a varnish, a polish, a semi-gloss),
+/// weighted by all. One POINT of the sun's disc is drawn first and serves for the mirror direction, the highlight and the
+/// shadow ray (DH-2198): with the sun's middle for the first two and another point for the shadow, and a varnish held to
+/// 0.03 wide, a patch thrown across a room was smeared and up to 1.5x too strong.
 /// `side` 1 / 2: the same off an UPRIGHT face square to world x / z (cupboard fronts, walls) on its sunny side, which mirrors
 /// a low sun down onto the floor and the rugs.
-#define kLevelGlossMinAlpha 0.03
+#define kLevelGlossMinAlpha 0.006
+#define kLevelGlossMidAlpha 0.04
 #define kLevelGlossWideAlpha 0.25
 template <typename Isect>
-static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_structure accel, float3 P, float3 N, float3 Ld, uint side,
+static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_structure accel, float3 P, float3 N, float3 sunMid, uint side,
                                    constant RTInstUniforms& u, SecondaryScene sec, SecondaryShadeParams sp,
                                    texture2d_array<float, access::sample> albedoAtlas,
                                    texture2d<half, access::sample> dfgLUT, thread uint& seed) {
+    const float s1 = rnd(seed), s2 = rnd(seed);
+    const float3 Ld = coneSample(sunMid, u.sunSoftnessRad, s1, s2);
     if (Ld.y <= 0.02 || all(u.sunColor <= 0.0)) return float3(0.0);
-    const float a = rnd(seed) < 0.5 ? kLevelGlossMinAlpha : kLevelGlossWideAlpha;
+    const float pick = 3.0 * rnd(seed);
+    const float a = pick < 1.0 ? kLevelGlossMinAlpha : pick < 2.0 ? kLevelGlossMidAlpha : kLevelGlossWideAlpha;
     const float x = rnd(seed), phi = 2.0 * M_PI_F * rnd(seed);
     const float c2 = (1.0 - x) / (1.0 + (a * a - 1.0) * x), c = sqrt(c2), sn = sqrt(max(1.0 - c2, 0.0));
     const float sgn = side == 0u || (side == 1u ? Ld.x : Ld.z) >= 0.0 ? 1.0 : -1.0, h1 = sn * cos(phi), h2 = sn * sin(phi);
@@ -936,7 +947,8 @@ static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_st
     const float3 w = Ld - 2.0 * LdH * H;                 // from here to the face
     const float nw = dot(N, w);
     if (LdH <= 1e-3 || dot(w, A) >= -1e-3 || nw <= 0.0) return float3(0.0);
-    const float pdf = 0.5 * (pathGGXD(kLevelGlossMinAlpha, c) + pathGGXD(kLevelGlossWideAlpha, c)) * c / (4.0 * LdH);
+    const float pdf = (pathGGXD(kLevelGlossMinAlpha, c) + pathGGXD(kLevelGlossMidAlpha, c) + pathGGXD(kLevelGlossWideAlpha, c)) * c
+                    / (3.0 * 4.0 * LdH);
     ray r; r.origin = P; r.direction = w; r.min_distance = max(u.rayTMin, 1e-3); r.max_distance = 60.0;
     isect.accept_any_intersection(false);
     auto res = isect.intersect(r, accel, 0x01u);
@@ -949,7 +961,8 @@ static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_st
     h.bary = res.triangle_barycentric_coord;
     h.instanceID = res.instance_id; h.primitiveID = res.primitive_id;
     h.muO = saturate(-dot(h.N, w));
-    const float3 L = reflHitSunGloss(h, -w, secondaryAlbedo(h, sp, sec, albedoAtlas), u, sec, dfgLUT, kLevelGlossMinAlpha);
+    const float3 L = reflHitSunGloss(h, -w, secondaryAlbedo(h, sp, sec, albedoAtlas), u, sec, dfgLUT, kLevelGlossMinAlpha, Ld, 0.0);
+    sp.sunSoftnessRad = 0.0;                             // the shadow ray goes to the same point of the sun
     if (all(L <= 0.0)) return float3(0.0);
     return L * (nw / (M_PI_F * max(pdf, 1e-6))) * secondarySunVisibility(isect, accel, h.P, h.N, Ld, sp, seed)
          * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld)
@@ -3466,11 +3479,15 @@ kernel void illumi_rt_lighting_tlas(
                     m.muO = saturate(-dot(m.N, dir));
                     const float3 Am = saturate(secondaryAlbedo(m, secFull, sec, albedoAtlas));
                     if (mb == 0u && (u.reflSampling & 16u) != 0u) {
-                        const float3 glint = reflHitSunGloss(m, -dir, Am, u, sec, dfgLUT, rRough * rRough);
+                        const float3 glint = reflHitSunGloss(m, -dir, Am, u, sec, dfgLUT, rRough * rRough, Ld, 0.5 * u.sunSoftnessRad);
                         // Shade the cascades prove is skipped, as at the hit below.
                         if (any(glint > 0.0) && (reflSunDisc || illumiHitSunProven(isect, accel, sunCascades, cascadeCull, cascadeCullStats, m.P, m.N, Ld, secFull.occluderMask) == 0u))
-                            acc += rw * glint * secondarySunVisibility(isect, accel, m.P, m.N, Ld, secFull, seed)
+                        {
+                            SecondaryShadeParams pG = secFull;
+                            pG.shadowRays = reflGlintShadowRays(rw * glint, u.sunColor, pG.shadowRays);
+                            acc += rw * glint * secondarySunVisibility(isect, accel, m.P, m.N, Ld, pG, seed)
                                  * illumiCloudSunTransmittance(sec.cloudShadow, m.P, Ld);
+                        }
                     }
                     float3 out;
                     const float2 xm = float2(rnd(seed), rnd(seed));
@@ -3597,10 +3614,13 @@ kernel void illumi_rt_lighting_tlas(
                 // enough. The lamp floor (0.25) that stood here spread a painted fascia's glint 200 times too thin, and
                 // the lacquered table mirroring it lost its highlight.
                 const float aFloor = rRough * rRough;
-                const float3 glint = reflHitSunGloss(h, -dir, secondaryAlbedo(h, secFull, sec, albedoAtlas), u, sec, dfgLUT, aFloor);
-                if (any(glint > 0.0))
-                    acc += rw * glint * secondarySunVisibility(isect, accel, h.P, h.N, Ld, pHit, seed)
+                const float3 glint = reflHitSunGloss(h, -dir, secondaryAlbedo(h, secFull, sec, albedoAtlas), u, sec, dfgLUT, aFloor, Ld, 0.5 * u.sunSoftnessRad);
+                if (any(glint > 0.0)) {
+                    SecondaryShadeParams pG = pHit;
+                    pG.shadowRays = reflGlintShadowRays(rw * glint, u.sunColor, pG.shadowRays);
+                    acc += rw * glint * secondarySunVisibility(isect, accel, h.P, h.N, Ld, pG, seed)
                          * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld);
+                }
             }
             // The radiance cache already holds the light leaving this patch, averaged over many paths:
             // read it, putting the texture's own detail back over the cell's average. A fresh path per
