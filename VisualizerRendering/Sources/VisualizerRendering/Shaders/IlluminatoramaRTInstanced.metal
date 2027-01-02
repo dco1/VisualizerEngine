@@ -2821,6 +2821,10 @@ kernel void illumi_rt_lighting_tlas(
     sec.layerCount = layeredSpecRT ? u.layerInstanceCount : 0u;
     SecondaryShadeParams secFull   = fullRadianceParams(u);   // reflections + cache fallbacks
     SecondaryShadeParams secBounce = giBounceParams(u);       // GI bounces (no sky double-count)
+    // DH-2189 — a still averages many frames, so a sunlit surface seen in a polish is lit by the sun's whole disc, one ray as
+    // before: with a point sun, light through leaves fell as sharp little gaps. Nor may the cascades' centre-ray proof cut it short.
+    const bool reflSunDisc = (u.specDenoise & 16u) != 0u;
+    if (reflSunDisc) secFull.sunSoftnessRad = u.sunSoftnessRad;
     // Daydream DH-0952 INSTRUMENT — the pass's cost by ablation (`rtTLASAblationFlags`; never set by a host).
     const bool ablHitShade = (u.pathFlags & kRTAblateGIHitShade) != 0u;
     const bool ablReflShade = (u.pathFlags & kRTAblateReflHitShade) != 0u;
@@ -3400,7 +3404,7 @@ kernel void illumi_rt_lighting_tlas(
                     if (mb == 0u && (u.reflSampling & 16u) != 0u) {
                         const float3 glint = reflHitSunGloss(m, -dir, Am, u, sec, dfgLUT, rRough * rRough);
                         // Shade the cascades prove is skipped, as at the hit below.
-                        if (any(glint > 0.0) && illumiHitSunProven(isect, accel, sunCascades, cascadeCull, cascadeCullStats, m.P, m.N, Ld, secFull.occluderMask) == 0u)
+                        if (any(glint > 0.0) && (reflSunDisc || illumiHitSunProven(isect, accel, sunCascades, cascadeCull, cascadeCullStats, m.P, m.N, Ld, secFull.occluderMask) == 0u))
                             acc += rw * glint * secondarySunVisibility(isect, accel, m.P, m.N, Ld, secFull, seed)
                                  * illumiCloudSunTransmittance(sec.cloudShadow, m.P, Ld);
                     }
@@ -3514,7 +3518,7 @@ kernel void illumi_rt_lighting_tlas(
             surfStat(surfHitStats, u.surfStatsEnabled, 4u + cardState);
             float3 cacheTerm = float3(0.0);
             SecondaryShadeParams pHit = secFull;   // DH-1588 — the cascades may prove this hit's sun shadow
-            pHit.sunShadowProven = pHit.shadowRays == 0u ? 0u
+            pHit.sunShadowProven = pHit.shadowRays == 0u || reflSunDisc ? 0u
                 : illumiHitSunProven(isect, accel, sunCascades, cascadeCull, cascadeCullStats, h.P, h.N, Ld, pHit.occluderMask);
             // On the PATH lane a reflected surface is lit the way a directly seen one is, by the traced
             // light, not the fitted room fill. With the fill, a mirror showed the room far brighter than

@@ -104,6 +104,7 @@ extension IlluminatoramaRenderer {
         u.specDenoise = specDenoiseOn ? (rts.spec.mirrorPicture && taaStillAccumulation && rtPathTracedGI ? 3 : 1) : 0
         if specDenoiseOn, rtReflJointRays, taaStillAccumulation { u.specDenoise |= 4 }   // DH-2187
         if specDenoiseOn, rtReflMetalRays, taaStillAccumulation { u.specDenoise |= 8 }   // DH-2188
+        if specDenoiseOn, rtReflSunDisc, taaStillAccumulation { u.specDenoise |= 16 }   // DH-2189
         u.reflNoiseTarget = specDenoiseOn && rts.spec.noiseFrames > 0 && taaStillAccumulation ? rtReflNoiseTarget : 0   // DH-2072
         u.pathGlossyLampMinRoughness = pathOn ? max(0, rtPathGlossyLampMinRoughness) : 0
         // DH-1293 — the lamps' near-field levers (0 ⇒ the shipped point-source law).

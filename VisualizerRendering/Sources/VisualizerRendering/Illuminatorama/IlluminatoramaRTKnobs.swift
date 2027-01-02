@@ -467,6 +467,8 @@ final class RTKnobs {
     var rtReflJointRays = false
     /// Daydream DH-2188 — a satin metal traces at least four reflection rays in a still: a thin part has few neighbours to share with.
     var rtReflMetalRays = false
+    /// Daydream DH-2189 — in a still, what a reflection shows is lit by the sun's disc, not by a point.
+    var rtReflSunDisc = false
     /// With `rtReflNoiseTarget`: a traced reflection's four sky-only rays (`rtReflectionSkyOnMiss`) are spent only in blocks
     /// where a ray has met sky, or next to one. Same light; indoors most blocks have none. Off = everywhere.
     var rtReflSkyRaysWhereSeen = false
