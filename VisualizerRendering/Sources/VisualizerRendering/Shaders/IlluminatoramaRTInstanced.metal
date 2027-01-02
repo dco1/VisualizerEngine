@@ -1512,6 +1512,21 @@ static inline void pathSplitStack(bool specNext, float3 glossA, thread PathStack
     }
 }
 
+/// Daydream DH-2191 — the sun in a split vertex's gloss. The lobe is widened (`kPathSplitSunMinAlpha`) so its image is no speck;
+/// it must still send on what the true lobe does. Widening the distribution alone lost light: a low sun on varnish or polished
+/// stone came back at 0.5-0.8. So the wide lobe is a whole GGX of its own, scaled by the share of light from `wi` each reflects.
+static inline float3 pathGlossyWide(PathGlossyLobe b, float3 wi, float minAlpha, texture2d<half, access::sample> dfgLUT) {
+    float pdf;
+    if (b.alpha >= minAlpha) return pathGlossyEval(b, wi, pdf);
+    float nl = dot(b.N, wi);
+    if (nl <= 0.0) return float3(0.0);
+    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    PathGlossyLobe w = b;
+    w.roughness = sqrt(minAlpha); w.alpha = minAlpha; w.G1v = pathSmithG1(minAlpha, b.NdotV);
+    float2 was = float2(dfgLUT.sample(smp, float2(nl, b.roughness)).rg), now = float2(dfgLUT.sample(smp, float2(nl, w.roughness)).rg);
+    return pathGlossyEval(w, wi, pdf) * (b.F0 * was.x + was.y) / max(b.F0 * now.x + now.y, float3(1e-3));
+}
+
 struct PathState {
     uint   prim;        // DH-2076 — `pathPrimaryPack` of the surface the camera sees
     float3 L, T, P, N;
@@ -1566,6 +1581,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                                   thread uint& seed,
                                   thread PathShadowReq& sunReq, thread float3& sunC,
                                   thread PathShadowReq& locReq, thread float3& locC,
+                                  texture2d<half, access::sample> dfgLUT,
                                   const device float* guide = nullptr)   // DH-1884 — this pixel's aim, at the primary only
 {
     uint v = s.v;
@@ -1612,7 +1628,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                     float3 fS = pathGlossyEvalSource(s.st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, ps)
                               + pathGlossyEvalSource(s.st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, pc);
                     float3 sunMatte = s.st.WdA;
-                    if (s.st.split) { sunMatte = float3(0.0); ps = pc = 0.0; if (pathLevelSunCounted(v, N, c.rcRead, u)) fS = float3(0.0); }
+                    if (s.st.split) { sunMatte = float3(0.0); ps = pc = 0.0; fS = pathLevelSunCounted(v, N, c.rcRead, u) ? float3(0.0) : pathGlossyWide(s.st.lobe, sr.direction, sunMinA, dfgLUT) + pathGlossyWide(s.st.lobeC, sr.direction, sunMinA, dfgLUT); }
                     float rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;    // p_B / p_L
                     float nlS = saturate(dot(N, sr.direction));
                     add = u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
@@ -2170,7 +2186,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                         float3 fS = pathGlossyEvalSource(st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, ps)
                                   + pathGlossyEvalSource(st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, pc);
                         float3 sunMatte = st.WdA;
-                        if (st.split) { sunMatte = float3(0.0); ps = pc = 0.0; if (pathLevelSunCounted(v, N, rcRead, u)) fS = float3(0.0); }
+                        if (st.split) { sunMatte = float3(0.0); ps = pc = 0.0; fS = pathLevelSunCounted(v, N, rcRead, u) ? float3(0.0) : pathGlossyWide(st.lobe, sr.direction, sunMinA, dfgLUT) + pathGlossyWide(st.lobeC, sr.direction, sunMinA, dfgLUT); }
                         float rB = (pick.y * ps + pick.z * pc) * sunOmega;    // p_B / p_L
                         float nlS = saturate(dot(N, sr.direction));
                         Lv += u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
@@ -4207,7 +4223,7 @@ kernel void illumi_path_wf_shade(
     const bool guided = guideP.mode != 0u && state[tid].leaf2 == 0u;
     const uint guideSet = first && guided ? pathGuideSet(gid, s.N, guideP.tilesX) : 0u;
     if (open) cont = pathVertexOpen<true>(s, isect, accel, c, sampleIndex, gid, u, sec, skyEquirect, irrCube,
-                                          albedoAtlas, seed, sunReq, sunC, locReq, locC,
+                                          albedoAtlas, seed, sunReq, sunC, locReq, locC, dfgLUT,
                                           first && guided && guideP.mode == 2u ? guideTable + guideSet * kGuideSet : nullptr);
     if (first) {   // DH-1884 — a fill frame remembers which cell its first bounce went through
         state[tid].noteBase = pathLuma(s.L);
