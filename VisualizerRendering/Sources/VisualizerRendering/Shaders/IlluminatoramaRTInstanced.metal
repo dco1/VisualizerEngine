@@ -379,8 +379,9 @@ static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, consta
 /// `eon`), the glossy vertex's own layer weights, scattered evenly: right in amount, not in direction, and no new noise.
 #define kPathFlagMatteTotal (1u << 20)
 static inline float3 pathStackOverLambert(SecondaryHit h, float3 dir, float3 A, float3 eon, SecondaryScene sec,
-                                          texture2d<half, access::sample> dfgLUT) {
+                                          texture2d<half, access::sample> dfgLUT, thread float3& shine) {
     const float2 mr = secondaryMaterial(h.instanceID, sec.insts);
+    shine = float3(0.0);                            // how much of the sum is gloss (x A already in it)
     if (mr.x < 0.0) return eon;
     constexpr sampler ls(filter::linear, address::clamp_to_edge);
     const float NdotV = saturate(-dot(h.N, dir));
@@ -395,7 +396,9 @@ static inline float3 pathStackOverLambert(SecondaryHit h, float3 dir, float3 A, 
         under = (1.0 - Ec) * mix(float3(1.0), illumiCoatColor(ml), saturate(ccS));
     }
     const float3 diff = under * (1.0 - mr.x) * (1.0 - Es) * illumiCoatDarkening(ml, A, ccS) * eon * A;
-    return min(diff + under * Es + Ec, 1.0) / max(A, 1e-3);
+    const float3 total = min(diff + under * Es + Ec, 1.0);
+    shine = total - min(diff, 1.0);
+    return total / max(A, 1e-3);
 }
 
 /// DH-1308 INSTRUMENT: an independent estimator of the same vertex BSDF — no lobe pick, no VNDF: a cosine
@@ -1507,6 +1510,21 @@ static inline bool pathLevelSunCounted(uint v, float3 N, bool rcRead, constant R
     return v == 1u && N.y >= 0.98 && rcRead && (u.reflSampling & 16u) != 0u;
 }
 
+/// Daydream DH-2196 — the same for a MATTE vertex, whose total spreads its gloss evenly (`pathStackOverLambert`): the sun in that
+/// gloss, at the first level face a path meets, for the caller to take back out. Its own ray to the sun, because the vertex's
+/// light mostly comes from the cache, where the sun cannot be told apart.
+template <typename Isect>
+static inline float3 pathLevelShineSun(thread Isect& isect, instance_acceleration_structure accel, SecondaryHit h, float3 shine,
+                                       uint v, bool rcRead, constant RTInstUniforms& u, SecondaryScene sec,
+                                       SecondaryShadeParams sp, thread uint& seed) {
+    const float3 Ld = normalize(u.sunDir);
+    const float nl = dot(h.N, Ld);
+    if (!pathLevelSunCounted(v + 1u, h.N, rcRead, u) || Ld.y <= 0.02 || nl <= 0.0 || all(u.sunColor <= 0.0) || all(shine <= 0.0))
+        return float3(0.0);
+    return shine * u.sunColor * (nl / M_PI_F) * secondarySunVisibility(isect, accel, h.P, h.N, Ld, sp, seed)
+         * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld) * pathPanesCrossed(u, sec, h.P, Ld, INFINITY);
+}
+
 /// Daydream DH-1892 — the vertex's NEE split by the pick, wherever a radiance cache is in use. A diffuse pick ends its path at
 /// the cache, BEFORE the vertex's own NEE, so a stack NEE left the glossy share of the sun and the lamps to be stored in the
 /// cell, one value for every direction. So a diffuse pick is a Lambert vertex (all a cell may hold), and a glossy pick carries
@@ -1990,7 +2008,11 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
     if (!c.glossy && !thinT) {
         Alam = saturate(secondaryAlbedo(h, c.pFull, sec, albedoAtlas));
         if (c.diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
-        if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT);
+        if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) {
+            float3 shine;
+            eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT, shine);
+            s.L -= s.T * pathLevelShineSun(isect, accel, h, shine, v, c.rcRead, u, sec, c.pFull, seed);   // DH-2196
+        }
     }
     if (c.rcRead && !specNext && !metalCell && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * c.rcCell)) {
         uint sl = rcFind(rcKeys, rcKey(h.P, h.N, c.rcCell), false);
@@ -2509,7 +2531,11 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
         if (!glossy && !thinT) {
             Alam = saturate(secondaryAlbedo(h, pFull, sec, albedoAtlas));
             if (diffRoughOn) eonL = secondaryEONRatio(Alam, h.instanceID, h.muO, sec.insts);
-            if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT);
+            if (!thinV && (u.pathFlags & kPathFlagMatteTotal) != 0u) {
+                float3 shine;
+                eonL = pathStackOverLambert(h, dir, Alam, eonL, sec, dfgLUT, shine);
+                L -= T * pathLevelShineSun(isect, accel, h, shine, v, rcRead, u, sec, pFull, seed);   // DH-2196
+            }
         }
         if (rcRead && !specNext && !metalCell && !thinV && (v + 1u >= kRCMinVertex || res.distance > kRCFirstMinCells * rcCell)) {
             uint s = rcFind(rcKeys, rcKey(h.P, h.N, rcCell), false);
@@ -3115,7 +3141,7 @@ kernel void illumi_rt_lighting_tlas(
         }
         // Daydream DH-2170 — the sun glancing off a varnished floor, a deck or a table top onto what stands beside it.
         if (u.pathBounces > 0u && u.radCacheCell <= 0.0 && (u.reflSampling & 16u) != 0u)
-            indirect += float(u.giRays) * levelGlossSun(isect, accel, Pofs, N, Ld, u, sec, secFull, albedoAtlas, dfgLUT, seed);
+            indirect = max(indirect + float(u.giRays) * levelGlossSun(isect, accel, Pofs, N, Ld, u, sec, secFull, albedoAtlas, dfgLUT, seed), 0.0);
         indirect = (indirect / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         if (kRTAOVEnabled) indirectEnv = (indirectEnv / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
         cacheTerms += (cacheGI / float(u.giRays)) * albedo * u.giStrength;
