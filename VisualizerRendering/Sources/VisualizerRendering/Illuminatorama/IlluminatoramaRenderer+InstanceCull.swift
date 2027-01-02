@@ -25,18 +25,6 @@ extension IlluminatoramaRenderer {
         get { kGI.instanceCullingEnabled } set { kGI.instanceCullingEnabled = newValue }
     }
 
-    func fillInstanceCullSpheres(_ records: UnsafePointer<IlluminatoramaInstance>, _ group: MeshDrawGroup,
-                                 local: (center: SIMD3<Float>, radius: Float), wind: Float, mesh: IlluminatoramaMesh) {
-        for i in 0 ..< group.count {
-            let slot = group.start + i
-            guard slot < gbs.instanceCullSpheres.count else { return }
-            if let s = IlluminatoramaCullBounds.worldSphere(local: local, instance: records[slot], treeWindStrength: wind,
-                                                           windMax: { mesh.windAttributeMax }) {
-                gbs.instanceCullSpheres[slot] = SIMD4(s.center, s.radius)
-            }
-        }
-    }
-
     /// Runs (first instance within the group, count) of group `gi` the camera can see, or nil to draw
     /// the whole group as one call (culling off, too small, GPU-fed instances, or every instance in view).
     func visibleInstanceRuns(_ group: MeshDrawGroup, _ mesh: IlluminatoramaMesh,

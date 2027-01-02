@@ -35,14 +35,19 @@ struct GPUShadowRecord {
     uint   pad0, pad1, pad2;
 };
 
-/// One view (a cascade or a spot/area slice). 128 bytes — must match `IlluminatoramaGPUShadowView`.
+/// One view (a cascade or a spot/area slice). 256 bytes — must match `IlluminatoramaGPUShadowView`.
 struct GPUShadowView {
     float4 planes[6];                // world-space, xyz unit length; inside ⇔ dot(n, p) + w ≥ 0
     device const uchar* instances;   // this frame's instance ring
     device const uchar* lightVP;     // float4x4 the vertex stage reads at buffer(3)
     device const uchar* clock;       // float4 (time, wind, heading, sink) at buffer(4)
     uint   commandBase;              // first ICB slot of this view
-    uint   flags;                    // bit0 cull · bit1 sun cascade (honours the no-sun-shadow bit)
+    uint   flags;                    // bit0 cull · bit1 sun cascade (honours the no-sun-shadow bit) · bit2 reach
+    float4 reach[6];                 // the camera's sides and the map's band of depth, moved out by the filter's width (IlluminatoramaSunReach)
+    float4 sun;                      // xyz toward the sun, w = the height every shadow has landed by
+    device const float4* spheres;    // each instance slot's world sphere; w < 0 = unknown, always drawn
+    uint   instanceStride;
+    uint   pad0;
 };
 
 struct GPUShadowICB {
@@ -56,6 +61,17 @@ static bool gpuShadowOutside(float4 p, float3 lo, float3 hi) {
     // outside is reset (the CPU test runs in doubles).
     float mag = dot(abs(p.xyz), abs(v)) + abs(p.w);
     return d < -(1e-3f + 1e-5f * mag);
+}
+
+/// Can this caster, or the shadow it throws down to the floor, come into the picture? The CPU twin is `IlluminatoramaSunReach.reaches`.
+static bool gpuShadowReaches(device const GPUShadowView& v, float4 s) {
+    if (s.w < 0) return true;
+    float3 end = s.xyz - v.sun.xyz * max(0.0f, (s.y + s.w - v.sun.w) / v.sun.y);
+    for (uint i = 0; i < 6; ++i) {
+        float4 p = v.reach[i];
+        if (max(dot(p.xyz, s.xyz), dot(p.xyz, end)) + p.w + s.w < 0) return false;
+    }
+    return true;
 }
 
 kernel void illumi_gpu_shadow_draws(
@@ -83,21 +99,30 @@ kernel void illumi_gpu_shadow_draws(
                 float3 lo = r.lo.xyz, hi = r.hi.xyz;
                 for (uint i = 0; i < 6 && !out; ++i) out = gpuShadowOutside(v.planes[i], lo, hi);
             }
+            // The run from the first instance that can throw a shadow into the picture to the last: no instance is moved, so
+            // the draw keeps its order and its records. Both ends are usually found at once (a group is one patch of the world).
+            uint first = 0, end = r.instanceCount;
+            if (!out && (v.flags & 4u) != 0) {
+                device const float4* spheres = v.spheres + r.instanceOffset / v.instanceStride;
+                while (first < end && !gpuShadowReaches(v, spheres[first])) ++first;
+                while (end > first && !gpuShadowReaches(v, spheres[end - 1])) --end;
+                out = first == end;
+            }
             if (out) {
                 cmd.reset();
                 culled = 1; culledTris = r.triangles;
             } else {
-                drawn = 1;
+                drawn = 1; culledTris = (r.instanceCount - (end - first)) * (r.indexCount / 3);
                 cmd.set_vertex_buffer(r.vertices, 0);
-                cmd.set_vertex_buffer(v.instances + r.instanceOffset, 2);
+                cmd.set_vertex_buffer(v.instances + r.instanceOffset + first * v.instanceStride, 2);
                 cmd.set_vertex_buffer(v.lightVP, 3);
                 cmd.set_vertex_buffer(v.clock, 4);
                 if ((r.flags & 1u) != 0) {
                     cmd.draw_indexed_primitives(primitive_type::triangle, r.indexCount,
-                                                (device const uint*)r.indices, r.instanceCount, 0, 0);
+                                                (device const uint*)r.indices, end - first, 0, 0);
                 } else {
                     cmd.draw_indexed_primitives(primitive_type::triangle, r.indexCount,
-                                                (device const ushort*)r.indices, r.instanceCount, 0, 0);
+                                                (device const ushort*)r.indices, end - first, 0, 0);
                 }
             }
         }

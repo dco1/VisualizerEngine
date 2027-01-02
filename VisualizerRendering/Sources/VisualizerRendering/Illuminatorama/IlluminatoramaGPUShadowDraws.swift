@@ -31,7 +31,7 @@ struct IlluminatoramaGPUShadowRecord {
     static let uint32Indices: UInt32 = 1, bounded: UInt32 = 2, noSunShadow: UInt32 = 4
 }
 
-/// One view — 128 bytes, must match `GPUShadowView` in IlluminatoramaGPUDraws.metal.
+/// One view — 256 bytes, must match `GPUShadowView` in IlluminatoramaGPUDraws.metal.
 struct IlluminatoramaGPUShadowView {
     var planes: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
         = (.zero, .zero, .zero, .zero, .zero, .zero)
@@ -41,7 +41,14 @@ struct IlluminatoramaGPUShadowView {
     var commandBase: UInt32 = 0
     var flags: UInt32 = 0
 
-    static let cull: UInt32 = 1, sun: UInt32 = 2
+    var reach: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+        = (.zero, .zero, .zero, .zero, .zero, .zero)
+    var toSun = SIMD4<Float>.zero
+    var spheres: UInt64 = 0
+    var instanceStride = UInt32(MemoryLayout<IlluminatoramaInstance>.stride)
+    var pad0: UInt32 = 0
+
+    static let cull: UInt32 = 1, sun: UInt32 = 2, reachOnly: UInt32 = 4
 
     /// The clip volume of `m` as six world-space planes with unit normals (Metal clip space, the same
     /// six `IlluminatoramaClipVolume` tests), so the kernel's float epsilon is in metres. A
@@ -67,6 +74,8 @@ struct GPUShadowViewSpec {
     var cullVP: simd_float4x4?
     /// A sun cascade: honours `directionalShadowExcludedKinds`.
     var sun: Bool
+    /// Draw only what can throw a shadow into the picture (where the host gives a `sunShadowBox`); nil = everything in the view.
+    var reach: IlluminatoramaSunReach? = nil
 }
 
 /// Everything the classification of a group reads, so a table is rebuilt exactly when it could differ.
@@ -139,6 +148,8 @@ final class GPUShadowFrameSlot {
     var icbCapacity = 0
     var container: MTLBuffer?
     var views: MTLBuffer?
+    /// Each instance slot's world sphere, for a view that tests its casters one by one (`IlluminatoramaSunReach`).
+    var spheres: MTLBuffer?
     var stats: MTLBuffer?
     var countsBytes = SIMD2<UInt32>(0, 0)
     /// Held until `cb` completes: the table (meshes) and the instance ring the commands point into.

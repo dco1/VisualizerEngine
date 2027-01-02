@@ -43,16 +43,21 @@ extension IlluminatoramaRenderer {
     }
 
     /// One group's cull bound (DH-0534): the union of each record's `IlluminatoramaCullBounds.worldSphere`, or
-    /// `.unbounded` when one cannot be bounded. Reads the records in place.
+    /// `.unbounded` when one cannot be bounded. Reads the records in place. `spheres`: where each record's own sphere goes
+    /// (w < 0, as it was, in a group that cannot be bounded).
     static func groupCullBounds(_ records: UnsafePointer<IlluminatoramaInstance>, count: Int,
                                 local: (center: SIMD3<Float>, radius: Float), treeWindStrength: Float,
-                                mesh: IlluminatoramaMesh) -> IlluminatoramaCullBounds {
+                                mesh: IlluminatoramaMesh, spheres: UnsafeMutablePointer<SIMD4<Float>>? = nil) -> IlluminatoramaCullBounds {
         var bounds = IlluminatoramaCullBounds.empty
         for i in 0..<count {
             guard let sphere = IlluminatoramaCullBounds.worldSphere(
                 local: local, instance: records[i], treeWindStrength: treeWindStrength,
-                windMax: { mesh.windAttributeMax }) else { return .unbounded }
+                windMax: { mesh.windAttributeMax }) else {
+                spheres?.update(repeating: SIMD4(0, 0, 0, -1), count: i)
+                return .unbounded
+            }
             bounds.formUnion(center: sphere.center, radius: sphere.radius)
+            spheres?[i] = SIMD4(sphere.center, sphere.radius)
         }
         return bounds
     }

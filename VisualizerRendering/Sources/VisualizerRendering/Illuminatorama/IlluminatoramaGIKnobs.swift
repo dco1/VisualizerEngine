@@ -98,6 +98,8 @@ final class GIKnobs {
     /// Fewer is a cheaper, noisier estimate that TAA / the AO temporal pass average over frames.
     var ssaoSlices: Int = 6
     var ssaoSteps: Int = 4
+    /// A march at its shortest (`IlluminatoramaRenderer.ssaoMarchIsShortest`) takes two steps a side, whatever `ssaoSteps` asks.
+    var ssaoShortMarchEnabled: Bool = true
     /// Screen-space reflection intensity (0 = disabled).
     var ssrIntensity: Float = 0.7
     /// Max view-space ray length for SSR marches, in metres.

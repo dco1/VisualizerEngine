@@ -145,6 +145,7 @@ extension IlluminatoramaRenderer {
             to: IlluminatoramaInstance.SuperquadricParam.self, capacity: instances.count
         )
         let none = IlluminatoramaInstance.SuperquadricParam(invModel: matrix_identity_float4x4, shape: .zero)
+        let hasImpostors = !gbs.impostorMeshKinds.isEmpty      // only their draws read a shape record
         instances.withUnsafeBufferPointer { src in
             layout.order.withUnsafeBufferPointer { order in
                 // Each record read in place (`ref` was a whole `InstanceRef` copy a draw: its mesh kind retained and
@@ -158,7 +159,7 @@ extension IlluminatoramaRenderer {
                         sqDst[dstIdx] = IlluminatoramaInstance.SuperquadricParam(
                             invModel: simd_inverse(ref.pointee.data.modelMatrix),
                             shape: SIMD4(s.x, s.y, isEllipsoid ? 1 : 0, 0))
-                    } else {
+                    } else if hasImpostors {
                         sqDst[dstIdx] = none
                     }
                 }
@@ -181,7 +182,9 @@ extension IlluminatoramaRenderer {
         gbs.cullBoundsKey = key
         gbs.meshGroupCullBounds.removeAll(keepingCapacity: true)
         let total = gbs.meshGroups.last.map { $0.start + $0.count } ?? 0
-        gbs.instanceCullSpheres = Array(repeating: SIMD4(0, 0, 0, -1), count: total)
+        if gbs.instanceCullSpheres.count == total {
+            gbs.instanceCullSpheres.withUnsafeMutableBufferPointer { $0.update(repeating: SIMD4(0, 0, 0, -1)) }
+        } else { gbs.instanceCullSpheres = Array(repeating: SIMD4(0, 0, 0, -1), count: total) }
         guard total > 0 else { return }
         // The repacked kinds are a handful (the GPU-deformed meshes): probed by each group's kind hash, kept from the
         // grouping, not by hashing every group's kind string into a set every frame.
@@ -199,12 +202,12 @@ extension IlluminatoramaRenderer {
                 gbs.meshGroupCullBounds.append(.unbounded)
                 continue
             }
-            let bounds = Self.groupCullBounds(inst + group.start, count: group.count, local: local,
-                                              treeWindStrength: wind, mesh: mesh)
-            gbs.meshGroupCullBounds.append(bounds)
-            if bounds.isBounded, group.count >= Self.instanceCullMinCount {   // per-instance cull (+InstanceCull)
-                fillInstanceCullSpheres(inst, group, local: local, wind: wind, mesh: mesh)
+            // Each draw's own sphere too: the per-instance cull (+InstanceCull, +SunReach).
+            let bounds = gbs.instanceCullSpheres.withUnsafeMutableBufferPointer {
+                Self.groupCullBounds(inst + group.start, count: group.count, local: local,
+                                     treeWindStrength: wind, mesh: mesh, spheres: $0.baseAddress.map { $0 + group.start })
             }
+            gbs.meshGroupCullBounds.append(bounds)
         }
     }
 

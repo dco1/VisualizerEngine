@@ -55,6 +55,7 @@ extension IlluminatoramaRenderer {
         base.storeBytes(of: SIMD4<Float>(time, treeWindStrength, treeWindHeading, fieldSinkProgress),
                         toByteOffset: clockOff, as: SIMD4<Float>.self)
         let ring = currentInstanceBuffer
+        let spheres = specs.contains { $0.reach != nil } ? uploadInstanceSpheres(slot) : nil
         for (i, s) in specs.enumerated() {
             base.storeBytes(of: s.vp, toByteOffset: matBase + i * MemoryLayout<simd_float4x4>.stride, as: simd_float4x4.self)
             var v = IlluminatoramaGPUShadowView()
@@ -64,6 +65,13 @@ extension IlluminatoramaRenderer {
                 v.flags |= IlluminatoramaGPUShadowView.cull
             }
             if s.sun { v.flags |= IlluminatoramaGPUShadowView.sun }
+            if let reach = s.reach, let spheres {
+                v.flags |= IlluminatoramaGPUShadowView.reachOnly
+                let p = reach.planes
+                v.reach = (p[0], p[1], p[2], p[3], p[4], p[5])
+                v.toSun = SIMD4(reach.toSun, reach.floor)
+                v.spheres = spheres.gpuAddress
+            }
             v.instances = ring.gpuAddress
             v.lightVP = views.gpuAddress + UInt64(matBase + i * MemoryLayout<simd_float4x4>.stride)
             v.clock = views.gpuAddress + UInt64(clockOff)
@@ -83,6 +91,7 @@ extension IlluminatoramaRenderer {
         var counts = slot.countsBytes
         enc.setBytes(&counts, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 4)
         enc.useResource(icb, usage: .write)
+        if let spheres { enc.useResource(spheres, usage: .read) }
         let w = cull.threadExecutionWidth
         enc.dispatchThreads(MTLSize(width: table.count, height: specs.count, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: w, height: 1, depth: 1))
@@ -306,7 +315,7 @@ extension IlluminatoramaRenderer {
         if let p = gds.cullPipeline { return p }
         guard !gds.unavailable, let library = engine.library else { return nil }
         precondition(MemoryLayout<IlluminatoramaGPUShadowRecord>.stride == 80
-                     && MemoryLayout<IlluminatoramaGPUShadowView>.stride == 128,
+                     && MemoryLayout<IlluminatoramaGPUShadowView>.stride == 256,
                      "GPU shadow record/view layout drifted from IlluminatoramaGPUDraws.metal")
         do {
             guard let fn = library.makeFunction(name: "illumi_gpu_shadow_draws") else {

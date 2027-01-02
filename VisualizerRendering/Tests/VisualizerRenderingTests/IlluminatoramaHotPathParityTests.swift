@@ -199,6 +199,7 @@ final class IlluminatoramaHotPathParityTests: XCTestCase {
         for frame in 0..<3 {
             let l = list(&g, count: 300 + frame * 7)
             r.instances = l
+            if frame == 2 { r.gbs.impostorMeshKinds = [Self.kinds[0]] }        // without one, nothing reads a draw's shape record
             _ = r.render(blocking: true)
             let order = r.gbs.instanceLayout.order
             let cur = r.currentInstanceBuffer.contents().bindMemory(to: IlluminatoramaInstance.self, capacity: l.count)
@@ -210,7 +211,7 @@ final class IlluminatoramaHotPathParityTests: XCTestCase {
                     let e: Float = (abs(s.x - 1) < 1e-3 && abs(s.y - 1) < 1e-3) ? 1 : 0
                     XCTAssertEqual(sq[slot].invModel, simd_inverse(l[src].data.modelMatrix))
                     XCTAssertEqual(sq[slot].shape, SIMD4(s.x, s.y, e, 0))
-                } else {
+                } else if frame == 2 {
                     XCTAssertEqual(sq[slot].invModel, matrix_identity_float4x4)
                     XCTAssertEqual(sq[slot].shape, .zero)
                 }
@@ -227,6 +228,11 @@ final class IlluminatoramaHotPathParityTests: XCTestCase {
                     b.formUnion(center: s.center, radius: s.radius)
                 }
                 XCTAssertEqual(r.gbs.meshGroupCullBounds[gi], bounded ? b : .unbounded, "group \(gi)")
+                for i in group.start ..< group.start + group.count {
+                    let s = bounded ? IlluminatoramaCullBounds.worldSphere(local: local, instance: cur[i], treeWindStrength: r.treeWindStrength,
+                                                                           windMax: { mesh.windAttributeMax }) : nil
+                    XCTAssertEqual(r.gbs.instanceCullSpheres[i], s.map { SIMD4($0.center, $0.radius) } ?? SIMD4(0, 0, 0, -1), "draw \(i)")
+                }
             }
         }
     }

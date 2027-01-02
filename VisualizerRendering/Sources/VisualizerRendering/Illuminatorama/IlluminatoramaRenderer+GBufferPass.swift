@@ -233,7 +233,10 @@ extension IlluminatoramaRenderer {
         // is tested only against the depth already written when it is drawn (the tile's hidden-surface removal
         // cannot defer it), so drawn before the house and the ground it shaded everything they later covered.
         let phases = Self.punchThroughDrawsLast ? 3 : 1
+        var laterPhases = (leaves: false, cards: false)      // seen by the solid walk: a scene with neither is walked once
         for phase in 0..<phases {
+        if phase == 1, !laterPhases.leaves { continue }      // (the prepass draws the same leaves)
+        if phase == 2, !laterPhases.cards { continue }
         if phase == 1 || phases == 1 { encodeLeafPrepass() }
         for (gi, group) in gbs.meshGroups.enumerated() {
             if !deferred.isEmpty, deferred.contains(gi) { continue }   // the visibility buffer draws it (culled above)
@@ -245,6 +248,7 @@ extension IlluminatoramaRenderer {
             guard let mesh = groupMesh(gi, group) else { continue }
             if phases > 1 {
                 let p = mesh.octahedralImpostor != nil ? 2 : (mesh.leafCutout && leafCutoutEnabled ? 1 : 0)
+                if phase == 0, p != 0 { if p == 1 { laterPhases.leaves = true } else { laterPhases.cards = true } }
                 if p != phase { continue }
             }
             if shouldCull(gi, group, mesh, cullClip, drawn: \.gbufferDrawn, culled: \.gbufferCulled) { continue }

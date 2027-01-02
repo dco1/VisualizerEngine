@@ -57,7 +57,8 @@ extension IlluminatoramaRenderer {
                 let vp = shd.cascadeVPs[cascade], rects = plans[cascade].rects
                 gpuView[cascade] = specs.count
                 for cullVP in rects.isEmpty ? [vp] : rects.map({ Self.scissorFrustum(vp, $0, size: shd.shadowMap.width) }) {
-                    specs.append(GPUShadowViewSpec(vp: vp, cullVP: visibilityCullingEnabled ? cullVP : nil, sun: true))
+                    specs.append(GPUShadowViewSpec(vp: vp, cullVP: visibilityCullingEnabled ? cullVP : nil, sun: true,
+                                                   reach: visibilityCullingEnabled && cascade < shd.sunReach.count ? shd.sunReach[cascade] : nil))
                 }
             }
             gpuBatch = encodeGPUShadowViews(cb, specs, spot: false)
@@ -388,6 +389,7 @@ extension IlluminatoramaRenderer {
             shd.cascadeRoom[c] = nil
         }
         shd.cascadeEarly = spreads ? Self.cascadeToRedrawEarly((0..<count).map { cascadeDeadline($0, turns: turns) }) : nil
+        fitSunReach(maps: count)
     }
 
     /// Phase 4.10 — per-spot shadow setup.
@@ -1035,6 +1037,8 @@ final class ShadowState {
     var cascadeSplitsView: SIMD4<Float> = .zero
     /// What this frame's one sun map covers, where `sunShadowBox` stands in for the cascades.
     var sunBoxBall: (center: SIMD3<Float>, radius: Float)?
+    /// Which casters each sun map needs: those whose shadow can come into the picture (+SunReach.swift). Empty = all of them.
+    var sunReach: [IlluminatoramaSunReach] = []
     /// The shadow map whose slices from `inactiveCascadesClearedFrom` up were last cleared
     /// as inactive (`sunShadowCascadeCount` < 3); nil while every cascade is drawn.
     var inactiveCascadesClearedFor: ObjectIdentifier?

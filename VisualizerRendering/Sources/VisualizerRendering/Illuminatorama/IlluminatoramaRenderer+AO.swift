@@ -246,11 +246,22 @@ extension IlluminatoramaRenderer {
     /// DIAGNOSTIC — a bench's own build of `illumi_ssao`, so two versions can take turns within one run. nil: the shipped one.
     public nonisolated(unsafe) static var ssaoDiagnosticPipeline: MTLComputePipelineState?
 
+    /// A march at its shortest reads pixels 2.5 to 6.5 away: two steps find what three or four do there.
+    static let shortMarchSteps = 2
+    /// The kernel's march is at its shortest (`kGtaoMinPix + 4` in IlluminatoramaSSAO.metal) at every pixel: a parallel camera standing
+    /// far off, whose reach the kernel works out as `ssaoRadius` seen from the surface's distance, at most from the near plane's.
+    public var ssaoMarchIsShortest: Bool {
+        guard case .orthographic(let half) = camera.projection, ssaoFarIntensity <= 0, camera.zNear > 0, half > 0 else { return false }
+        return ssaoRadius / half * 0.5 * Float(height) / camera.zNear <= 6.5
+    }
+    /// The steps a side this frame's march takes.
+    public var ssaoStepsNow: Int { ssaoShortMarchEnabled && ssaoMarchIsShortest ? min(ssaoSteps, Self.shortMarchSteps) : ssaoSteps }
+
     /// The SSAO pipeline for the host's `ssaoSlices` x `ssaoSteps`. The 6 x 4 default is the stock pipeline;
     /// any other pair compiles a variant once (first use) and keeps it. A failed compile falls back to stock.
     func ssaoPipelineForQuality() -> MTLComputePipelineState {
         if let p = Self.ssaoDiagnosticPipeline { return p }
-        let slices = max(1, min(12, ssaoSlices)), steps = max(1, min(12, ssaoSteps))
+        let slices = max(1, min(12, ssaoSlices)), steps = max(1, min(12, ssaoStepsNow))
         if slices == 6 && steps == 4 { return aos.ssaoPipeline }
         let key = "ssao-\(slices)x\(steps)"
         if let p = aos.ssaoVariants[key] { return p }

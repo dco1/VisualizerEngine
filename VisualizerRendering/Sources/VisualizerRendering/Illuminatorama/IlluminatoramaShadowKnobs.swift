@@ -214,6 +214,7 @@ final class ShadowKnobs {
     /// The box the whole world stands in; an orthographic view from above then draws one sun map (+SunShadowBox.swift).
     var sunShadowBox: IlluminatoramaSunShadowBox?
     var sunShadowBoxResolution: Int = 3072
+    var sunReachCullEnabled = true
     // ── Phase 4.10 — spot light shadow maps ──────────────────────────
     /// Toggle per-spot shadow casting. Off by default — scenes with
     /// dozens of spot lights (Eggs' rail spotlights) would otherwise pay

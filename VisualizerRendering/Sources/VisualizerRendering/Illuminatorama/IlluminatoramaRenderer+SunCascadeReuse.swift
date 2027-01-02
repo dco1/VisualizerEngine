@@ -72,6 +72,8 @@ extension IlluminatoramaRenderer {
         var fieldSink: Float
         var octaNearestFrame: Bool
         var map: ObjectIdentifier?
+        /// A map drawn for one picture lacks what only another needs.
+        var reach: [IlluminatoramaSunReach]
     }
 
     var cascadeRasterKey: CascadeRasterKey {
@@ -84,7 +86,8 @@ extension IlluminatoramaRenderer {
                          hiddenKinds: cameraHiddenKinds,
                          fieldSink: fieldSinkProgress,
                          octaNearestFrame: Self.octaSunShadowNearestFrame,
-                         map: shd.shadowMap.map { ObjectIdentifier($0) })
+                         map: shd.shadowMap.map { ObjectIdentifier($0) },
+                         reach: shd.sunReach)
     }
 
     /// Master A/B lever for the DH-1668 paths (sun-cascade reuse and region re-renders, the swap
