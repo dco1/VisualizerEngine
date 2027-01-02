@@ -25,6 +25,7 @@ extension IlluminatoramaRenderer {
     final class PathWavefrontResources {
         var initPipeline: MTLComputePipelineState?
         var shadePipeline: MTLComputePipelineState?
+        var fillShadePipeline: MTLComputePipelineState?   // DH-2186 — `kRTPathSunCast`
         var argsPipeline: MTLComputePipelineState?
         var tracePipeline: MTLComputePipelineState?
         var shadowPipeline: MTLComputePipelineState?
@@ -60,6 +61,10 @@ extension IlluminatoramaRenderer {
             }
             r.initPipeline = make("illumi_path_wf_init")
             r.shadePipeline = make("illumi_path_wf_shade")
+            let fill = MTLFunctionConstantValues()
+            var cast = true
+            fill.setConstantValue(&cast, type: .bool, index: 48)
+            r.fillShadePipeline = cache.pipelineState(name: "illumi_path_wf_shade", device: device, constants: fill, variantKey: "sunCast")
             r.argsPipeline = make("illumi_path_wf_args")
             r.tracePipeline = make("illumi_path_wf_trace")
             r.shadowPipeline = make("illumi_path_wf_shadow")
@@ -69,7 +74,7 @@ extension IlluminatoramaRenderer {
             r.readerPipeline = cache.pipelineState(name: "illumi_rt_lighting_tlas", device: device,
                                                    constants: cv, variantKey: "pathWavefront")
         }
-        guard let initP = r.initPipeline, let shadeP = r.shadePipeline, let argsP = r.argsPipeline,
+        guard let initP = r.initPipeline, let shadeP = cacheFilling ? r.fillShadePipeline : r.shadePipeline, let argsP = r.argsPipeline,
               let traceP = r.tracePipeline, let shadowP = r.shadowPipeline, let reader = r.readerPipeline else { return nil }
 
         // A tile is whole pixels (all of a pixel's GI rays in one tile).

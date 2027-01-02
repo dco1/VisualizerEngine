@@ -450,6 +450,10 @@ constant bool kRTPathWavefront = is_function_constant_defined(kRTPathWavefrontFC
 // down (`ReflPathReq`), and `illumi_refl_wf_*` walk them and add what they find to the reflection. With no path walk left
 // in it the kernel needs far less state, so more of its rays are in flight.
 constant bool kRTReflPathsFC [[function_constant(34)]];
+/// DH-2186 — the wavefront's shade kernel on a frame that FILLS the radiance cache: its vertices cast `glossSunAimed`. A variant,
+/// because the code alone slowed every other frame by 5-18 % with hardly a ray cast.
+constant bool kRTPathSunCastFC [[function_constant(48)]];
+constant bool kRTPathSunCast = is_function_constant_defined(kRTPathSunCastFC) && kRTPathSunCastFC;
 constant bool kRTReflPaths = is_function_constant_defined(kRTReflPathsFC) && kRTReflPathsFC;
 constant bool kRTPreOrigin = kRTTraceFirst || kRTPathWavefront;
 
@@ -967,6 +971,19 @@ static inline float3 levelGlossSun(thread Isect& isect, instance_acceleration_st
     return L * (nw / (M_PI_F * max(pdf, 1e-6))) * secondarySunVisibility(isect, accel, h.P, h.N, Ld, sp, seed)
          * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld)
          * pathPanesCrossed(u, sec, P, w, res.distance) * pathPanesCrossed(u, sec, h.P, Ld, INFINITY);
+}
+
+/// `levelGlossSun` off a level face and off one upright one, at a matte point of the picture or of a path. One ray for the
+/// two upright directions: the side the sun meets more squarely is tried more often.
+template <typename Isect>
+static inline float3 glossSunAimed(thread Isect& isect, instance_acceleration_structure accel, float3 P, float3 N, float3 Ld,
+                                   constant RTInstUniforms& u, SecondaryScene sec, SecondaryShadeParams sp,
+                                   texture2d_array<float, access::sample> albedoAtlas,
+                                   texture2d<half, access::sample> dfgLUT, thread uint& seed) {
+    const float3 level = levelGlossSun(isect, accel, P, N, Ld, 0u, u, sec, sp, albedoAtlas, dfgLUT, seed);
+    const float px = clamp(abs(Ld.x) / max(abs(Ld.x) + abs(Ld.z), 1e-4), 0.1, 0.9);
+    const bool onX = rnd(seed) < px;
+    return level + levelGlossSun(isect, accel, P, N, Ld, onX ? 1u : 2u, u, sec, sp, albedoAtlas, dfgLUT, seed) / (onX ? px : 1.0 - px);
 }
 
 /// The vertex's selection weight for portal `al`: unshadowed clamped-cosine form factor × level.
@@ -1522,9 +1539,10 @@ static inline float3 pathPrimaryEON(constant RTInstUniforms& u, uint packed, flo
     return (A * lobe * under + f * microfibreOverMean(rf, N, V, wi)) / max(A * mean * under + f, float3(1e-4));
 }
 
-/// The sun off the FIRST level face a path meets is `levelGlossSun`'s, where that ray is cast: counted here too it came twice.
-static inline bool pathLevelSunCounted(uint v, float3 N, bool rcRead, constant RTInstUniforms& u) {
-    return v == 1u && max(N.y, max(abs(N.x), abs(N.z))) >= 0.98 && rcRead && (u.reflSampling & 16u) != 0u;
+/// The sun off the level face a path meets next after a matte point that cast `glossSunAimed` is that ray's: counted here too
+/// it came twice. `aimed`: the picture's own point did (v = 1 in a frame that reads the cache), or the vertex before (DH-2186).
+static inline bool pathLevelSunCounted(uint v, float3 N, bool rcRead, bool aimed, constant RTInstUniforms& u) {
+    return (v == 1u && rcRead || aimed) && max(N.y, max(abs(N.x), abs(N.z))) >= 0.98 && (u.reflSampling & 16u) != 0u;
 }
 
 /// Daydream DH-2196 — the same for a MATTE vertex, whose total spreads its gloss evenly (`pathStackOverLambert`): the sun in that
@@ -1536,7 +1554,7 @@ static inline float3 pathLevelShineSun(thread Isect& isect, instance_acceleratio
                                        SecondaryShadeParams sp, thread uint& seed) {
     const float3 Ld = normalize(u.sunDir);
     const float nl = dot(h.N, Ld);
-    if (!pathLevelSunCounted(v + 1u, h.N, rcRead, u) || Ld.y <= 0.02 || nl <= 0.0 || all(u.sunColor <= 0.0) || all(shine <= 0.0))
+    if (!pathLevelSunCounted(v + 1u, h.N, rcRead, false, u) || Ld.y <= 0.02 || nl <= 0.0 || all(u.sunColor <= 0.0) || all(shine <= 0.0))
         return float3(0.0);
     return shine * u.sunColor * (nl / M_PI_F) * secondarySunVisibility(isect, accel, h.P, h.N, Ld, sp, seed)
          * illumiCloudSunTransmittance(sec.cloudShadow, h.P, Ld) * pathPanesCrossed(u, sec, h.P, Ld, INFINITY);
@@ -1573,12 +1591,17 @@ static inline float3 pathGlossyWide(PathGlossyLobe b, float3 wi, float minAlpha,
     return pathGlossyEval(w, wi, pdf) * (b.F0 * was.x + was.y) / max(b.F0 * now.x + now.y, float3(1e-3));
 }
 
+/// DH-2186 — how often a vertex written to the cache casts `glossSunAimed` (a cell averages many; each cast weighs 1 / odds).
+constant float kSunCastOdds = 1.0 / 3.0;
+
 struct PathState {
     uint   prim;        // DH-2076 — `pathPrimaryPack` of the surface the camera sees
     float3 L, T, P, N;
     uint   layerBits;   // the vertex's light layers (the local-light / room mask)
     uint   v;           // the vertex being walked (0 = the primary)
     bool   specV;
+    bool   sunCast;     // DH-2186 — this vertex cast `glossSunAimed`…
+    bool   sunAimed;    // …and the one before it did
     bool   lobeCoat;    // `lobe` is the stack's COAT lobe (else its specular one) — the wavefront's packing reads it
     bool   bruteV; float3 bruteWdA;                 // the brute-force instrument (8192)
     PathGlossyLobe lobe, lobeC;
@@ -1609,7 +1632,7 @@ static inline void pathInit(thread PathState& s, float3 P0, float3 N0, uint prim
     s.pick = float3(1.0, 0.0, 0.0);
     s.Tnee = s.T;
     s.Lenv = float3(0.0);
-    s.rcN = 0u;
+    s.rcN = 0u; s.sunCast = s.sunAimed = false;
     s.dir = N0; s.pdfSpec = 0.0; s.wSum = 0.0;
 }
 
@@ -1674,7 +1697,7 @@ static inline bool pathVertexOpen(thread PathState& s, thread Isect& isect, inst
                     float3 fS = pathGlossyEvalSource(s.st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, ps)
                               + pathGlossyEvalSource(s.st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, pc);
                     float3 sunMatte = s.st.WdA;
-                    if (s.st.split) { sunMatte = float3(0.0); ps = pc = 0.0; fS = pathLevelSunCounted(v, N, c.rcRead, u) ? float3(0.0) : pathGlossyWide(s.st.lobe, sr.direction, sunMinA, dfgLUT) + pathGlossyWide(s.st.lobeC, sr.direction, sunMinA, dfgLUT); }
+                    if (s.st.split) { sunMatte = float3(0.0); ps = pc = 0.0; fS = pathLevelSunCounted(v, N, c.rcRead, s.sunAimed, u) ? float3(0.0) : pathGlossyWide(s.st.lobe, sr.direction, sunMinA, dfgLUT) + pathGlossyWide(s.st.lobeC, sr.direction, sunMinA, dfgLUT); }
                     float rB = (s.pick.y * ps + s.pick.z * pc) * c.sunOmega;    // p_B / p_L
                     float nlS = saturate(dot(N, sr.direction));
                     add = u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
@@ -2064,6 +2087,15 @@ static inline bool pathVertexClose(thread PathState& s, PathRes res,
     } else {
     s.T *= Alam * eonL;                             // DH-1301 — eonL is exactly 1 without a diffuse roughness
     }
+    // DH-2186 — a matte vertex whose light goes into the cache finds the sun mirrored off a floor or a deck by the same
+    // aimed ray as the picture's own points. Spread by the split vertex's wide lobe, a deck's hot patch on a wall lit the
+    // ceiling above it no more than it lit the far end of the room.
+    if (kRTPathSunCast) {
+        s.sunAimed = s.sunCast;
+        s.sunCast = c.glossy && c.rcWrite && v < kRCMaxVerts && !specNext && !bruteNext && !thinV && v + 1u < c.maxB && (u.reflSampling & 16u) != 0u;
+        if (s.sunCast && rnd(seed) < kSunCastOdds)
+            s.L += s.T / kSunCastOdds * glossSunAimed(isect, accel, h.P + h.N * c.tMin, h.N, c.Ld, u, sec, c.pFull, albedoAtlas, dfgLUT, seed);
+    }
     s.P = h.P; s.N = thinT ? -h.N : h.N;
     s.layerBits = secondaryLayerBits(h.instanceID, sec.insts);
     if (v >= 1u) {
@@ -2236,7 +2268,7 @@ static inline float3 illumiPathTraceIncoming(thread Isect& isect, instance_accel
                         float3 fS = pathGlossyEvalSource(st.lobe, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, ps)
                                   + pathGlossyEvalSource(st.lobeC, sr.direction, 0.5 * u.sunSoftnessRad, sunMinA, pc);
                         float3 sunMatte = st.WdA;
-                        if (st.split) { sunMatte = float3(0.0); ps = pc = 0.0; fS = pathLevelSunCounted(v, N, rcRead, u) ? float3(0.0) : pathGlossyWide(st.lobe, sr.direction, sunMinA, dfgLUT) + pathGlossyWide(st.lobeC, sr.direction, sunMinA, dfgLUT); }
+                        if (st.split) { sunMatte = float3(0.0); ps = pc = 0.0; fS = pathLevelSunCounted(v, N, rcRead, false, u) ? float3(0.0) : pathGlossyWide(st.lobe, sr.direction, sunMinA, dfgLUT) + pathGlossyWide(st.lobeC, sr.direction, sunMinA, dfgLUT); }
                         float rB = (pick.y * ps + pick.z * pc) * sunOmega;    // p_B / p_L
                         float nlS = saturate(dot(N, sr.direction));
                         Lv += u.sunColor * cT * nlS * (sunMatte * (1.0 / M_PI_F) + fS / (1.0 + rB * rB));
@@ -3159,11 +3191,7 @@ kernel void illumi_rt_lighting_tlas(
         // Daydream DH-2170 — the sun glancing off a varnished floor, a deck or a table top onto what stands beside it.
         if (u.pathBounces > 0u && u.radCacheCell <= 0.0 && (u.reflSampling & 16u) != 0u)
         {
-            float3 mirrored = levelGlossSun(isect, accel, Pofs, N, Ld, 0u, u, sec, secFull, albedoAtlas, dfgLUT, seed);
-            // One ray more for the upright faces: the side the sun meets more squarely is tried more often.
-            const float px = clamp(abs(Ld.x) / max(abs(Ld.x) + abs(Ld.z), 1e-4), 0.1, 0.9);
-            const bool onX = rnd(seed) < px;
-            mirrored += levelGlossSun(isect, accel, Pofs, N, Ld, onX ? 1u : 2u, u, sec, secFull, albedoAtlas, dfgLUT, seed) / (onX ? px : 1.0 - px);
+            const float3 mirrored = glossSunAimed(isect, accel, Pofs, N, Ld, u, sec, secFull, albedoAtlas, dfgLUT, seed);
             indirect = max(indirect + float(u.giRays) * mirrored, 0.0);
         }
         indirect = (indirect / float(u.giRays)) * (albedo * lw.diffuse + sheenGI) * u.giStrength;
@@ -4060,6 +4088,7 @@ constant uint kWFLobeCoat = 32u;
 constant uint kWFHasSun   = 64u;
 constant uint kWFHasLoc   = 128u;
 constant uint kWFRcNShift = 8u;    // 2 bits
+constant uint kWFSunAimed = 1024u, kWFSunCast = 2048u;
 constant uint kWFVShift   = 16u;   // 6 bits
 
 struct PathWFTile { uint pixelBase; uint pixels; uint paths; uint pad;
@@ -4074,6 +4103,7 @@ static inline PathState wfUnpack(const device PathWF& w, uint flags) {
     s.layerBits = w.layerBits;
     s.v = (flags >> kWFVShift) & 63u;
     s.specV = (flags & kWFSpecV) != 0u;
+    s.sunAimed = (flags & kWFSunAimed) != 0u; s.sunCast = (flags & kWFSunCast) != 0u;
     s.lobeCoat = (flags & kWFLobeCoat) != 0u;
     s.bruteV = false; s.bruteWdA = float3(0.0);   // the brute-force instrument never takes this lane
     s.st.on = (flags & kWFStOn) != 0u;
@@ -4093,7 +4123,7 @@ static inline PathState wfUnpack(const device PathWF& w, uint flags) {
 
 static inline void wfPack(device PathWF& w, thread const PathState& s, uint flags, uint seed,
                           float3 pendSun, float3 pendLoc) {
-    flags |= (s.specV ? kWFSpecV : 0u) | (s.st.on ? kWFStOn : 0u) | (s.lobeCoat ? kWFLobeCoat : 0u)
+    flags |= (s.specV ? kWFSpecV : 0u) | (s.sunAimed ? kWFSunAimed : 0u) | (s.sunCast ? kWFSunCast : 0u) | (s.st.on ? kWFStOn : 0u) | (s.lobeCoat ? kWFLobeCoat : 0u)
            | ((s.rcN & 3u) << kWFRcNShift) | ((s.v & 63u) << kWFVShift);
     w.L = s.L; w.flags = flags;
     w.T = s.T; w.layerBits = s.layerBits;
