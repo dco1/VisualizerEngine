@@ -331,6 +331,15 @@ static inline float3 reflLobeSampleGrained(PathGlossyLobe b, float A, float3 gra
     return b.scale * (b.F0 + (1.0 - b.F0) * (m2 * m2 * m)) * ((1.0 + lv) / (1.0 + lv + ll));
 }
 
+/// Daydream DH-2194 — what the exact, height-correlated Smith shadowing (Cycles') lets through over the quick form the lobe and its
+/// table carry (k = alpha / 2). Lit or seen low, the quick form loses 15-40 % of a semi-gloss surface's mirrored light.
+static inline float pathExactShadowing(PathGlossyLobe b, float3 wi) {
+    const float nl = max(dot(b.N, wi), 1e-4), a2 = b.alpha * b.alpha;
+    const float lv = 0.5 * (sqrt(1.0 + a2 * (1.0 / (b.NdotV * b.NdotV) - 1.0)) - 1.0);
+    const float ll = 0.5 * (sqrt(1.0 + a2 * (1.0 / (nl * nl) - 1.0)) - 1.0);
+    return 1.0 / (max(layeredSmithG_IBL(b.NdotV, nl, b.roughness), 1e-6) * (1.0 + lv + ll));
+}
+
 /// Daydream DH-2020 — the SUN's highlight on a surface seen in a reflection: its specular and coat lobes toward the
 /// sun's disc, × the sun's irradiance, unshadowed. A reflected surface was shaded matte, so a table never showed the sun
 /// glinting off the window frame it mirrors (0.41 of Cycles at that end). The lobes are the path vertices' own.
@@ -354,10 +363,12 @@ static inline float3 reflHitSunGloss(SecondaryHit h, float3 wo, float3 A, consta
         const float4 lutC = float4(dfgLUT.sample(ls, float2(NdotV, rC)));
         const float3 cF0 = float3(illumiCoatF0(ml));
         under = (1.0 - saturate(cc.x * layeredEnvSpecular(cF0, lutC.xy).x)) * mix(float3(1.0), illumiCoatColor(ml), saturate(cc.x));
-        f = pathGlossyEvalSource(pathGlossyLobe(h.N, wo, cF0, rC, float3(cc.x), lutC), Ld, rho, minAlpha, pdf);
+        const PathGlossyLobe lc = pathGlossyLobe(h.N, wo, cF0, rC, float3(cc.x), lutC);
+        f = pathGlossyEvalSource(lc, Ld, rho, minAlpha, pdf) * pathExactShadowing(lc, Ld);
     }
     const float4 lutB = float4(dfgLUT.sample(ls, float2(NdotV, rB)));
-    f += pathGlossyEvalSource(pathGlossyLobe(h.N, wo, F0, rB, under, lutB), Ld, rho, minAlpha, pdf);
+    const PathGlossyLobe lb = pathGlossyLobe(h.N, wo, F0, rB, under, lutB);
+    f += pathGlossyEvalSource(lb, Ld, rho, minAlpha, pdf) * pathExactShadowing(lb, Ld);
     return f * u.sunColor * nl;
 }
 
